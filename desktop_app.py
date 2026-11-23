@@ -33,6 +33,7 @@ from PySide6.QtGui import (
     QDesktopServices,
     QDragEnterEvent,
     QDropEvent,
+    QIcon,
     QKeySequence,
     QPainter,
     QPalette,
@@ -130,6 +131,8 @@ SEGMENT_REPEAT_COUNTS: dict[str, int | None] = {
     "无限": None,
 }
 SEGMENT_REPEAT_TOLERANCE_MS = 120
+APP_DISPLAY_NAME = "声迹"
+INTERNAL_APP_NAME = "本地音视频转文字"
 DESKTOP_LANGUAGE = "en"
 
 
@@ -797,7 +800,12 @@ class MainWindow(QMainWindow):
         self.media_player = QMediaPlayer(self)
         self.media_player.setAudioOutput(self.audio_output)
 
-        self.setWindowTitle("本地音视频转文字")
+        self.setWindowTitle(APP_DISPLAY_NAME)
+        icon_path = (
+            Path(__file__).resolve().parent / "macos" / "assets" / "AppIcon.png"
+        )
+        if icon_path.is_file():
+            self.setWindowIcon(QIcon(str(icon_path)))
         self.setMinimumSize(900, 620)
         self.resize(1040, 700)
         self._build_ui()
@@ -832,10 +840,10 @@ class MainWindow(QMainWindow):
         initial_content_layout.setContentsMargins(0, 0, 0, 0)
         initial_content_layout.setSpacing(12)
 
-        heading = QLabel("让声音变成文字")
+        heading = QLabel(APP_DISPLAY_NAME)
         heading.setObjectName("heading")
         heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        intro = QLabel("添加音频或视频，转写将在本机完成")
+        intro = QLabel("让声音变成文字，转写将在本机完成")
         intro.setObjectName("secondaryText")
         intro.setAlignment(Qt.AlignmentFlag.AlignCenter)
         initial_content_layout.addWidget(heading)
@@ -2325,8 +2333,9 @@ class MainWindow(QMainWindow):
 
 def main() -> int:
     app = QApplication(sys.argv)
-    app.setApplicationName("本地音视频转文字")
-    app.setApplicationDisplayName("本地音视频转文字")
+    # Keep the internal name stable so existing history and settings stay put.
+    app.setApplicationName(INTERNAL_APP_NAME)
+    app.setApplicationDisplayName(APP_DISPLAY_NAME)
     window = MainWindow()
     if len(sys.argv) > 1:
         initial_source = sys.argv[1]

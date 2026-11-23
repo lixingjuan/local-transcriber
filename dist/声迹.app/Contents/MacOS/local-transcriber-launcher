@@ -8,7 +8,7 @@ python_bin="${project_root}/.venv/bin/python"
 app_script="${project_root}/desktop_app.py"
 
 if [[ ! -x "${python_bin}" || ! -f "${app_script}" ]]; then
-    /usr/bin/osascript -e 'display alert "无法启动本地音视频转文字" message "项目目录或 Python 环境已被移动。请在项目目录重新运行 macos/build_app.sh。" as critical'
+    /usr/bin/osascript -e 'display alert "无法启动声迹" message "项目目录或 Python 环境已被移动。请在项目目录重新运行 macos/build_app.sh。" as critical'
     exit 1
 fi
 

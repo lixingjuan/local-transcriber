@@ -13,9 +13,11 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from desktop_app import (
+    APP_DISPLAY_NAME,
     DESKTOP_LANGUAGE,
     ElidedLabel,
     HistoryDialog,
+    INTERNAL_APP_NAME,
     LinkImportDialog,
     MainWindow,
     TranscriptionWorker,
@@ -64,6 +66,14 @@ class DesktopAppTests(unittest.TestCase):
 
     def test_desktop_language_is_fixed_to_english(self):
         self.assertEqual(DESKTOP_LANGUAGE, "en")
+
+    def test_brand_name_preserves_legacy_internal_name(self):
+        window = MainWindow()
+
+        self.assertEqual(APP_DISPLAY_NAME, "声迹")
+        self.assertEqual(window.windowTitle(), "声迹")
+        self.assertEqual(INTERNAL_APP_NAME, "本地音视频转文字")
+        self.assertFalse(window.windowIcon().isNull())
 
     def test_elided_title_adapts_to_available_width(self):
         title = "A very long transcription title that should adapt to the window"
