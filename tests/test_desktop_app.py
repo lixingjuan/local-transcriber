@@ -1,4 +1,6 @@
+import json
 import os
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -65,6 +67,49 @@ class DesktopAppTests(unittest.TestCase):
         self.assertFalse(window.workspace_page.isVisibleTo(window))
         self.assertEqual(window.initial_content.width(), 820)
         self.assertEqual(window.drop_area.height(), 300)
+        self.assertEqual(window.open_result_button.text(), "选择结果…")
+
+    def test_existing_result_opens_reader_with_recorded_media(self):
+        window = MainWindow()
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            media_path = folder / "meeting.mp3"
+            media_path.write_bytes(b"")
+            result_path = folder / "meeting.json"
+            result_path.write_text(
+                json.dumps(
+                    {
+                        "metadata": {"source": str(media_path)},
+                        "segments": [
+                            {"start": 1.0, "end": 2.5, "text": "Hello."}
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            opened = window._open_existing_result_path(result_path)
+
+            self.assertTrue(opened)
+            self.assertIs(window.page_stack.currentWidget(), window.reader_page)
+            self.assertEqual(window.transcript_list.count(), 1)
+            self.assertEqual(window.last_output_dir, folder.resolve())
+            self.assertEqual(window.source_edit.text(), str(media_path.resolve()))
+
+    def test_dialogue_result_includes_speaker_name(self):
+        items, source = MainWindow._parse_transcript_payload(
+            [
+                {
+                    "start": 0.0,
+                    "end": 1.0,
+                    "speaker": "说话人 1",
+                    "text": "你好。",
+                }
+            ]
+        )
+
+        self.assertIsNone(source)
+        self.assertEqual(items[0]["text"], "说话人 1：你好。")
 
     def test_selecting_source_opens_workspace(self):
         window = MainWindow()
@@ -182,6 +227,62 @@ class DesktopAppTests(unittest.TestCase):
 
         self.assertEqual(cancelled, [True])
         self.assertEqual(failed, [])
+
+    def test_result_reader_displays_timestamped_segments(self):
+        window = MainWindow()
+        segments = [
+            {"start": 0.0, "end": 1.0, "text": "First segment."},
+            {"start": 2.5, "end": 4.0, "text": "Second segment."},
+        ]
+
+        window._show_transcript_result("/tmp/example.mp3", segments)
+
+        self.assertIs(window.page_stack.currentWidget(), window.reader_page)
+        self.assertEqual(window.transcript_list.count(), 2)
+        self.assertIn("00:00:02", window.transcript_list.item(1).text())
+        self.assertIn("Second segment.", window.transcript_list.item(1).text())
+
+    def test_playback_position_highlights_current_segment(self):
+        window = MainWindow()
+        window._show_transcript_result(
+            "/tmp/example.mp3",
+            [
+                {"start": 0.0, "end": 1.0, "text": "First."},
+                {"start": 1.2, "end": 2.0, "text": "Second."},
+            ],
+        )
+
+        window._on_player_position_changed(1100)
+        self.assertEqual(window.transcript_list.currentRow(), -1)
+        window._on_player_position_changed(1300)
+
+        self.assertEqual(window.transcript_list.currentRow(), 1)
+        self.assertEqual(window.current_time_label.text(), "00:01")
+
+    def test_clicking_transcript_seeks_and_plays(self):
+        class FakePlayer:
+            def __init__(self):
+                self.position = None
+                self.played = False
+
+            def setPosition(self, position):
+                self.position = position
+
+            def play(self):
+                self.played = True
+
+        window = MainWindow()
+        window._show_transcript_result(
+            "/tmp/example.mp3",
+            [{"start": 3.25, "end": 5.0, "text": "Target."}],
+        )
+        fake_player = FakePlayer()
+        window.media_player = fake_player
+
+        window._on_transcript_item_clicked(window.transcript_list.item(0))
+
+        self.assertEqual(fake_player.position, 3250)
+        self.assertTrue(fake_player.played)
 
     @patch("desktop_app.write_outputs")
     @patch("desktop_app.transcribe")

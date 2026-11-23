@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import contextlib
+from bisect import bisect_right
 import io
+import json
 import sys
 import threading
 import traceback
@@ -22,6 +24,7 @@ from PySide6.QtGui import (
     QPen,
     QRadialGradient,
 )
+from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -36,12 +39,15 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSlider,
     QSizePolicy,
     QSpinBox,
     QStackedWidget,
@@ -54,6 +60,7 @@ from transcribe import (
     diarize,
     download_audio,
     fetch_media_title,
+    format_clock,
     is_url,
     transcribe,
     write_dialogue_outputs,
@@ -188,7 +195,7 @@ class LinkMetadataWorker(QObject):
 class TranscriptionWorker(QObject):
     log = Signal(str)
     stage = Signal(str)
-    completed = Signal(list, str)
+    completed = Signal(list, str, str, list)
     failed = Signal(str)
     cancelled = Signal()
     finished = Signal()
@@ -270,7 +277,16 @@ class TranscriptionWorker(QObject):
                     )
                 writer.flush()
                 self._ensure_active()
-                self.completed.emit([str(path) for path in paths], str(self.output_dir))
+                transcript_items = [
+                    {"start": item.start, "end": item.end, "text": item.text}
+                    for item in segments
+                ]
+                self.completed.emit(
+                    [str(path) for path in paths],
+                    str(self.output_dir),
+                    str(media_path),
+                    transcript_items,
+                )
         except Exception as exc:  # Keep third-party model errors visible in the UI.
             writer.flush()
             if self.is_cancelled():
@@ -510,12 +526,28 @@ class MainWindow(QMainWindow):
         self._task_outcome: str | None = None
         self._metadata_workers: dict[str, LinkMetadataWorker] = {}
         self._output_name_user_edited = False
+        self._transcript_items: list[dict[str, object]] = []
+        self._transcript_starts: list[int] = []
+        self._transcript_ends: list[int] = []
+        self._active_transcript_row = -1
+        self._player_duration = 0
+        self._pending_seek_position: int | None = None
         self.settings = QSettings("LocalTranscriber", "LocalTranscriber")
+
+        self.audio_output = QAudioOutput(self)
+        self.audio_output.setVolume(1.0)
+        self.media_player = QMediaPlayer(self)
+        self.media_player.setAudioOutput(self.audio_output)
 
         self.setWindowTitle("本地音视频转文字")
         self.setMinimumSize(900, 620)
         self.resize(1040, 700)
         self._build_ui()
+        self.media_player.positionChanged.connect(self._on_player_position_changed)
+        self.media_player.durationChanged.connect(self._on_player_duration_changed)
+        self.media_player.playbackStateChanged.connect(self._on_playback_state_changed)
+        self.media_player.mediaStatusChanged.connect(self._on_media_status_changed)
+        self.media_player.errorOccurred.connect(self._on_player_error)
         self._restore_settings()
 
     def _build_ui(self) -> None:
@@ -562,6 +594,31 @@ class MainWindow(QMainWindow):
         drop_shadow.setOffset(0, 8)
         drop_shadow.setColor(QColor(36, 72, 104, 24))
         self.drop_area.setGraphicsEffect(drop_shadow)
+
+        existing_result_card = QFrame()
+        existing_result_card.setObjectName("existingResultCard")
+        existing_result_layout = QHBoxLayout(existing_result_card)
+        existing_result_layout.setContentsMargins(16, 12, 14, 12)
+        existing_result_layout.setSpacing(12)
+        result_icon = QLabel("≡")
+        result_icon.setObjectName("resultIcon")
+        result_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        result_icon.setFixedSize(38, 38)
+        result_copy = QVBoxLayout()
+        result_copy.setSpacing(2)
+        result_title = QLabel("打开转写结果")
+        result_title.setObjectName("sourceName")
+        result_description = QLabel("选择之前生成的 JSON，继续听读和定位")
+        result_description.setObjectName("secondaryText")
+        result_copy.addWidget(result_title)
+        result_copy.addWidget(result_description)
+        existing_result_layout.addWidget(result_icon)
+        existing_result_layout.addLayout(result_copy, 1)
+        self.open_result_button = PointerButton("选择结果…")
+        self.open_result_button.setObjectName("softButton")
+        self.open_result_button.clicked.connect(self.open_existing_result)
+        existing_result_layout.addWidget(self.open_result_button)
+        initial_content_layout.addWidget(existing_result_card)
 
         capability = QLabel("支持常见音视频格式  ·  当前仅支持英语  ·  文件不会上传")
         capability.setObjectName("tertiaryText")
@@ -839,6 +896,70 @@ class MainWindow(QMainWindow):
         execution_layout.addWidget(self.activity_page, 1)
         self.page_stack.addWidget(self.execution_page)
 
+        # Completed state: read the transcript and navigate the original audio.
+        self.reader_page = QFrame()
+        self.reader_page.setObjectName("executionPanel")
+        reader_layout = QVBoxLayout(self.reader_page)
+        reader_layout.setContentsMargins(30, 26, 30, 24)
+        reader_layout.setSpacing(15)
+
+        reader_header = QHBoxLayout()
+        reader_heading_box = QVBoxLayout()
+        self.reader_title = QLabel("转写结果")
+        self.reader_title.setObjectName("workspaceHeading")
+        self.reader_description = QLabel("点击任意段落，即可从对应位置播放原声。")
+        self.reader_description.setObjectName("secondaryText")
+        reader_heading_box.addWidget(self.reader_title)
+        reader_heading_box.addWidget(self.reader_description)
+        reader_header.addLayout(reader_heading_box, 1)
+
+        reader_settings_button = PointerButton("调整设置")
+        reader_settings_button.setObjectName("softButton")
+        reader_settings_button.clicked.connect(self._return_to_settings)
+        reader_new_task_button = PointerButton("转写其他文件")
+        reader_new_task_button.setObjectName("softButton")
+        reader_new_task_button.clicked.connect(self._clear_source)
+        reader_output_button = PointerButton("在 Finder 中显示")
+        reader_output_button.setObjectName("softButton")
+        reader_output_button.clicked.connect(self.open_output_dir)
+        reader_header.addWidget(reader_settings_button)
+        reader_header.addWidget(reader_new_task_button)
+        reader_header.addWidget(reader_output_button)
+        reader_layout.addLayout(reader_header)
+
+        self.transcript_list = QListWidget()
+        self.transcript_list.setObjectName("transcriptList")
+        self.transcript_list.setSelectionMode(
+            QListWidget.SelectionMode.SingleSelection
+        )
+        self.transcript_list.itemClicked.connect(self._on_transcript_item_clicked)
+        reader_layout.addWidget(self.transcript_list, 1)
+
+        player_panel = QFrame()
+        player_panel.setObjectName("playerPanel")
+        player_layout = QHBoxLayout(player_panel)
+        player_layout.setContentsMargins(15, 11, 15, 11)
+        player_layout.setSpacing(11)
+        self.play_button = PointerButton("▶")
+        self.play_button.setObjectName("playButton")
+        self.play_button.setFixedSize(38, 34)
+        self.play_button.setAccessibleName("播放")
+        self.play_button.clicked.connect(self._toggle_playback)
+        self.current_time_label = QLabel("00:00")
+        self.current_time_label.setObjectName("playerTime")
+        self.player_slider = QSlider(Qt.Orientation.Horizontal)
+        self.player_slider.setRange(0, 0)
+        self.player_slider.setAccessibleName("播放进度")
+        self.player_slider.sliderMoved.connect(self.media_player.setPosition)
+        self.duration_label = QLabel("00:00")
+        self.duration_label.setObjectName("playerTime")
+        player_layout.addWidget(self.play_button)
+        player_layout.addWidget(self.current_time_label)
+        player_layout.addWidget(self.player_slider, 1)
+        player_layout.addWidget(self.duration_label)
+        reader_layout.addWidget(player_panel)
+        self.page_stack.addWidget(self.reader_page)
+
         # Compatibility alias for the previous details visibility helpers.
         self.log_box = self.activity_page
         self.details_button = PointerButton()
@@ -864,6 +985,10 @@ class MainWindow(QMainWindow):
                 font-size: 27px; font-weight: 500;
             }
             QLabel#selectedIcon { font-size: 22px; }
+            QLabel#resultIcon {
+                color: #2787e3; background: #e8f3fc; border-radius: 10px;
+                font-size: 21px; font-weight: 600;
+            }
             QLabel#sourceName { color: #1d1d1f; font-size: 14px; font-weight: 600; }
             QLabel#stageTimeline {
                 color: #3f444a; background: #f7f9fb; border-radius: 10px;
@@ -880,8 +1005,44 @@ class MainWindow(QMainWindow):
             QFrame#sourceCard {
                 background: #f7f9fb; border: 1px solid #e8edf1; border-radius: 10px;
             }
+            QFrame#existingResultCard {
+                background: rgba(255,255,255,0.82); border: 1px solid #e3e9ee;
+                border-radius: 12px;
+            }
             QFrame#taskSummary {
                 background: #f7f9fb; border: 1px solid #e8edf1; border-radius: 10px;
+            }
+            QFrame#playerPanel {
+                background: #f7f9fb; border: 1px solid #e3e9ee; border-radius: 12px;
+            }
+            QListWidget#transcriptList {
+                color: #25272a; background: rgba(255,255,255,0.82);
+                border: 1px solid #e3e9ee; border-radius: 12px;
+                padding: 6px; outline: none;
+            }
+            QListWidget#transcriptList::item {
+                border: none; border-radius: 9px; padding: 12px 14px;
+                margin: 2px 1px; font-size: 14px;
+            }
+            QListWidget#transcriptList::item:hover { background: #f2f7fb; }
+            QListWidget#transcriptList::item:selected {
+                color: #155d9c; background: #e3f1fc;
+            }
+            QLabel#playerTime { color: #666a70; font-size: 12px; }
+            QPushButton#playButton {
+                color: white; background: #2787e3; border: none;
+                border-radius: 17px; font-size: 14px;
+            }
+            QPushButton#playButton:hover { background: #1779d2; }
+            QSlider::groove:horizontal {
+                background: #dce4ea; height: 5px; border-radius: 2px;
+            }
+            QSlider::sub-page:horizontal {
+                background: #2787e3; height: 5px; border-radius: 2px;
+            }
+            QSlider::handle:horizontal {
+                background: #2787e3; width: 14px; margin: -5px 0;
+                border-radius: 7px;
             }
             QGroupBox {
                 color: #3a3a3c; background: rgba(255,255,255,0.78);
@@ -1066,6 +1227,20 @@ class MainWindow(QMainWindow):
         self.page_stack.setCurrentWidget(self.initial_page)
 
     def _reset_task_feedback(self) -> None:
+        self.media_player.stop()
+        self.media_player.setSource(QUrl())
+        self._transcript_items = []
+        self._transcript_starts = []
+        self._transcript_ends = []
+        self._active_transcript_row = -1
+        self._player_duration = 0
+        self._pending_seek_position = None
+        self.transcript_list.clear()
+        self.player_slider.setRange(0, 0)
+        self.current_time_label.setText("00:00")
+        self.duration_label.setText("00:00")
+        self.play_button.setText("▶")
+        self.play_button.setAccessibleName("播放")
         self.log_edit.clear()
         self.output_name_edit.clear()
         self._output_name_user_edited = False
@@ -1090,6 +1265,115 @@ class MainWindow(QMainWindow):
             return
         url = dialog.url_edit.text().strip()
         self.set_source(url)
+
+    @Slot()
+    def open_existing_result(self) -> None:
+        result_file, _ = QFileDialog.getOpenFileName(
+            self,
+            "打开已有转写结果",
+            self.output_edit.text(),
+            "转写结果 (*.json);;所有文件 (*)",
+        )
+        if not result_file:
+            return
+        try:
+            self._open_existing_result_path(Path(result_file))
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            QMessageBox.critical(self, "无法打开转写结果", str(exc))
+
+    @staticmethod
+    def _parse_transcript_payload(
+        payload: object,
+    ) -> tuple[list[dict[str, object]], str | None]:
+        recorded_source: str | None = None
+        if isinstance(payload, dict):
+            raw_items = payload.get("segments")
+            metadata = payload.get("metadata")
+            if isinstance(metadata, dict) and isinstance(metadata.get("source"), str):
+                recorded_source = metadata["source"]
+        elif isinstance(payload, list):
+            raw_items = payload
+        else:
+            raise ValueError("这不是本应用生成的转写 JSON 文件。")
+
+        if not isinstance(raw_items, list):
+            raise ValueError("转写结果中缺少 segments 列表。")
+
+        transcript_items: list[dict[str, object]] = []
+        for index, raw_item in enumerate(raw_items, start=1):
+            if not isinstance(raw_item, dict):
+                raise ValueError(f"第 {index} 个文本段格式无效。")
+            try:
+                start = float(raw_item["start"])
+                end = float(raw_item["end"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(f"第 {index} 个文本段缺少有效时间信息。") from exc
+            text = str(raw_item.get("text", "")).strip()
+            if not text or start < 0 or end < start:
+                raise ValueError(f"第 {index} 个文本段内容或时间范围无效。")
+            speaker = str(raw_item.get("speaker", "")).strip()
+            if speaker:
+                text = f"{speaker}：{text}"
+            transcript_items.append({"start": start, "end": end, "text": text})
+
+        if not transcript_items:
+            raise ValueError("转写结果中没有可显示的文本段。")
+        return transcript_items, recorded_source
+
+    @staticmethod
+    def _find_recorded_media(
+        recorded_source: str | None, result_path: Path
+    ) -> Path | None:
+        if not recorded_source or is_url(recorded_source):
+            return None
+        source_path = Path(recorded_source).expanduser()
+        candidates = [source_path]
+        if not source_path.is_absolute():
+            candidates.insert(0, result_path.parent / source_path)
+        candidates.append(result_path.parent / source_path.name)
+        for candidate in candidates:
+            if candidate.is_file():
+                return candidate.resolve()
+        return None
+
+    def _open_existing_result_path(self, result_path: Path) -> bool:
+        result_path = result_path.expanduser().resolve()
+        payload = json.loads(result_path.read_text(encoding="utf-8"))
+        transcript_items, recorded_source = self._parse_transcript_payload(payload)
+
+        if recorded_source is None and result_path.name.endswith(".dialogue.json"):
+            base_name = result_path.name.removesuffix(".dialogue.json") + ".json"
+            base_path = result_path.with_name(base_name)
+            if base_path.is_file():
+                base_payload = json.loads(base_path.read_text(encoding="utf-8"))
+                if isinstance(base_payload, dict):
+                    metadata = base_payload.get("metadata")
+                    if isinstance(metadata, dict) and isinstance(
+                        metadata.get("source"), str
+                    ):
+                        recorded_source = metadata["source"]
+
+        media_path = self._find_recorded_media(recorded_source, result_path)
+        if media_path is None:
+            selected_media, _ = QFileDialog.getOpenFileName(
+                self,
+                "选择这份转写对应的源音视频",
+                str(result_path.parent),
+                MEDIA_FILTER,
+            )
+            if not selected_media:
+                return False
+            media_path = Path(selected_media).expanduser().resolve()
+
+        self.set_source(str(media_path))
+        self.last_output_dir = result_path.parent
+        self.output_edit.setText(str(result_path.parent))
+        self._update_output_summary(result_path.parent)
+        self._task_outcome = "complete"
+        self.reader_title.setText("转写结果")
+        self.reader_title.setToolTip(str(result_path))
+        self._show_transcript_result(str(media_path), transcript_items)
+        return True
 
     @Slot()
     def choose_output_dir(self) -> None:
@@ -1138,6 +1422,7 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _return_to_settings(self) -> None:
+        self.media_player.pause()
         self.page_stack.setCurrentWidget(self.workspace_page)
         self.config_title.setText("准备重新转写")
         self.config_intro.setText("调整设置后，可以使用当前素材重新转写。")
@@ -1262,8 +1547,135 @@ class MainWindow(QMainWindow):
         self.status_label.setText("正在停止，请稍候…")
         self.worker.request_cancel()
 
-    @Slot(list, str)
-    def _on_completed(self, paths: list[str], output_dir: str) -> None:
+    @staticmethod
+    def _format_player_time(milliseconds: int) -> str:
+        total_seconds = max(0, milliseconds // 1000)
+        hours, remainder = divmod(total_seconds, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        if hours:
+            return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+        return f"{minutes:02d}:{seconds:02d}"
+
+    def _show_transcript_result(
+        self, media_path: str, transcript_items: list[dict[str, object]]
+    ) -> None:
+        self.media_player.stop()
+        self._transcript_items = transcript_items
+        self._transcript_starts = [
+            round(float(item["start"]) * 1000) for item in transcript_items
+        ]
+        self._transcript_ends = [
+            round(float(item["end"]) * 1000) for item in transcript_items
+        ]
+        self._active_transcript_row = -1
+        self._pending_seek_position = None
+        self.transcript_list.clear()
+        for item_data in transcript_items:
+            start = float(item_data["start"])
+            text = str(item_data["text"]).strip()
+            item = QListWidgetItem(f"{format_clock(start)}    {text}")
+            item.setData(Qt.ItemDataRole.UserRole, round(start * 1000))
+            item.setToolTip("点击从此处播放")
+            self.transcript_list.addItem(item)
+
+        self.player_slider.setRange(0, 0)
+        self.current_time_label.setText("00:00")
+        self.duration_label.setText("00:00")
+        self.play_button.setText("▶")
+        self.play_button.setAccessibleName("播放")
+        self.reader_description.setText(
+            f"共 {len(transcript_items)} 个段落；点击任意段落，即可从对应位置播放原声。"
+        )
+        self.media_player.setSource(QUrl.fromLocalFile(media_path))
+        self.page_stack.setCurrentWidget(self.reader_page)
+
+    @Slot(QListWidgetItem)
+    def _on_transcript_item_clicked(self, item: QListWidgetItem) -> None:
+        position = int(item.data(Qt.ItemDataRole.UserRole) or 0)
+        self._pending_seek_position = position
+        self.media_player.setPosition(position)
+        self.media_player.play()
+
+    @Slot()
+    def _toggle_playback(self) -> None:
+        if (
+            self.media_player.playbackState()
+            == QMediaPlayer.PlaybackState.PlayingState
+        ):
+            self.media_player.pause()
+            return
+        if (
+            self._player_duration
+            and self.media_player.position() >= self._player_duration
+        ):
+            self.media_player.setPosition(0)
+        self.media_player.play()
+
+    @Slot(int)
+    def _on_player_position_changed(self, position: int) -> None:
+        if not self.player_slider.isSliderDown():
+            self.player_slider.setValue(position)
+        self.current_time_label.setText(self._format_player_time(position))
+        row = bisect_right(self._transcript_starts, position) - 1
+        if row >= 0 and position > self._transcript_ends[row]:
+            row = -1
+        if row == self._active_transcript_row:
+            return
+        self._active_transcript_row = row
+        if row < 0:
+            self.transcript_list.clearSelection()
+            self.transcript_list.setCurrentItem(None)
+            return
+        self.transcript_list.setCurrentRow(row)
+        current = self.transcript_list.item(row)
+        if current is not None:
+            self.transcript_list.scrollToItem(
+                current, QListWidget.ScrollHint.PositionAtCenter
+            )
+
+    @Slot(int)
+    def _on_player_duration_changed(self, duration: int) -> None:
+        self._player_duration = max(0, duration)
+        self.player_slider.setRange(0, self._player_duration)
+        self.duration_label.setText(self._format_player_time(self._player_duration))
+
+    @Slot(QMediaPlayer.PlaybackState)
+    def _on_playback_state_changed(
+        self, state: QMediaPlayer.PlaybackState
+    ) -> None:
+        playing = state == QMediaPlayer.PlaybackState.PlayingState
+        self.play_button.setText("❚❚" if playing else "▶")
+        self.play_button.setAccessibleName("暂停" if playing else "播放")
+
+    @Slot(QMediaPlayer.MediaStatus)
+    def _on_media_status_changed(self, status: QMediaPlayer.MediaStatus) -> None:
+        if status not in {
+            QMediaPlayer.MediaStatus.LoadedMedia,
+            QMediaPlayer.MediaStatus.BufferedMedia,
+        }:
+            return
+        if self._pending_seek_position is None:
+            return
+        position = self._pending_seek_position
+        self._pending_seek_position = None
+        self.media_player.setPosition(position)
+        self.media_player.play()
+
+    def _on_player_error(
+        self, error: QMediaPlayer.Error, message: str
+    ) -> None:
+        if error == QMediaPlayer.Error.NoError:
+            return
+        self.reader_description.setText(f"无法播放源文件：{message or '未知错误'}")
+
+    @Slot(list, str, str, list)
+    def _on_completed(
+        self,
+        paths: list[str],
+        output_dir: str,
+        media_path: str,
+        transcript_items: list[dict[str, object]],
+    ) -> None:
         self.last_output_dir = Path(output_dir)
         self.log_edit.appendPlainText("\n转写完成：")
         for path in paths:
@@ -1276,7 +1688,7 @@ class MainWindow(QMainWindow):
         self.back_to_settings_button.setVisible(True)
         self.new_task_button.setVisible(True)
         self._set_stage_state("complete")
-        QMessageBox.information(self, "转写完成", f"已生成 {len(paths)} 个结果文件。")
+        self._show_transcript_result(media_path, transcript_items)
 
     @Slot(str)
     def _on_failed(self, message: str) -> None:
@@ -1360,6 +1772,7 @@ class MainWindow(QMainWindow):
                 self.cancel_transcription()
             event.ignore()
             return
+        self.media_player.stop()
         event.accept()
 
 
