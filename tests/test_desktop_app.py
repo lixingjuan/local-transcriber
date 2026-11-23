@@ -243,6 +243,20 @@ class DesktopAppTests(unittest.TestCase):
         self.assertIn("00:00:02", window.transcript_list.item(1).text())
         self.assertIn("Second segment.", window.transcript_list.item(1).text())
 
+    def test_result_reader_back_button_returns_home(self):
+        window = MainWindow()
+        window.source_edit.setText("/tmp/example.mp3")
+        window._show_transcript_result(
+            "/tmp/example.mp3",
+            [{"start": 0.0, "end": 1.0, "text": "First."}],
+        )
+
+        window.reader_back_button.click()
+
+        self.assertIs(window.page_stack.currentWidget(), window.initial_page)
+        self.assertEqual(window.source_edit.text(), "")
+        self.assertEqual(window.reader_back_button.toolTip(), "返回首页")
+
     def test_playback_position_highlights_current_segment(self):
         window = MainWindow()
         window._show_transcript_result(

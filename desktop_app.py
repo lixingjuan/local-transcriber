@@ -925,6 +925,15 @@ class MainWindow(QMainWindow):
         reader_layout.setSpacing(15)
 
         reader_header = QHBoxLayout()
+        self.reader_back_button = PointerButton("←")
+        self.reader_back_button.setObjectName("backButton")
+        self.reader_back_button.setFixedSize(34, 34)
+        self.reader_back_button.setToolTip("返回首页")
+        self.reader_back_button.setAccessibleName("返回首页")
+        self.reader_back_button.clicked.connect(self._clear_source)
+        reader_header.addWidget(
+            self.reader_back_button, 0, Qt.AlignmentFlag.AlignTop
+        )
         reader_heading_box = QVBoxLayout()
         self.reader_title = QLabel("转写结果")
         self.reader_title.setObjectName("workspaceHeading")
@@ -934,17 +943,9 @@ class MainWindow(QMainWindow):
         reader_heading_box.addWidget(self.reader_description)
         reader_header.addLayout(reader_heading_box, 1)
 
-        reader_settings_button = PointerButton("调整设置")
-        reader_settings_button.setObjectName("softButton")
-        reader_settings_button.clicked.connect(self._return_to_settings)
-        reader_new_task_button = PointerButton("转写其他文件")
-        reader_new_task_button.setObjectName("softButton")
-        reader_new_task_button.clicked.connect(self._clear_source)
         reader_output_button = PointerButton("在 Finder 中显示")
         reader_output_button.setObjectName("softButton")
         reader_output_button.clicked.connect(self.open_output_dir)
-        reader_header.addWidget(reader_settings_button)
-        reader_header.addWidget(reader_new_task_button)
         reader_header.addWidget(reader_output_button)
         reader_layout.addLayout(reader_header)
 
@@ -1130,6 +1131,11 @@ class MainWindow(QMainWindow):
                 border-radius: 8px; padding: 7px 15px; font-weight: 500;
             }
             QPushButton#softButton:hover { background: #e8f4fd; }
+            QPushButton#backButton {
+                color: #176fbd; background: #f3f9fe; border: 1px solid #bddcf5;
+                border-radius: 8px; padding: 0; font-size: 19px; font-weight: 600;
+            }
+            QPushButton#backButton:hover { background: #e8f4fd; }
             QPushButton#secondaryButton {
                 color: #34363a; background: #ffffff; border: 1px solid #d8dde2;
                 border-radius: 9px; padding: 8px 17px; font-weight: 500;
