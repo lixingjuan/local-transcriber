@@ -1,0 +1,16 @@
+#!/bin/zsh
+
+set -u
+
+launcher_dir="${0:A:h}"
+project_root="${launcher_dir}/../Resources/project"
+python_bin="${project_root}/.venv/bin/python"
+app_script="${project_root}/desktop_app.py"
+
+if [[ ! -x "${python_bin}" || ! -f "${app_script}" ]]; then
+    /usr/bin/osascript -e 'display alert "无法启动本地音视频转文字" message "项目目录或 Python 环境已被移动。请在项目目录重新运行 macos/build_app.sh。" as critical'
+    exit 1
+fi
+
+cd "${project_root}" || exit 1
+exec "${python_bin}" "${app_script}" "$@"

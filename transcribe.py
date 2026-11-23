@@ -8,7 +8,7 @@ import json
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 from urllib.parse import urlparse
 
 
@@ -46,7 +46,17 @@ def is_url(value: str) -> bool:
     return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
 
 
-def download_audio(url: str, download_dir: Path) -> Path:
+CancelCheck = Callable[[], bool]
+
+
+def _raise_if_cancelled(cancel_check: CancelCheck | None) -> None:
+    if cancel_check and cancel_check():
+        raise RuntimeError("操作已取消。")
+
+
+def download_audio(
+    url: str, download_dir: Path, cancel_check: CancelCheck | None = None
+) -> Path:
     try:
         import yt_dlp
     except ImportError as exc:
@@ -55,13 +65,19 @@ def download_audio(url: str, download_dir: Path) -> Path:
         ) from exc
 
     download_dir.mkdir(parents=True, exist_ok=True)
+
+    def check_download_cancelled(_status: dict[str, object]) -> None:
+        _raise_if_cancelled(cancel_check)
+
     options = {
         "format": "bestaudio/best",
         "outtmpl": str(download_dir / "%(title).120B [%(id)s].%(ext)s"),
         "noplaylist": True,
         "restrictfilenames": False,
+        "progress_hooks": [check_download_cancelled],
     }
 
+    _raise_if_cancelled(cancel_check)
     print("正在下载音频…")
     with yt_dlp.YoutubeDL(options) as downloader:
         info = downloader.extract_info(url, download=True)
@@ -69,6 +85,7 @@ def download_audio(url: str, download_dir: Path) -> Path:
         candidates = [item.get("filepath") for item in requested if item.get("filepath")]
         candidates.append(downloader.prepare_filename(info))
 
+    _raise_if_cancelled(cancel_check)
     for candidate in candidates:
         path = Path(candidate)
         if path.is_file():
@@ -83,6 +100,7 @@ def transcribe(
     model_name: str,
     language: str | None,
     task: str,
+    cancel_check: CancelCheck | None = None,
 ) -> tuple[list[TranscriptSegment], list[TranscriptWord], dict[str, object]]:
     try:
         from faster_whisper import WhisperModel
@@ -91,8 +109,10 @@ def transcribe(
             "缺少 faster-whisper。请先运行：python -m pip install -r requirements.txt"
         ) from exc
 
+    _raise_if_cancelled(cancel_check)
     print(f"正在加载模型：{model_name}（首次使用会免费下载模型）")
     model = WhisperModel(model_name, device="cpu", compute_type="int8")
+    _raise_if_cancelled(cancel_check)
     raw_segments, info = model.transcribe(
         str(media_path),
         language=language,
@@ -106,6 +126,7 @@ def transcribe(
     segments: list[TranscriptSegment] = []
     words: list[TranscriptWord] = []
     for segment in raw_segments:
+        _raise_if_cancelled(cancel_check)
         text = segment.text.strip()
         if not text:
             continue
@@ -128,7 +149,11 @@ def transcribe(
     return segments, words, metadata
 
 
-def diarize(media_path: Path, num_speakers: int | None) -> list[SpeakerSpan]:
+def diarize(
+    media_path: Path,
+    num_speakers: int | None,
+    cancel_check: CancelCheck | None = None,
+) -> list[SpeakerSpan]:
     try:
         import torch
         from faster_whisper.audio import decode_audio
@@ -139,6 +164,7 @@ def diarize(media_path: Path, num_speakers: int | None) -> list[SpeakerSpan]:
             "缺少说话人分离依赖。请运行：python -m pip install -r requirements.txt"
         ) from exc
 
+    _raise_if_cancelled(cancel_check)
     token = get_token()
     if not token:
         raise RuntimeError(
@@ -156,6 +182,7 @@ def diarize(media_path: Path, num_speakers: int | None) -> list[SpeakerSpan]:
             "并且 Hugging Face Token 具有读取权限。"
         ) from exc
 
+    _raise_if_cancelled(cancel_check)
     print("正在识别不同说话人…")
     audio = decode_audio(str(media_path), sampling_rate=16_000)
     waveform = torch.from_numpy(audio).unsqueeze(0)
@@ -167,6 +194,7 @@ def diarize(media_path: Path, num_speakers: int | None) -> list[SpeakerSpan]:
     except Exception as exc:
         raise RuntimeError(f"说话人分离失败：{exc}") from exc
 
+    _raise_if_cancelled(cancel_check)
     annotation = getattr(result, "speaker_diarization", result)
     spans = [
         SpeakerSpan(turn.start, turn.end, str(speaker))
