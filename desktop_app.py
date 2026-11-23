@@ -97,7 +97,24 @@ MODEL_DETAILS = {
     "高精度（medium）": "准确率更高，但耗时和内存占用明显增加。",
     "最高精度（large-v3）": "效果最好，下载体积、耗时和内存占用最高。",
 }
+PLAYBACK_SPEEDS = {
+    "0.75×": 0.75,
+    "1.0×": 1.0,
+    "1.25×": 1.25,
+    "1.5×": 1.5,
+    "2.0×": 2.0,
+}
+SEGMENT_REPEAT_COUNTS: dict[str, int | None] = {
+    "1 遍": 1,
+    "2 遍": 2,
+    "3 遍": 3,
+    "5 遍": 5,
+    "无限": None,
+}
+SEGMENT_REPEAT_TOLERANCE_MS = 120
 DESKTOP_LANGUAGE = "en"
+
+
 class SoftBackground(QWidget):
     """Warm app background with a restrained blue glow."""
 
@@ -532,6 +549,10 @@ class MainWindow(QMainWindow):
         self._active_transcript_row = -1
         self._player_duration = 0
         self._pending_seek_position: int | None = None
+        self._repeat_segment_row = -1
+        self._repeat_iteration = 1
+        self._repeat_seek_in_progress = False
+        self._user_seeking = False
         self.settings = QSettings("LocalTranscriber", "LocalTranscriber")
 
         self.audio_output = QAudioOutput(self)
@@ -937,9 +958,11 @@ class MainWindow(QMainWindow):
 
         player_panel = QFrame()
         player_panel.setObjectName("playerPanel")
-        player_layout = QHBoxLayout(player_panel)
+        player_layout = QVBoxLayout(player_panel)
         player_layout.setContentsMargins(15, 11, 15, 11)
-        player_layout.setSpacing(11)
+        player_layout.setSpacing(8)
+        playback_row = QHBoxLayout()
+        playback_row.setSpacing(11)
         self.play_button = PointerButton("▶")
         self.play_button.setObjectName("playButton")
         self.play_button.setFixedSize(38, 34)
@@ -951,12 +974,44 @@ class MainWindow(QMainWindow):
         self.player_slider.setRange(0, 0)
         self.player_slider.setAccessibleName("播放进度")
         self.player_slider.sliderMoved.connect(self.media_player.setPosition)
+        self.player_slider.sliderPressed.connect(self._on_seek_started)
+        self.player_slider.sliderReleased.connect(self._on_seek_finished)
         self.duration_label = QLabel("00:00")
         self.duration_label.setObjectName("playerTime")
-        player_layout.addWidget(self.play_button)
-        player_layout.addWidget(self.current_time_label)
-        player_layout.addWidget(self.player_slider, 1)
-        player_layout.addWidget(self.duration_label)
+        playback_row.addWidget(self.play_button)
+        playback_row.addWidget(self.current_time_label)
+        playback_row.addWidget(self.player_slider, 1)
+        playback_row.addWidget(self.duration_label)
+        player_layout.addLayout(playback_row)
+
+        playback_settings_row = QHBoxLayout()
+        playback_settings_row.setSpacing(8)
+        self.repeat_status_label = QLabel("正常播放")
+        self.repeat_status_label.setObjectName("repeatStatus")
+        playback_settings_row.addWidget(self.repeat_status_label)
+        playback_settings_row.addStretch()
+        speed_label = QLabel("倍速")
+        speed_label.setObjectName("playerTime")
+        self.speed_combo = CleanComboBox()
+        self.speed_combo.addItems(PLAYBACK_SPEEDS.keys())
+        self.speed_combo.setCurrentText("1.0×")
+        self.speed_combo.setFixedWidth(105)
+        self.speed_combo.setAccessibleName("播放速度")
+        self.speed_combo.currentTextChanged.connect(self._on_speed_changed)
+        repeat_label = QLabel("每段播放")
+        repeat_label.setObjectName("playerTime")
+        self.repeat_combo = CleanComboBox()
+        self.repeat_combo.addItems(SEGMENT_REPEAT_COUNTS.keys())
+        self.repeat_combo.setCurrentText("1 遍")
+        self.repeat_combo.setFixedWidth(110)
+        self.repeat_combo.setAccessibleName("每段播放次数")
+        self.repeat_combo.currentTextChanged.connect(self._on_repeat_count_changed)
+        playback_settings_row.addWidget(speed_label)
+        playback_settings_row.addWidget(self.speed_combo)
+        playback_settings_row.addSpacing(8)
+        playback_settings_row.addWidget(repeat_label)
+        playback_settings_row.addWidget(self.repeat_combo)
+        player_layout.addLayout(playback_settings_row)
         reader_layout.addWidget(player_panel)
         self.page_stack.addWidget(self.reader_page)
 
@@ -1029,6 +1084,10 @@ class MainWindow(QMainWindow):
                 color: #155d9c; background: #e3f1fc;
             }
             QLabel#playerTime { color: #666a70; font-size: 12px; }
+            QLabel#repeatStatus {
+                color: #176fbd; background: #e8f3fc; border-radius: 8px;
+                padding: 4px 9px; font-size: 12px;
+            }
             QPushButton#playButton {
                 color: white; background: #2787e3; border: none;
                 border-radius: 17px; font-size: 14px;
@@ -1235,12 +1294,17 @@ class MainWindow(QMainWindow):
         self._active_transcript_row = -1
         self._player_duration = 0
         self._pending_seek_position = None
+        self._repeat_segment_row = -1
+        self._repeat_iteration = 1
+        self._repeat_seek_in_progress = False
+        self._user_seeking = False
         self.transcript_list.clear()
         self.player_slider.setRange(0, 0)
         self.current_time_label.setText("00:00")
         self.duration_label.setText("00:00")
         self.play_button.setText("▶")
         self.play_button.setAccessibleName("播放")
+        self._update_repeat_status()
         self.log_edit.clear()
         self.output_name_edit.clear()
         self._output_name_user_edited = False
@@ -1556,6 +1620,84 @@ class MainWindow(QMainWindow):
             return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
         return f"{minutes:02d}:{seconds:02d}"
 
+    def _segment_row_at_position(self, position: int) -> int:
+        row = bisect_right(self._transcript_starts, position) - 1
+        if row < 0 or position > self._transcript_ends[row]:
+            return -1
+        return row
+
+    def _repeat_target(self) -> int | None:
+        return SEGMENT_REPEAT_COUNTS[self.repeat_combo.currentText()]
+
+    def _update_repeat_status(self) -> None:
+        target = self._repeat_target()
+        if target == 1:
+            text = "正常播放"
+        elif target is None:
+            text = f"第 {self._repeat_iteration} 遍 · 无限循环"
+        else:
+            text = f"第 {self._repeat_iteration} / {target} 遍"
+        self.repeat_status_label.setText(text)
+
+    def _reset_repeat_progress(self, row: int = -1) -> None:
+        self._repeat_segment_row = row
+        self._repeat_iteration = 1
+        self._repeat_seek_in_progress = False
+        self._update_repeat_status()
+
+    def _handle_segment_repeat(self, position: int) -> bool:
+        target = self._repeat_target()
+        row = self._repeat_segment_row
+        if (
+            target == 1
+            or self._user_seeking
+            or row < 0
+            or row >= len(self._transcript_starts)
+            or self.media_player.playbackState()
+            != QMediaPlayer.PlaybackState.PlayingState
+        ):
+            return False
+
+        boundary = max(
+            self._transcript_starts[row],
+            self._transcript_ends[row] - SEGMENT_REPEAT_TOLERANCE_MS,
+        )
+        if self._repeat_seek_in_progress:
+            if position < boundary:
+                self._repeat_seek_in_progress = False
+            else:
+                return True
+        if position < boundary:
+            return False
+        if target is not None and self._repeat_iteration >= target:
+            return False
+
+        self._repeat_iteration += 1
+        self._repeat_seek_in_progress = True
+        self._update_repeat_status()
+        self.media_player.setPosition(self._transcript_starts[row])
+        self.media_player.play()
+        return True
+
+    @Slot(str)
+    def _on_speed_changed(self, label: str) -> None:
+        self.media_player.setPlaybackRate(PLAYBACK_SPEEDS[label])
+
+    @Slot(str)
+    def _on_repeat_count_changed(self, _label: str) -> None:
+        row = self._segment_row_at_position(self.media_player.position())
+        self._reset_repeat_progress(row)
+
+    @Slot()
+    def _on_seek_started(self) -> None:
+        self._user_seeking = True
+
+    @Slot()
+    def _on_seek_finished(self) -> None:
+        self._user_seeking = False
+        row = self._segment_row_at_position(self.media_player.position())
+        self._reset_repeat_progress(row)
+
     def _show_transcript_result(
         self, media_path: str, transcript_items: list[dict[str, object]]
     ) -> None:
@@ -1569,6 +1711,7 @@ class MainWindow(QMainWindow):
         ]
         self._active_transcript_row = -1
         self._pending_seek_position = None
+        self._reset_repeat_progress()
         self.transcript_list.clear()
         for item_data in transcript_items:
             start = float(item_data["start"])
@@ -1592,6 +1735,7 @@ class MainWindow(QMainWindow):
     @Slot(QListWidgetItem)
     def _on_transcript_item_clicked(self, item: QListWidgetItem) -> None:
         position = int(item.data(Qt.ItemDataRole.UserRole) or 0)
+        self._reset_repeat_progress(self.transcript_list.row(item))
         self._pending_seek_position = position
         self.media_player.setPosition(position)
         self.media_player.play()
@@ -1608,6 +1752,7 @@ class MainWindow(QMainWindow):
             self._player_duration
             and self.media_player.position() >= self._player_duration
         ):
+            self._reset_repeat_progress(0 if self._transcript_starts else -1)
             self.media_player.setPosition(0)
         self.media_player.play()
 
@@ -1616,9 +1761,11 @@ class MainWindow(QMainWindow):
         if not self.player_slider.isSliderDown():
             self.player_slider.setValue(position)
         self.current_time_label.setText(self._format_player_time(position))
-        row = bisect_right(self._transcript_starts, position) - 1
-        if row >= 0 and position > self._transcript_ends[row]:
-            row = -1
+        if self._handle_segment_repeat(position):
+            return
+        row = self._segment_row_at_position(position)
+        if row >= 0 and row != self._repeat_segment_row:
+            self._reset_repeat_progress(row)
         if row == self._active_transcript_row:
             return
         self._active_transcript_row = row

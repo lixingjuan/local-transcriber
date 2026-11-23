@@ -8,6 +8,7 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt
+from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtWidgets import QApplication
 
 from desktop_app import (
@@ -283,6 +284,59 @@ class DesktopAppTests(unittest.TestCase):
 
         self.assertEqual(fake_player.position, 3250)
         self.assertTrue(fake_player.played)
+
+    def test_playback_speed_control_updates_player(self):
+        class FakePlayer:
+            def __init__(self):
+                self.rate = None
+
+            def setPlaybackRate(self, rate):
+                self.rate = rate
+
+        window = MainWindow()
+        fake_player = FakePlayer()
+        window.media_player = fake_player
+
+        window.speed_combo.setCurrentText("1.5×")
+
+        self.assertEqual(fake_player.rate, 1.5)
+
+    def test_segment_repeats_requested_number_then_continues(self):
+        class FakePlayingPlayer:
+            def __init__(self):
+                self.current_position = 0
+                self.seek_positions = []
+
+            def position(self):
+                return self.current_position
+
+            def playbackState(self):
+                return QMediaPlayer.PlaybackState.PlayingState
+
+            def setPosition(self, position):
+                self.current_position = position
+                self.seek_positions.append(position)
+
+            def play(self):
+                pass
+
+        window = MainWindow()
+        window._show_transcript_result(
+            "/tmp/example.mp3",
+            [{"start": 0.0, "end": 1.0, "text": "Repeat me."}],
+        )
+        fake_player = FakePlayingPlayer()
+        window.media_player = fake_player
+        window.repeat_combo.setCurrentText("3 遍")
+
+        window._on_player_position_changed(900)
+        window._on_player_position_changed(0)
+        window._on_player_position_changed(900)
+        window._on_player_position_changed(0)
+        window._on_player_position_changed(900)
+
+        self.assertEqual(fake_player.seek_positions, [0, 0])
+        self.assertEqual(window.repeat_status_label.text(), "第 3 / 3 遍")
 
     @patch("desktop_app.write_outputs")
     @patch("desktop_app.transcribe")
