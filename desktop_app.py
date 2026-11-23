@@ -33,10 +33,12 @@ from PySide6.QtGui import (
     QDesktopServices,
     QDragEnterEvent,
     QDropEvent,
+    QKeySequence,
     QPainter,
     QPalette,
     QPen,
     QRadialGradient,
+    QShortcut,
 )
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
@@ -1211,6 +1213,7 @@ class MainWindow(QMainWindow):
         self.play_button.setObjectName("playButton")
         self.play_button.setFixedSize(38, 34)
         self.play_button.setAccessibleName("播放")
+        self.play_button.setToolTip("播放/暂停（空格键）")
         self.play_button.clicked.connect(self._toggle_playback)
         self.current_time_label = QLabel("00:00")
         self.current_time_label.setObjectName("playerTime")
@@ -1257,6 +1260,14 @@ class MainWindow(QMainWindow):
         playback_settings_row.addWidget(self.repeat_combo)
         player_layout.addLayout(playback_settings_row)
         reader_layout.addWidget(player_panel)
+        self.play_pause_shortcut = QShortcut(
+            QKeySequence(Qt.Key.Key_Space), self.reader_page
+        )
+        self.play_pause_shortcut.setContext(
+            Qt.ShortcutContext.WidgetWithChildrenShortcut
+        )
+        self.play_pause_shortcut.setAutoRepeat(False)
+        self.play_pause_shortcut.activated.connect(self._toggle_playback)
         self.page_stack.addWidget(self.reader_page)
 
         # Compatibility alias for the previous details visibility helpers.

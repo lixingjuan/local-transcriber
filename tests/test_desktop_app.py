@@ -9,6 +9,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt
 from PySide6.QtMultimedia import QMediaPlayer
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from desktop_app import (
@@ -441,6 +442,52 @@ class DesktopAppTests(unittest.TestCase):
         window.speed_combo.setCurrentText("1.5×")
 
         self.assertEqual(fake_player.rate, 1.5)
+
+    def test_space_key_toggles_playback_on_result_page(self):
+        class FakePlayer:
+            def __init__(self):
+                self.state = QMediaPlayer.PlaybackState.StoppedState
+                self.play_count = 0
+                self.pause_count = 0
+
+            def playbackState(self):
+                return self.state
+
+            def position(self):
+                return 0
+
+            def play(self):
+                self.state = QMediaPlayer.PlaybackState.PlayingState
+                self.play_count += 1
+
+            def pause(self):
+                self.state = QMediaPlayer.PlaybackState.PausedState
+                self.pause_count += 1
+
+        window = MainWindow()
+        window._show_transcript_result(
+            "/tmp/example.mp3",
+            [{"start": 0.0, "end": 1.0, "text": "Listen."}],
+        )
+        fake_player = FakePlayer()
+        window.media_player = fake_player
+        window.show()
+        window.transcript_list.setFocus()
+        self.app.processEvents()
+
+        QTest.keyClick(window.transcript_list, Qt.Key.Key_Space)
+        QTest.keyClick(window.transcript_list, Qt.Key.Key_Space)
+
+        self.assertEqual(fake_player.play_count, 1)
+        self.assertEqual(fake_player.pause_count, 1)
+        self.assertEqual(window.play_button.toolTip(), "播放/暂停（空格键）")
+
+        window.page_stack.setCurrentWidget(window.initial_page)
+        window.setFocus()
+        self.app.processEvents()
+        QTest.keyClick(window, Qt.Key.Key_Space)
+        self.assertEqual(fake_player.play_count, 1)
+        self.assertEqual(fake_player.pause_count, 1)
 
     def test_segment_repeats_requested_number_then_continues(self):
         class FakePlayingPlayer:
