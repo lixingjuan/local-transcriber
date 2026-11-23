@@ -10,10 +10,22 @@ import json
 import sys
 import threading
 import traceback
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from PySide6.QtCore import QEvent, QObject, QPointF, QSettings, Qt, QThread, QUrl, Signal, Slot
+from PySide6.QtCore import (
+    QEvent,
+    QObject,
+    QPointF,
+    QSettings,
+    QStandardPaths,
+    Qt,
+    QThread,
+    QUrl,
+    Signal,
+    Slot,
+)
 from PySide6.QtGui import (
     QColor,
     QDesktopServices,
@@ -54,6 +66,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+from history_store import HistoryStore, TranscriptionRecord
 
 from transcribe import (
     build_dialogue,
@@ -189,6 +203,42 @@ class PointerButton(QPushButton):
             else Qt.CursorShape.ArrowCursor
         )
         self.setCursor(shape)
+
+
+class ElidedLabel(QLabel):
+    """Single-line label that elides and restores text as its width changes."""
+
+    def __init__(
+        self, text: str = "", parent: QWidget | None = None
+    ) -> None:
+        super().__init__("", parent)
+        self._full_text = ""
+        self.setMinimumWidth(0)
+        self.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
+        self.setText(text)
+
+    def setText(self, text: str) -> None:
+        self._full_text = text
+        self.setToolTip(text)
+        self._sync_text()
+
+    def fullText(self) -> str:
+        return self._full_text
+
+    def resizeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        super().resizeEvent(event)
+        self._sync_text()
+
+    def _sync_text(self) -> None:
+        width = max(0, self.contentsRect().width())
+        visible = self.fontMetrics().elidedText(
+            self._full_text,
+            Qt.TextElideMode.ElideRight,
+            width,
+        )
+        super().setText(visible)
 
 
 class LinkMetadataWorker(QObject):
@@ -532,8 +582,122 @@ class LinkImportDialog(QDialog):
         self.error_label.setVisible(bool(value) and not valid)
 
 
+class HistoryDialog(QDialog):
+    open_requested = Signal(str)
+    remove_requested = Signal(str)
+
+    def __init__(
+        self, records: list[TranscriptionRecord], parent: QWidget | None = None
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("转写记录")
+        self.setModal(True)
+        self.resize(680, 460)
+        self.setMinimumSize(560, 360)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 20, 22, 18)
+        layout.setSpacing(12)
+        title = QLabel("转写记录")
+        title.setObjectName("dialogTitle")
+        description = QLabel("选择一条记录，直接继续听读和定位。记录仅保存在本机。")
+        description.setObjectName("secondaryText")
+        layout.addWidget(title)
+        layout.addWidget(description)
+
+        self.record_list = QListWidget()
+        self.record_list.setObjectName("historyList")
+        self.record_list.setAlternatingRowColors(False)
+        self.record_list.itemSelectionChanged.connect(self._update_actions)
+        self.record_list.itemDoubleClicked.connect(lambda _item: self._open_current())
+        layout.addWidget(self.record_list, 1)
+
+        action_row = QHBoxLayout()
+        self.remove_button = PointerButton("移除记录")
+        self.remove_button.setObjectName("secondaryButton")
+        self.remove_button.clicked.connect(self._remove_current)
+        close_button = PointerButton("关闭")
+        close_button.setObjectName("secondaryButton")
+        close_button.clicked.connect(self.reject)
+        self.open_button = PointerButton("打开")
+        self.open_button.setObjectName("dialogPrimaryButton")
+        self.open_button.clicked.connect(self._open_current)
+        action_row.addWidget(self.remove_button)
+        action_row.addStretch()
+        action_row.addWidget(close_button)
+        action_row.addWidget(self.open_button)
+        layout.addLayout(action_row)
+        self.set_records(records)
+
+    @staticmethod
+    def _format_duration(seconds: float) -> str:
+        total = max(0, round(seconds))
+        hours, remainder = divmod(total, 3600)
+        minutes, secs = divmod(remainder, 60)
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+    @staticmethod
+    def _format_date(value: str) -> str:
+        try:
+            parsed = datetime.fromisoformat(value)
+            return parsed.astimezone().strftime("%Y-%m-%d %H:%M")
+        except ValueError:
+            return value
+
+    def set_records(self, records: list[TranscriptionRecord]) -> None:
+        self.record_list.clear()
+        if not records:
+            empty_item = QListWidgetItem("暂无转写记录\n完成一次转写或导入 JSON 后会显示在这里。")
+            empty_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            empty_item.setFlags(Qt.ItemFlag.NoItemFlags)
+            self.record_list.addItem(empty_item)
+        for record in records:
+            details = [self._format_date(record.last_opened_at)]
+            if record.duration_seconds:
+                details.append(self._format_duration(record.duration_seconds))
+            details.append(f"{record.segment_count} 个段落")
+            if not Path(record.result_path).is_file():
+                details.append("结果文件已移动")
+            elif not Path(record.media_path).is_file():
+                details.append("源媒体已移动")
+            item = QListWidgetItem(
+                f"{record.title}\n{'  ·  '.join(details)}"
+            )
+            item.setData(Qt.ItemDataRole.UserRole, record.id)
+            item.setToolTip(record.result_path)
+            self.record_list.addItem(item)
+        if self.record_list.count():
+            self.record_list.setCurrentRow(0)
+        self._update_actions()
+
+    def _current_record_id(self) -> str | None:
+        item = self.record_list.currentItem()
+        if item is None:
+            return None
+        value = item.data(Qt.ItemDataRole.UserRole)
+        return str(value) if value else None
+
+    @Slot()
+    def _update_actions(self) -> None:
+        available = self._current_record_id() is not None
+        self.open_button.setEnabled(available)
+        self.remove_button.setEnabled(available)
+
+    @Slot()
+    def _open_current(self) -> None:
+        record_id = self._current_record_id()
+        if record_id is not None:
+            self.open_requested.emit(record_id)
+
+    @Slot()
+    def _remove_current(self) -> None:
+        record_id = self._current_record_id()
+        if record_id is not None:
+            self.remove_requested.emit(record_id)
+
+
 class MainWindow(QMainWindow):
-    def __init__(self) -> None:
+    def __init__(self, history_store: HistoryStore | None = None) -> None:
         super().__init__()
         self.thread: QThread | None = None
         self.worker: TranscriptionWorker | None = None
@@ -554,6 +718,14 @@ class MainWindow(QMainWindow):
         self._repeat_seek_in_progress = False
         self._user_seeking = False
         self.settings = QSettings("LocalTranscriber", "LocalTranscriber")
+        history_root = Path(
+            QStandardPaths.writableLocation(
+                QStandardPaths.StandardLocation.AppDataLocation
+            )
+        )
+        self.history_store = history_store or HistoryStore(
+            history_root / "transcription_history.json"
+        )
 
         self.audio_output = QAudioOutput(self)
         self.audio_output.setVolume(1.0)
@@ -627,15 +799,19 @@ class MainWindow(QMainWindow):
         result_icon.setFixedSize(38, 38)
         result_copy = QVBoxLayout()
         result_copy.setSpacing(2)
-        result_title = QLabel("打开转写结果")
+        result_title = QLabel("转写记录")
         result_title.setObjectName("sourceName")
-        result_description = QLabel("选择之前生成的 JSON，继续听读和定位")
+        result_description = QLabel("快速继续最近的听读，或导入已有 JSON")
         result_description.setObjectName("secondaryText")
         result_copy.addWidget(result_title)
         result_copy.addWidget(result_description)
         existing_result_layout.addWidget(result_icon)
         existing_result_layout.addLayout(result_copy, 1)
-        self.open_result_button = PointerButton("选择结果…")
+        self.history_button = PointerButton("查看记录")
+        self.history_button.setObjectName("softButton")
+        self.history_button.clicked.connect(self.show_history)
+        existing_result_layout.addWidget(self.history_button)
+        self.open_result_button = PointerButton("导入 JSON")
         self.open_result_button.setObjectName("softButton")
         self.open_result_button.clicked.connect(self.open_existing_result)
         existing_result_layout.addWidget(self.open_result_button)
@@ -935,7 +1111,7 @@ class MainWindow(QMainWindow):
             self.reader_back_button, 0, Qt.AlignmentFlag.AlignTop
         )
         reader_heading_box = QVBoxLayout()
-        self.reader_title = QLabel("转写结果")
+        self.reader_title = ElidedLabel("转写结果")
         self.reader_title.setObjectName("workspaceHeading")
         self.reader_description = QLabel("点击任意段落，即可从对应位置播放原声。")
         self.reader_description.setObjectName("secondaryText")
@@ -943,9 +1119,13 @@ class MainWindow(QMainWindow):
         reader_heading_box.addWidget(self.reader_description)
         reader_header.addLayout(reader_heading_box, 1)
 
+        reader_history_button = PointerButton("转写记录")
+        reader_history_button.setObjectName("softButton")
+        reader_history_button.clicked.connect(self.show_history)
         reader_output_button = PointerButton("在 Finder 中显示")
         reader_output_button.setObjectName("softButton")
         reader_output_button.clicked.connect(self.open_output_dir)
+        reader_header.addWidget(reader_history_button)
         reader_header.addWidget(reader_output_button)
         reader_layout.addLayout(reader_header)
 
@@ -1082,6 +1262,16 @@ class MainWindow(QMainWindow):
             }
             QListWidget#transcriptList::item:hover { background: #f2f7fb; }
             QListWidget#transcriptList::item:selected {
+                color: #155d9c; background: #e3f1fc;
+            }
+            QListWidget#historyList {
+                color: #25272a; background: #fbfcfd; border: 1px solid #e3e9ee;
+                border-radius: 10px; padding: 5px; outline: none;
+            }
+            QListWidget#historyList::item {
+                border-radius: 8px; padding: 11px 12px; margin: 2px;
+            }
+            QListWidget#historyList::item:selected {
                 color: #155d9c; background: #e3f1fc;
             }
             QLabel#playerTime { color: #666a70; font-size: 12px; }
@@ -1337,6 +1527,103 @@ class MainWindow(QMainWindow):
         self.set_source(url)
 
     @Slot()
+    def show_history(self) -> None:
+        self.media_player.pause()
+        dialog = HistoryDialog(self.history_store.list_records(), self)
+        dialog.open_requested.connect(
+            lambda record_id: self._open_history_record(record_id, dialog)
+        )
+        dialog.remove_requested.connect(
+            lambda record_id: self._remove_history_record(record_id, dialog)
+        )
+        dialog.exec()
+
+    def _open_history_record(
+        self, record_id: str, dialog: HistoryDialog
+    ) -> None:
+        record = self.history_store.get(record_id)
+        if record is None:
+            dialog.set_records(self.history_store.list_records())
+            return
+
+        result_path = Path(record.result_path)
+        if not result_path.is_file():
+            replacement, _ = QFileDialog.getOpenFileName(
+                dialog,
+                "重新选择这条记录的转写 JSON",
+                str(result_path.parent),
+                "转写结果 (*.json);;所有文件 (*)",
+            )
+            if not replacement:
+                return
+            result_path = Path(replacement)
+        try:
+            opened = self._open_existing_result_path(result_path)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            QMessageBox.critical(dialog, "无法打开转写记录", str(exc))
+            return
+        if opened:
+            self.reader_title.setText(record.title)
+            resolved_result = str(result_path.expanduser().resolve())
+            if resolved_result != record.result_path:
+                self.history_store.remove(record.id)
+            dialog.accept()
+
+    def _remove_history_record(
+        self, record_id: str, dialog: HistoryDialog
+    ) -> None:
+        prompt = QMessageBox(dialog)
+        prompt.setWindowTitle("移除转写记录？")
+        prompt.setText("只会移除应用中的记录，不会删除音视频或转写结果文件。")
+        remove_button = prompt.addButton(
+            "移除记录", QMessageBox.ButtonRole.DestructiveRole
+        )
+        cancel_button = prompt.addButton(
+            "取消", QMessageBox.ButtonRole.RejectRole
+        )
+        prompt.setDefaultButton(cancel_button)
+        prompt.exec()
+        if prompt.clickedButton() is not remove_button:
+            return
+        self.history_store.remove(record_id)
+        dialog.set_records(self.history_store.list_records())
+
+    def _register_history_record(
+        self,
+        result_path: Path,
+        media_path: Path,
+        transcript_items: list[dict[str, object]],
+        metadata: dict[str, object] | None = None,
+    ) -> None:
+        metadata = metadata or {}
+        duration = metadata.get("duration_seconds", 0.0)
+        try:
+            duration_seconds = float(duration)
+        except (TypeError, ValueError):
+            duration_seconds = 0.0
+        if not duration_seconds and transcript_items:
+            duration_seconds = max(float(item["end"]) for item in transcript_items)
+        title = self._result_title(result_path)
+        try:
+            self.history_store.upsert(
+                title=title,
+                result_path=result_path,
+                media_path=media_path,
+                duration_seconds=duration_seconds,
+                segment_count=len(transcript_items),
+                language=str(metadata.get("language", "")),
+                model=str(metadata.get("model", "")),
+            )
+        except OSError as exc:
+            self.log_edit.appendPlainText(f"无法保存转写记录：{exc}")
+
+    @staticmethod
+    def _result_title(result_path: Path) -> str:
+        if result_path.name.endswith(".dialogue.json"):
+            return result_path.name.removesuffix(".dialogue.json")
+        return result_path.stem
+
+    @Slot()
     def open_existing_result(self) -> None:
         result_file, _ = QFileDialog.getOpenFileName(
             self,
@@ -1410,6 +1697,9 @@ class MainWindow(QMainWindow):
         result_path = result_path.expanduser().resolve()
         payload = json.loads(result_path.read_text(encoding="utf-8"))
         transcript_items, recorded_source = self._parse_transcript_payload(payload)
+        history_metadata: dict[str, object] = {}
+        if isinstance(payload, dict) and isinstance(payload.get("metadata"), dict):
+            history_metadata = dict(payload["metadata"])
 
         if recorded_source is None and result_path.name.endswith(".dialogue.json"):
             base_name = result_path.name.removesuffix(".dialogue.json") + ".json"
@@ -1418,10 +1708,10 @@ class MainWindow(QMainWindow):
                 base_payload = json.loads(base_path.read_text(encoding="utf-8"))
                 if isinstance(base_payload, dict):
                     metadata = base_payload.get("metadata")
-                    if isinstance(metadata, dict) and isinstance(
-                        metadata.get("source"), str
-                    ):
-                        recorded_source = metadata["source"]
+                    if isinstance(metadata, dict):
+                        history_metadata = dict(metadata)
+                        if isinstance(metadata.get("source"), str):
+                            recorded_source = metadata["source"]
 
         media_path = self._find_recorded_media(recorded_source, result_path)
         if media_path is None:
@@ -1440,9 +1730,14 @@ class MainWindow(QMainWindow):
         self.output_edit.setText(str(result_path.parent))
         self._update_output_summary(result_path.parent)
         self._task_outcome = "complete"
-        self.reader_title.setText("转写结果")
-        self.reader_title.setToolTip(str(result_path))
+        self.reader_title.setText(self._result_title(result_path))
         self._show_transcript_result(str(media_path), transcript_items)
+        self._register_history_record(
+            result_path,
+            media_path,
+            transcript_items,
+            history_metadata,
+        )
         return True
 
     @Slot()
@@ -1841,7 +2136,32 @@ class MainWindow(QMainWindow):
         self.back_to_settings_button.setVisible(True)
         self.new_task_button.setVisible(True)
         self._set_stage_state("complete")
+        result_path = next(
+            (
+                Path(path)
+                for path in paths
+                if path.endswith(".json") and not path.endswith(".dialogue.json")
+            ),
+            None,
+        )
         self._show_transcript_result(media_path, transcript_items)
+        if result_path is not None:
+            self.reader_title.setText(self._result_title(result_path))
+            metadata: dict[str, object] = {}
+            try:
+                payload = json.loads(result_path.read_text(encoding="utf-8"))
+                if isinstance(payload, dict) and isinstance(
+                    payload.get("metadata"), dict
+                ):
+                    metadata = dict(payload["metadata"])
+            except (OSError, json.JSONDecodeError):
+                pass
+            self._register_history_record(
+                result_path,
+                Path(media_path),
+                transcript_items,
+                metadata,
+            )
 
     @Slot(str)
     def _on_failed(self, message: str) -> None:

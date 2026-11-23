@@ -13,10 +13,13 @@ from PySide6.QtWidgets import QApplication
 
 from desktop_app import (
     DESKTOP_LANGUAGE,
+    ElidedLabel,
+    HistoryDialog,
     LinkImportDialog,
     MainWindow,
     TranscriptionWorker,
 )
+from history_store import HistoryStore
 from transcribe import TranscriptSegment
 
 
@@ -61,6 +64,22 @@ class DesktopAppTests(unittest.TestCase):
     def test_desktop_language_is_fixed_to_english(self):
         self.assertEqual(DESKTOP_LANGUAGE, "en")
 
+    def test_elided_title_adapts_to_available_width(self):
+        title = "A very long transcription title that should adapt to the window"
+        label = ElidedLabel(title)
+        label.show()
+
+        label.resize(130, 30)
+        self.app.processEvents()
+        narrow_text = label.text()
+        label.resize(1000, 30)
+        self.app.processEvents()
+
+        self.assertTrue(narrow_text.endswith("…"))
+        self.assertEqual(label.text(), title)
+        self.assertEqual(label.fullText(), title)
+        self.assertEqual(label.toolTip(), title)
+
     def test_initial_state_only_shows_import_page(self):
         window = MainWindow()
 
@@ -68,12 +87,14 @@ class DesktopAppTests(unittest.TestCase):
         self.assertFalse(window.workspace_page.isVisibleTo(window))
         self.assertEqual(window.initial_content.width(), 820)
         self.assertEqual(window.drop_area.height(), 300)
-        self.assertEqual(window.open_result_button.text(), "选择结果…")
+        self.assertEqual(window.history_button.text(), "查看记录")
+        self.assertEqual(window.open_result_button.text(), "导入 JSON")
 
     def test_existing_result_opens_reader_with_recorded_media(self):
-        window = MainWindow()
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
+            history_store = HistoryStore(folder / "history.json")
+            window = MainWindow(history_store)
             media_path = folder / "meeting.mp3"
             media_path.write_bytes(b"")
             result_path = folder / "meeting.json"
@@ -94,8 +115,85 @@ class DesktopAppTests(unittest.TestCase):
             self.assertTrue(opened)
             self.assertIs(window.page_stack.currentWidget(), window.reader_page)
             self.assertEqual(window.transcript_list.count(), 1)
+            self.assertEqual(window.reader_title.text(), "meeting")
             self.assertEqual(window.last_output_dir, folder.resolve())
             self.assertEqual(window.source_edit.text(), str(media_path.resolve()))
+            records = history_store.list_records()
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0].title, "meeting")
+
+    def test_completed_transcription_is_added_to_history(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            history_store = HistoryStore(folder / "history.json")
+            window = MainWindow(history_store)
+            media_path = folder / "interview.m4a"
+            media_path.write_bytes(b"")
+            result_path = folder / "interview.json"
+            result_path.write_text(
+                json.dumps(
+                    {
+                        "metadata": {
+                            "source": str(media_path),
+                            "duration_seconds": 42.0,
+                            "language": "en",
+                            "model": "small",
+                        },
+                        "segments": [
+                            {"start": 0.0, "end": 2.0, "text": "Hello."}
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            window._on_completed(
+                [str(result_path)],
+                str(folder),
+                str(media_path),
+                [{"start": 0.0, "end": 2.0, "text": "Hello."}],
+            )
+
+            records = history_store.list_records()
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0].title, "interview")
+            self.assertEqual(records[0].duration_seconds, 42.0)
+            self.assertEqual(records[0].segment_count, 1)
+            self.assertEqual(window.reader_title.text(), "interview")
+
+    def test_history_record_opens_without_selecting_json_again(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            history_store = HistoryStore(folder / "history.json")
+            media_path = folder / "lesson.mp3"
+            media_path.write_bytes(b"")
+            result_path = folder / "lesson.json"
+            result_path.write_text(
+                json.dumps(
+                    {
+                        "metadata": {"source": str(media_path)},
+                        "segments": [
+                            {"start": 0.0, "end": 1.0, "text": "Listen."}
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            record = history_store.upsert(
+                title="Lesson",
+                result_path=result_path,
+                media_path=media_path,
+                segment_count=1,
+            )
+            window = MainWindow(history_store)
+            dialog = HistoryDialog(history_store.list_records(), window)
+
+            window._open_history_record(record.id, dialog)
+
+            self.assertIs(window.page_stack.currentWidget(), window.reader_page)
+            self.assertEqual(window.transcript_list.count(), 1)
+            self.assertEqual(window.reader_title.text(), "Lesson")
+            self.assertEqual(dialog.result(), dialog.DialogCode.Accepted)
 
     def test_dialogue_result_includes_speaker_name(self):
         items, source = MainWindow._parse_transcript_payload(
