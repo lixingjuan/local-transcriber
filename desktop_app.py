@@ -16,14 +16,13 @@ from urllib.parse import parse_qs, urlparse
 
 from PySide6.QtCore import (
     QEvent,
-    QEasingCurve,
     QObject,
     QPointF,
-    QPropertyAnimation,
     QSettings,
     QStandardPaths,
     Qt,
     QThread,
+    QTimer,
     QUrl,
     Signal,
     Slot,
@@ -50,7 +49,6 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QFileDialog,
     QFrame,
-    QGraphicsDropShadowEffect,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -391,49 +389,54 @@ class DropArea(QFrame):
     def __init__(self) -> None:
         super().__init__()
         self.setAcceptDrops(True)
-        self.setFixedHeight(300)
+        self.setFixedHeight(244)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._drag_active = False
         self._hover_active = False
-        self._shadow_animation: QPropertyAnimation | None = None
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(28, 24, 28, 24)
+        layout.setContentsMargins(28, 22, 28, 22)
         self.stack = QStackedWidget()
         layout.addWidget(self.stack)
 
         empty = QWidget()
         empty_layout = QVBoxLayout(empty)
         empty_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        empty_layout.setSpacing(8)
-        icon = QLabel("≋")
-        icon.setObjectName("waveIcon")
-        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        icon.setFixedSize(52, 52)
+        empty_layout.setSpacing(7)
         title = QLabel("添加音频或视频")
         title.setObjectName("dropTitle")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        drop_hint = QLabel("将本地文件拖放到这里")
+        drop_hint = QLabel("拖放文件到这里，或从本地选择")
         drop_hint.setObjectName("secondaryText")
         drop_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         formats = QLabel("支持 MP3、M4A、WAV、FLAC、MP4、MOV、WebM 等")
         formats.setObjectName("tertiaryText")
         formats.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        button = PointerButton("选择本地文件")
-        button.setObjectName("softButton")
-        button.clicked.connect(self.choose_file)
+        self.choose_file_button = PointerButton("选择本地文件")
+        self.choose_file_button.setObjectName("homePrimaryButton")
+        self.choose_file_button.setMinimumHeight(40)
+        self.choose_file_button.setMinimumWidth(132)
+        self.choose_file_button.clicked.connect(self.choose_file)
         link_button = PointerButton("粘贴视频链接")
-        link_button.setObjectName("linkButton")
-        link_button.setFlat(True)
+        link_button.setObjectName("homeSecondaryButton")
+        link_button.setMinimumHeight(40)
         link_button.clicked.connect(self.link_requested.emit)
-        empty_layout.addWidget(icon, alignment=Qt.AlignmentFlag.AlignCenter)
-        empty_layout.addSpacing(4)
+        action_row = QHBoxLayout()
+        action_row.setContentsMargins(0, 0, 0, 0)
+        action_row.setSpacing(10)
+        action_row.addStretch()
+        action_row.addWidget(self.choose_file_button)
+        action_row.addWidget(link_button)
+        action_row.addStretch()
+        privacy_note = QLabel("识别语言：英语   ·   文件仅在本机处理")
+        privacy_note.setObjectName("privacyNote")
+        privacy_note.setAlignment(Qt.AlignmentFlag.AlignCenter)
         empty_layout.addWidget(title)
         empty_layout.addWidget(drop_hint)
         empty_layout.addWidget(formats)
-        empty_layout.addSpacing(4)
-        empty_layout.addWidget(button, alignment=Qt.AlignmentFlag.AlignCenter)
-        empty_layout.addWidget(link_button, alignment=Qt.AlignmentFlag.AlignCenter)
+        empty_layout.addSpacing(3)
+        empty_layout.addLayout(action_row)
+        empty_layout.addWidget(privacy_note)
         self.stack.addWidget(empty)
 
         selected = QWidget()
@@ -488,21 +491,6 @@ class DropArea(QFrame):
             if active
             else Qt.CursorShape.ArrowCursor
         )
-        effect = self.graphicsEffect()
-        if isinstance(effect, QGraphicsDropShadowEffect):
-            effect.setColor(
-                QColor(39, 135, 227, 36) if active else QColor(36, 72, 104, 24)
-            )
-            self._shadow_animation = QPropertyAnimation(
-                effect, b"blurRadius", self
-            )
-            self._shadow_animation.setDuration(160)
-            self._shadow_animation.setStartValue(effect.blurRadius())
-            self._shadow_animation.setEndValue(38 if active else 30)
-            self._shadow_animation.setEasingCurve(
-                QEasingCurve.Type.OutCubic
-            )
-            self._shadow_animation.start()
         self.update()
 
     def enterEvent(self, event) -> None:  # type: ignore[no-untyped-def]
@@ -539,7 +527,11 @@ class DropArea(QFrame):
             else QColor(255, 255, 255, 238)
         )
         painter.setBrush(background)
-        painter.setPen(QPen(border, 2 if self._drag_active else 1))
+        pen = QPen(border, 2 if self._drag_active else 1)
+        if not self._drag_active:
+            pen.setStyle(Qt.PenStyle.DashLine)
+            pen.setDashPattern([5, 4])
+        painter.setPen(pen)
         painter.drawRoundedRect(rect, 18, 18)
         super().paintEvent(event)
 
@@ -829,41 +821,58 @@ class MainWindow(QMainWindow):
         self.initial_page = QWidget()
         initial_layout = QVBoxLayout(self.initial_page)
         initial_layout.setContentsMargins(0, 0, 0, 0)
-        initial_layout.addStretch(2)
+        initial_layout.addStretch()
 
         self.initial_content = QWidget()
-        self.initial_content.setFixedWidth(820)
+        self.initial_content.setFixedWidth(760)
         self.initial_content.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
         )
         initial_content_layout = QVBoxLayout(self.initial_content)
         initial_content_layout.setContentsMargins(0, 0, 0, 0)
-        initial_content_layout.setSpacing(12)
+        initial_content_layout.setSpacing(14)
 
-        heading = QLabel(APP_DISPLAY_NAME)
-        heading.setObjectName("heading")
-        heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        intro = QLabel("让声音变成文字，转写将在本机完成")
+        self.home_header = QWidget()
+        home_header_layout = QVBoxLayout(self.home_header)
+        home_header_layout.setContentsMargins(0, 0, 0, 0)
+        home_header_layout.setSpacing(4)
+        self.home_brand_icon = QLabel()
+        self.home_brand_icon.setObjectName("homeBrandIcon")
+        self.home_brand_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.home_brand_icon.setFixedSize(50, 50)
+        self.home_brand_icon.setPixmap(
+            self.windowIcon().pixmap(46, 46)
+        )
+        self.home_heading = QLabel(APP_DISPLAY_NAME)
+        self.home_heading.setObjectName("heading")
+        self.home_heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        intro = QLabel("把声音变成可读、可定位的文字")
         intro.setObjectName("secondaryText")
         intro.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        initial_content_layout.addWidget(heading)
-        initial_content_layout.addWidget(intro)
-        initial_content_layout.addSpacing(10)
+        home_header_layout.addWidget(
+            self.home_brand_icon, alignment=Qt.AlignmentFlag.AlignHCenter
+        )
+        home_header_layout.addWidget(self.home_heading)
+        home_header_layout.addWidget(intro)
+        initial_content_layout.addWidget(self.home_header)
+        initial_content_layout.addSpacing(4)
 
+        self.drop_area_reveal = QWidget()
+        drop_area_reveal_layout = QVBoxLayout(self.drop_area_reveal)
+        drop_area_reveal_layout.setContentsMargins(0, 0, 0, 0)
         self.drop_area = DropArea()
         self.drop_area.file_selected.connect(self.set_source)
         self.drop_area.link_requested.connect(self._show_link_dialog)
         self.drop_area.source_cleared.connect(self._clear_source)
-        initial_content_layout.addWidget(self.drop_area)
-        drop_shadow = QGraphicsDropShadowEffect(self.drop_area)
-        drop_shadow.setBlurRadius(30)
-        drop_shadow.setOffset(0, 8)
-        drop_shadow.setColor(QColor(36, 72, 104, 24))
-        self.drop_area.setGraphicsEffect(drop_shadow)
-
-        existing_result_card = QFrame()
-        existing_result_card.setObjectName("existingResultCard")
-        existing_result_layout = QHBoxLayout(existing_result_card)
+        drop_area_reveal_layout.addWidget(self.drop_area)
+        initial_content_layout.addWidget(self.drop_area_reveal)
+        self.home_footer = QWidget()
+        home_footer_layout = QVBoxLayout(self.home_footer)
+        home_footer_layout.setContentsMargins(0, 0, 0, 0)
+        home_footer_layout.setSpacing(12)
+        self.existing_result_card = QFrame()
+        self.existing_result_card.setObjectName("existingResultCard")
+        existing_result_layout = QHBoxLayout(self.existing_result_card)
         existing_result_layout.setContentsMargins(16, 12, 14, 12)
         existing_result_layout.setSpacing(12)
         result_icon = QLabel("≡")
@@ -881,23 +890,21 @@ class MainWindow(QMainWindow):
         existing_result_layout.addWidget(result_icon)
         existing_result_layout.addLayout(result_copy, 1)
         self.history_button = PointerButton("查看记录")
-        self.history_button.setObjectName("softButton")
+        self.history_button.setObjectName("homeHistoryButton")
         self.history_button.clicked.connect(self.show_history)
         existing_result_layout.addWidget(self.history_button)
         self.open_result_button = PointerButton("导入 JSON")
-        self.open_result_button.setObjectName("softButton")
+        self.open_result_button.setObjectName("linkButton")
+        self.open_result_button.setFlat(True)
         self.open_result_button.clicked.connect(self.open_existing_result)
         existing_result_layout.addWidget(self.open_result_button)
-        initial_content_layout.addWidget(existing_result_card)
+        home_footer_layout.addWidget(self.existing_result_card)
 
-        capability = QLabel("支持常见音视频格式  ·  当前仅支持英语  ·  文件不会上传")
-        capability.setObjectName("tertiaryText")
-        capability.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        initial_content_layout.addWidget(capability)
+        initial_content_layout.addWidget(self.home_footer)
         initial_layout.addWidget(
             self.initial_content, 0, Qt.AlignmentFlag.AlignHCenter
         )
-        initial_layout.addStretch(3)
+        initial_layout.addStretch()
         self.page_stack.addWidget(self.initial_page)
 
         self.source_edit = QLineEdit(self)
@@ -1289,8 +1296,12 @@ class MainWindow(QMainWindow):
             QMainWindow { background: #fafaf9; }
             QLabel#heading { color: #1d1d1f; font-size: 25px; font-weight: 600; }
             QLabel#workspaceHeading { color: #1d1d1f; font-size: 22px; font-weight: 600; }
-            QLabel#secondaryText { color: #7b7c82; font-size: 12px; }
-            QLabel#tertiaryText { color: #96989d; font-size: 11px; }
+            QLabel#secondaryText { color: #696c72; font-size: 12px; }
+            QLabel#tertiaryText { color: #858991; font-size: 11px; }
+            QLabel#privacyNote {
+                color: #596b78; background: #f2f7fa; border-radius: 8px;
+                padding: 5px 10px; font-size: 11px;
+            }
             QLabel#errorText { color: #c62828; font-size: 12px; }
             QLabel#feedbackText {
                 color: #4a6578; background: #edf6fc; border-radius: 8px;
@@ -1298,7 +1309,7 @@ class MainWindow(QMainWindow):
             }
             QLabel#sectionTitle { color: #2d2e31; font-size: 14px; font-weight: 600; }
             QLabel#dropTitle { color: #1d1d1f; font-size: 17px; font-weight: 600; }
-            QLabel#waveIcon, QLabel#selectedIcon {
+            QLabel#selectedIcon {
                 color: #2787e3; background: #e8f3fc; border-radius: 16px;
                 font-size: 27px; font-weight: 500;
             }
@@ -1403,6 +1414,21 @@ class MainWindow(QMainWindow):
                 border-radius: 8px; padding: 7px 15px; font-weight: 500;
             }
             QPushButton#softButton:hover { background: #e8f4fd; }
+            QPushButton#homePrimaryButton {
+                color: white; background: #2787e3; border: none;
+                border-radius: 9px; padding: 8px 18px; font-weight: 600;
+            }
+            QPushButton#homePrimaryButton:hover { background: #1779d2; }
+            QPushButton#homeSecondaryButton {
+                color: #176fbd; background: #ffffff; border: 1px solid #bddcf5;
+                border-radius: 9px; padding: 8px 16px; font-weight: 500;
+            }
+            QPushButton#homeSecondaryButton:hover { background: #f3f9fe; }
+            QPushButton#homeHistoryButton {
+                color: #176fbd; background: #edf6fd; border: 1px solid #b8daf4;
+                border-radius: 8px; padding: 7px 15px; font-weight: 600;
+            }
+            QPushButton#homeHistoryButton:hover { background: #e1f0fb; }
             QPushButton#backButton {
                 color: #176fbd; background: #f3f9fe; border: 1px solid #bddcf5;
                 border-radius: 8px; padding: 0; font-size: 19px; font-weight: 600;
@@ -1446,6 +1472,19 @@ class MainWindow(QMainWindow):
             }
             """
         )
+
+    def showEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        super().showEvent(event)
+        self._update_home_layout()
+
+    def resizeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        super().resizeEvent(event)
+        if hasattr(self, "initial_content"):
+            self._update_home_layout()
+
+    def _update_home_layout(self) -> None:
+        available_width = max(0, self.initial_page.contentsRect().width())
+        self.initial_content.setFixedWidth(min(760, available_width))
 
     @Slot(str)
     def set_source(self, source: str) -> None:

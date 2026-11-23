@@ -10,7 +10,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import Qt
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QPushButton
 
 from desktop_app import (
     APP_DISPLAY_NAME,
@@ -96,10 +96,41 @@ class DesktopAppTests(unittest.TestCase):
 
         self.assertIs(window.page_stack.currentWidget(), window.initial_page)
         self.assertFalse(window.workspace_page.isVisibleTo(window))
-        self.assertEqual(window.initial_content.width(), 820)
-        self.assertEqual(window.drop_area.height(), 300)
+        self.assertEqual(window.initial_content.width(), 760)
+        self.assertEqual(window.drop_area.height(), 244)
         self.assertEqual(window.history_button.text(), "查看记录")
         self.assertEqual(window.open_result_button.text(), "导入 JSON")
+        self.assertEqual(window.history_button.objectName(), "homeHistoryButton")
+        self.assertEqual(window.open_result_button.objectName(), "linkButton")
+        self.assertFalse(window.home_brand_icon.pixmap().isNull())
+
+    def test_home_content_stays_readable_in_wide_window_without_animation(self):
+        window = MainWindow()
+        window.resize(1800, 900)
+        window.show()
+        self.app.processEvents()
+
+        self.assertEqual(window.initial_content.width(), 760)
+
+        self.assertFalse(hasattr(window, "_home_animations"))
+        self.assertIsNone(window.home_header.graphicsEffect())
+        self.assertIsNone(window.home_footer.graphicsEffect())
+        window.close()
+
+    def test_home_import_actions_do_not_overlap(self):
+        window = MainWindow()
+        window.show()
+        self.app.processEvents()
+
+        primary = window.drop_area.choose_file_button.geometry()
+        secondary = window.drop_area.findChild(
+            QPushButton, "homeSecondaryButton"
+        ).geometry()
+
+        self.assertLessEqual(primary.right(), secondary.left())
+        self.assertEqual(primary.top(), secondary.top())
+        self.assertEqual(primary.height(), secondary.height())
+        window.close()
 
     def test_existing_result_opens_reader_with_recorded_media(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -246,6 +277,8 @@ class DesktopAppTests(unittest.TestCase):
         window.drop_area._set_hover_active(True)
 
         self.assertTrue(window.drop_area._hover_active)
+        self.assertEqual(window.drop_area.choose_file_button.minimumHeight(), 40)
+        self.assertIsNone(window.drop_area.graphicsEffect())
         self.assertEqual(
             window.drop_area.cursor().shape(), Qt.CursorShape.PointingHandCursor
         )
