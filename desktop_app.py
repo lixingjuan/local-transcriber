@@ -16,8 +16,10 @@ from urllib.parse import parse_qs, urlparse
 
 from PySide6.QtCore import (
     QEvent,
+    QEasingCurve,
     QObject,
     QPointF,
+    QPropertyAnimation,
     QSettings,
     QStandardPaths,
     Qt,
@@ -387,6 +389,8 @@ class DropArea(QFrame):
         self.setFixedHeight(300)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._drag_active = False
+        self._hover_active = False
+        self._shadow_animation: QPropertyAnimation | None = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(28, 24, 28, 24)
@@ -460,6 +464,7 @@ class DropArea(QFrame):
         self.stack.addWidget(selected)
 
     def show_source(self, name: str, detail: str, tooltip: str = "") -> None:
+        self._set_hover_active(False)
         self.source_name.setText(name)
         self.source_name.setToolTip(tooltip or name)
         self.source_detail.setText(detail)
@@ -468,12 +473,67 @@ class DropArea(QFrame):
     def clear_source(self) -> None:
         self.stack.setCurrentIndex(0)
 
+    def _set_hover_active(self, active: bool) -> None:
+        active = active and self.stack.currentIndex() == 0
+        if self._hover_active == active:
+            return
+        self._hover_active = active
+        self.setCursor(
+            Qt.CursorShape.PointingHandCursor
+            if active
+            else Qt.CursorShape.ArrowCursor
+        )
+        effect = self.graphicsEffect()
+        if isinstance(effect, QGraphicsDropShadowEffect):
+            effect.setColor(
+                QColor(39, 135, 227, 36) if active else QColor(36, 72, 104, 24)
+            )
+            self._shadow_animation = QPropertyAnimation(
+                effect, b"blurRadius", self
+            )
+            self._shadow_animation.setDuration(160)
+            self._shadow_animation.setStartValue(effect.blurRadius())
+            self._shadow_animation.setEndValue(38 if active else 30)
+            self._shadow_animation.setEasingCurve(
+                QEasingCurve.Type.OutCubic
+            )
+            self._shadow_animation.start()
+        self.update()
+
+    def enterEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        self._set_hover_active(True)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        self._set_hover_active(False)
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and self.stack.currentIndex() == 0
+        ):
+            self.choose_file()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
     def paintEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         rect = self.rect().adjusted(1, 1, -1, -1)
-        border = QColor("#2787e3") if self._drag_active else QColor("#dfe6ec")
-        painter.setBrush(QColor(255, 255, 255, 238))
+        if self._drag_active:
+            border = QColor("#2787e3")
+        elif self._hover_active:
+            border = QColor("#9bcaf0")
+        else:
+            border = QColor("#dfe6ec")
+        background = (
+            QColor(248, 252, 255, 246)
+            if self._hover_active or self._drag_active
+            else QColor(255, 255, 255, 238)
+        )
+        painter.setBrush(background)
         painter.setPen(QPen(border, 2 if self._drag_active else 1))
         painter.drawRoundedRect(rect, 18, 18)
         super().paintEvent(event)
@@ -488,17 +548,20 @@ class DropArea(QFrame):
         urls = event.mimeData().urls()
         if len(urls) == 1 and urls[0].isLocalFile():
             self._drag_active = True
+            self._set_hover_active(False)
             self.update()
             event.acceptProposedAction()
 
     def dragLeaveEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         self._drag_active = False
+        self._set_hover_active(self.underMouse())
         self.update()
         super().dragLeaveEvent(event)
 
     def dropEvent(self, event: QDropEvent) -> None:
         urls = event.mimeData().urls()
         self._drag_active = False
+        self._set_hover_active(False)
         self.update()
         if urls and urls[0].isLocalFile():
             path = urls[0].toLocalFile()

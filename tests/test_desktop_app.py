@@ -221,6 +221,35 @@ class DesktopAppTests(unittest.TestCase):
         self.assertEqual(window.control_panel.width(), 760)
         self.assertEqual(window.output_name_edit.text(), "example")
 
+    def test_empty_drop_area_hover_and_click_affordance(self):
+        class FakeMouseEvent:
+            accepted = False
+
+            def button(self):
+                return Qt.MouseButton.LeftButton
+
+            def accept(self):
+                self.accepted = True
+
+        window = MainWindow()
+        window.drop_area._set_hover_active(True)
+
+        self.assertTrue(window.drop_area._hover_active)
+        self.assertEqual(
+            window.drop_area.cursor().shape(), Qt.CursorShape.PointingHandCursor
+        )
+        event = FakeMouseEvent()
+        with patch.object(window.drop_area, "choose_file") as choose_file:
+            window.drop_area.mousePressEvent(event)
+        choose_file.assert_called_once_with()
+        self.assertTrue(event.accepted)
+
+        window.drop_area.show_source("example.mp3", "音频文件")
+        self.assertFalse(window.drop_area._hover_active)
+        self.assertEqual(
+            window.drop_area.cursor().shape(), Qt.CursorShape.ArrowCursor
+        )
+
     def test_link_source_gets_editable_default_output_name(self):
         window = MainWindow()
 
