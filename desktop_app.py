@@ -9,7 +9,7 @@ import sys
 import threading
 import traceback
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from PySide6.QtCore import QEvent, QObject, QPointF, QSettings, Qt, QThread, QUrl, Signal, Slot
 from PySide6.QtGui import (
@@ -53,6 +53,7 @@ from transcribe import (
     build_dialogue,
     diarize,
     download_audio,
+    fetch_media_title,
     is_url,
     transcribe,
     write_dialogue_outputs,
@@ -166,6 +167,24 @@ class PointerButton(QPushButton):
         self.setCursor(shape)
 
 
+class LinkMetadataWorker(QObject):
+    resolved = Signal(str, str)
+    failed = Signal(str)
+    finished = Signal(str)
+
+    def __init__(self, url: str) -> None:
+        super().__init__()
+        self.url = url
+
+    def run(self) -> None:
+        try:
+            self.resolved.emit(self.url, fetch_media_title(self.url))
+        except Exception:
+            self.failed.emit(self.url)
+        finally:
+            self.finished.emit(self.url)
+
+
 class TranscriptionWorker(QObject):
     log = Signal(str)
     stage = Signal(str)
@@ -182,6 +201,7 @@ class TranscriptionWorker(QObject):
         output_dir: Path,
         dialogue: bool,
         speakers: int | None,
+        output_name: str | None = None,
     ) -> None:
         super().__init__()
         self.source = source
@@ -190,6 +210,7 @@ class TranscriptionWorker(QObject):
         self.output_dir = output_dir
         self.dialogue = dialogue
         self.speakers = speakers
+        self.output_name = output_name
         self._cancel_event = threading.Event()
 
     def request_cancel(self) -> None:
@@ -223,11 +244,12 @@ class TranscriptionWorker(QObject):
                     raise RuntimeError("没有识别到语音内容。")
 
                 self.stage.emit("正在写入结果…")
+                output_stem = self.output_name or media_path.stem
                 paths = write_outputs(
                     segments=segments,
                     metadata=metadata,
                     output_dir=self.output_dir,
-                    stem=media_path.stem,
+                    stem=output_stem,
                 )
                 if self.dialogue:
                     self._ensure_active()
@@ -243,7 +265,7 @@ class TranscriptionWorker(QObject):
                         raise RuntimeError("无法把转写内容匹配到说话人。")
                     paths.extend(
                         write_dialogue_outputs(
-                            turns, self.output_dir, media_path.stem
+                            turns, self.output_dir, output_stem
                         )
                     )
                 writer.flush()
@@ -485,6 +507,9 @@ class MainWindow(QMainWindow):
         self.last_output_dir: Path | None = None
         self._height_before_details: int | None = None
         self._close_after_cancel = False
+        self._task_outcome: str | None = None
+        self._metadata_workers: dict[str, LinkMetadataWorker] = {}
+        self._output_name_user_edited = False
         self.settings = QSettings("LocalTranscriber", "LocalTranscriber")
 
         self.setWindowTitle("本地音视频转文字")
@@ -551,22 +576,26 @@ class MainWindow(QMainWindow):
         self.source_edit = QLineEdit(self)
         self.source_edit.setVisible(False)
 
-        # Workspace state: stable task controls on the left, status and results on the right.
+        # Configuration state: one focused column after the source is selected.
         self.workspace_page = QWidget()
-        workspace_layout = QHBoxLayout(self.workspace_page)
+        workspace_layout = QVBoxLayout(self.workspace_page)
         workspace_layout.setContentsMargins(0, 0, 0, 0)
-        workspace_layout.setSpacing(18)
+        workspace_layout.addStretch()
 
         self.control_panel = QFrame()
         self.control_panel.setObjectName("controlPanel")
-        self.control_panel.setFixedWidth(360)
+        self.control_panel.setFixedWidth(760)
         control_layout = QVBoxLayout(self.control_panel)
-        control_layout.setContentsMargins(18, 18, 18, 18)
+        control_layout.setContentsMargins(24, 22, 24, 22)
         control_layout.setSpacing(13)
 
-        task_title = QLabel("当前任务")
-        task_title.setObjectName("sectionTitle")
-        control_layout.addWidget(task_title)
+        self.config_title = QLabel("准备转写")
+        self.config_title.setObjectName("workspaceHeading")
+        self.config_intro = QLabel("确认素材和转写设置，然后开始处理。")
+        self.config_intro.setObjectName("secondaryText")
+        control_layout.addWidget(self.config_title)
+        control_layout.addWidget(self.config_intro)
+        control_layout.addSpacing(3)
 
         source_card = QFrame()
         source_card.setObjectName("sourceCard")
@@ -577,7 +606,7 @@ class MainWindow(QMainWindow):
         self.workspace_source_name = QLabel()
         self.workspace_source_name.setObjectName("sourceName")
         self.workspace_source_name.setWordWrap(True)
-        remove_source = PointerButton("移除")
+        remove_source = PointerButton("更换")
         remove_source.setObjectName("linkButton")
         remove_source.setFlat(True)
         remove_source.clicked.connect(self._clear_source)
@@ -594,7 +623,7 @@ class MainWindow(QMainWindow):
         self.settings_box.setObjectName("settingsPanel")
         settings_layout = QVBoxLayout(self.settings_box)
         settings_layout.setContentsMargins(0, 2, 0, 0)
-        settings_layout.setSpacing(10)
+        settings_layout.setSpacing(12)
         settings_title = QLabel("转写设置")
         settings_title.setObjectName("sectionTitle")
         settings_layout.addWidget(settings_title)
@@ -602,7 +631,7 @@ class MainWindow(QMainWindow):
         settings_grid = QGridLayout()
         settings_grid.setContentsMargins(0, 0, 0, 0)
         settings_grid.setHorizontalSpacing(24)
-        settings_grid.setVerticalSpacing(8)
+        settings_grid.setVerticalSpacing(6)
         settings_grid.setColumnStretch(0, 1)
         settings_grid.setColumnStretch(1, 1)
 
@@ -653,6 +682,24 @@ class MainWindow(QMainWindow):
         self.speaker_widget.setVisible(False)
         settings_grid.addWidget(self.speaker_widget, 5, 0, 1, 2)
 
+        settings_grid.setRowMinimumHeight(6, 8)
+        output_name_label = QLabel("输出文件名（可选）")
+        self.output_name_edit = QLineEdit()
+        self.output_name_edit.setAccessibleName("输出文件名")
+        self.output_name_edit.setPlaceholderText("自动使用原文件名或视频标题")
+        self.output_name_edit.textChanged.connect(self._validate_output_name)
+        self.output_name_edit.textEdited.connect(self._mark_output_name_edited)
+        self.output_name_hint = QLabel("留空时自动命名；请勿填写 .txt 等扩展名。")
+        self.output_name_hint.setObjectName("tertiaryText")
+        self.output_name_error = QLabel()
+        self.output_name_error.setObjectName("errorText")
+        self.output_name_error.setVisible(False)
+        settings_grid.addWidget(output_name_label, 7, 0, 1, 2)
+        settings_grid.addWidget(self.output_name_edit, 8, 0, 1, 2)
+        settings_grid.addWidget(self.output_name_hint, 9, 0, 1, 2)
+        settings_grid.addWidget(self.output_name_error, 10, 0, 1, 2)
+        settings_grid.setRowMinimumHeight(11, 8)
+
         output_row = QHBoxLayout()
         output_row.setContentsMargins(0, 0, 0, 0)
         self.output_edit = QLineEdit(self)
@@ -671,8 +718,8 @@ class MainWindow(QMainWindow):
         output_widget = QWidget()
         output_widget.setLayout(output_row)
         output_label = QLabel("保存位置")
-        settings_grid.addWidget(output_label, 6, 0, 1, 2)
-        settings_grid.addWidget(output_widget, 7, 0, 1, 2)
+        settings_grid.addWidget(output_label, 12, 0, 1, 2)
+        settings_grid.addWidget(output_widget, 13, 0, 1, 2)
         settings_layout.addLayout(settings_grid)
         control_layout.addWidget(self.settings_box)
         control_layout.addStretch()
@@ -684,6 +731,11 @@ class MainWindow(QMainWindow):
         self.start_button.setEnabled(False)
         self.start_button.clicked.connect(self.start_transcription)
 
+        self.cancel_setup_button = PointerButton("取消")
+        self.cancel_setup_button.setObjectName("secondaryButton")
+        self.cancel_setup_button.setMinimumWidth(88)
+        self.cancel_setup_button.clicked.connect(self._clear_source)
+
         self.cancel_button = PointerButton("停止转写")
         self.cancel_button.setVisible(False)
         self.cancel_button.clicked.connect(self.cancel_transcription)
@@ -691,65 +743,29 @@ class MainWindow(QMainWindow):
         self.progress = QProgressBar()
         self.progress.setRange(0, 0)
         self.progress.setVisible(False)
-        control_layout.addWidget(self.progress)
 
         self.status_label = QLabel("准备转写")
-        self.status_label.setObjectName("secondaryText")
+        self.status_label.setObjectName("feedbackText")
+        self.status_label.setWordWrap(True)
+        self.status_label.setVisible(False)
         control_layout.addWidget(self.status_label)
 
         action_row = QHBoxLayout()
         action_row.addStretch()
-        action_row.addWidget(self.cancel_button)
+        action_row.setSpacing(10)
+        action_row.addWidget(self.cancel_setup_button)
         action_row.addWidget(self.start_button)
         control_layout.addLayout(action_row)
 
-        workspace_layout.addWidget(self.control_panel)
+        workspace_layout.addWidget(
+            self.control_panel, 0, Qt.AlignmentFlag.AlignHCenter
+        )
+        workspace_layout.addStretch()
 
-        self.detail_panel = QFrame()
-        self.detail_panel.setObjectName("detailPanel")
-        detail_layout = QVBoxLayout(self.detail_panel)
-        detail_layout.setContentsMargins(28, 26, 28, 24)
-        detail_layout.setSpacing(14)
-
-        detail_header = QHBoxLayout()
-        detail_heading_box = QVBoxLayout()
-        self.detail_title = QLabel("准备转写")
-        self.detail_title.setObjectName("workspaceHeading")
-        self.detail_description = QLabel("确认左侧设置后即可开始，转写过程将在这里显示。")
-        self.detail_description.setObjectName("secondaryText")
-        self.detail_description.setWordWrap(True)
-        detail_heading_box.addWidget(self.detail_title)
-        detail_heading_box.addWidget(self.detail_description)
-        detail_header.addLayout(detail_heading_box, 1)
         self.open_output_button = PointerButton("在 Finder 中显示")
         self.open_output_button.setObjectName("softButton")
         self.open_output_button.setVisible(False)
         self.open_output_button.clicked.connect(self.open_output_dir)
-        detail_header.addWidget(self.open_output_button)
-        detail_layout.addLayout(detail_header)
-
-        self.detail_stack = QStackedWidget()
-        detail_layout.addWidget(self.detail_stack, 1)
-
-        ready_page = QWidget()
-        ready_layout = QVBoxLayout(ready_page)
-        ready_layout.addStretch()
-        ready_icon = QLabel("✓")
-        ready_icon.setObjectName("readyIcon")
-        ready_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        ready_icon.setFixedSize(58, 58)
-        ready_copy = QLabel("素材已就绪")
-        ready_copy.setObjectName("readyTitle")
-        ready_copy.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        ready_hint = QLabel("选择左侧识别精度、说话人和保存位置，然后开始转写。")
-        ready_hint.setObjectName("secondaryText")
-        ready_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        ready_hint.setWordWrap(True)
-        ready_layout.addWidget(ready_icon, 0, Qt.AlignmentFlag.AlignHCenter)
-        ready_layout.addWidget(ready_copy)
-        ready_layout.addWidget(ready_hint)
-        ready_layout.addStretch()
-        self.detail_stack.addWidget(ready_page)
 
         self.activity_page = QWidget()
         activity_layout = QVBoxLayout(self.activity_page)
@@ -771,9 +787,57 @@ class MainWindow(QMainWindow):
         self.log_edit.setReadOnly(True)
         self.log_edit.setPlaceholderText("开始后将在这里显示处理状态…")
         activity_layout.addWidget(self.log_edit, 1)
-        self.detail_stack.addWidget(self.activity_page)
-        workspace_layout.addWidget(self.detail_panel, 1)
         self.page_stack.addWidget(self.workspace_page)
+
+        # Running/completed state: use the full window for progress and results.
+        self.execution_page = QFrame()
+        self.execution_page.setObjectName("executionPanel")
+        execution_layout = QVBoxLayout(self.execution_page)
+        execution_layout.setContentsMargins(30, 26, 30, 26)
+        execution_layout.setSpacing(16)
+
+        execution_header = QHBoxLayout()
+        execution_heading_box = QVBoxLayout()
+        self.execution_title = QLabel("正在准备")
+        self.execution_title.setObjectName("workspaceHeading")
+        self.execution_description = QLabel("请保持应用运行；所有语音识别均在本机完成。")
+        self.execution_description.setObjectName("secondaryText")
+        self.execution_description.setWordWrap(True)
+        execution_heading_box.addWidget(self.execution_title)
+        execution_heading_box.addWidget(self.execution_description)
+        execution_header.addLayout(execution_heading_box, 1)
+
+        self.back_to_settings_button = PointerButton("调整设置")
+        self.back_to_settings_button.setObjectName("softButton")
+        self.back_to_settings_button.setVisible(False)
+        self.back_to_settings_button.clicked.connect(self._return_to_settings)
+        self.new_task_button = PointerButton("转写其他文件")
+        self.new_task_button.setObjectName("softButton")
+        self.new_task_button.setVisible(False)
+        self.new_task_button.clicked.connect(self._clear_source)
+        execution_header.addWidget(self.back_to_settings_button)
+        execution_header.addWidget(self.new_task_button)
+        execution_header.addWidget(self.open_output_button)
+        execution_header.addWidget(self.cancel_button)
+        execution_layout.addLayout(execution_header)
+
+        task_summary = QFrame()
+        task_summary.setObjectName("taskSummary")
+        task_summary_layout = QHBoxLayout(task_summary)
+        task_summary_layout.setContentsMargins(14, 11, 14, 11)
+        self.execution_source_name = QLabel()
+        self.execution_source_name.setObjectName("sourceName")
+        self.execution_source_name.setWordWrap(True)
+        self.execution_config_summary = QLabel()
+        self.execution_config_summary.setObjectName("secondaryText")
+        self.execution_config_summary.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self.execution_config_summary.setWordWrap(True)
+        task_summary_layout.addWidget(self.execution_source_name, 1)
+        task_summary_layout.addWidget(self.execution_config_summary, 2)
+        execution_layout.addWidget(task_summary)
+        execution_layout.addWidget(self.progress)
+        execution_layout.addWidget(self.activity_page, 1)
+        self.page_stack.addWidget(self.execution_page)
 
         # Compatibility alias for the previous details visibility helpers.
         self.log_box = self.activity_page
@@ -789,6 +853,10 @@ class MainWindow(QMainWindow):
             QLabel#secondaryText { color: #7b7c82; font-size: 12px; }
             QLabel#tertiaryText { color: #96989d; font-size: 11px; }
             QLabel#errorText { color: #c62828; font-size: 12px; }
+            QLabel#feedbackText {
+                color: #4a6578; background: #edf6fc; border-radius: 8px;
+                padding: 8px 10px; font-size: 12px;
+            }
             QLabel#sectionTitle { color: #2d2e31; font-size: 14px; font-weight: 600; }
             QLabel#dropTitle { color: #1d1d1f; font-size: 17px; font-weight: 600; }
             QLabel#waveIcon, QLabel#selectedIcon {
@@ -797,11 +865,6 @@ class MainWindow(QMainWindow):
             }
             QLabel#selectedIcon { font-size: 22px; }
             QLabel#sourceName { color: #1d1d1f; font-size: 14px; font-weight: 600; }
-            QLabel#readyIcon {
-                color: #2787e3; background: #e8f3fc; border-radius: 20px;
-                font-size: 27px; font-weight: 600;
-            }
-            QLabel#readyTitle { color: #2d2e31; font-size: 17px; font-weight: 600; }
             QLabel#stageTimeline {
                 color: #3f444a; background: #f7f9fb; border-radius: 10px;
                 padding: 13px 15px; font-size: 13px;
@@ -810,11 +873,14 @@ class MainWindow(QMainWindow):
                 color: #55575c; background: #f7f9fb; border-radius: 8px;
                 padding: 7px 10px;
             }
-            QFrame#controlPanel, QFrame#detailPanel {
+            QFrame#controlPanel, QFrame#executionPanel {
                 background: rgba(255,255,255,0.88); border: 1px solid #e6ebef;
                 border-radius: 16px;
             }
             QFrame#sourceCard {
+                background: #f7f9fb; border: 1px solid #e8edf1; border-radius: 10px;
+            }
+            QFrame#taskSummary {
                 background: #f7f9fb; border: 1px solid #e8edf1; border-radius: 10px;
             }
             QGroupBox {
@@ -844,6 +910,11 @@ class MainWindow(QMainWindow):
                 border-radius: 8px; padding: 7px 15px; font-weight: 500;
             }
             QPushButton#softButton:hover { background: #e8f4fd; }
+            QPushButton#secondaryButton {
+                color: #34363a; background: #ffffff; border: 1px solid #d8dde2;
+                border-radius: 9px; padding: 8px 17px; font-weight: 500;
+            }
+            QPushButton#secondaryButton:hover { background: #f4f6f8; }
             QPushButton#linkButton {
                 color: #2787e3; background: transparent; border: none; padding: 5px 8px;
             }
@@ -882,6 +953,7 @@ class MainWindow(QMainWindow):
     def set_source(self, source: str) -> None:
         self._reset_task_feedback()
         self.source_edit.setText(source)
+        self._output_name_user_edited = False
         if is_url(source):
             parsed = urlparse(source)
             host = parsed.netloc.removeprefix("www.")
@@ -892,6 +964,11 @@ class MainWindow(QMainWindow):
             self.workspace_source_name.setText(identity)
             self.workspace_source_name.setToolTip(source)
             self.workspace_source_detail.setText("视频链接 · 需要联网下载")
+            self.execution_source_name.setText(identity)
+            self.execution_source_name.setToolTip(source)
+            self.output_name_edit.setText(self._default_output_name(source))
+            self.output_name_hint.setText("正在获取视频名称…")
+            self._load_link_title(source)
         else:
             path = Path(source).expanduser()
             try:
@@ -914,8 +991,71 @@ class MainWindow(QMainWindow):
             self.workspace_source_name.setText(path.name)
             self.workspace_source_name.setToolTip(str(path))
             self.workspace_source_detail.setText(f"{kind}文件 · {size_text}")
+            self.execution_source_name.setText(path.name)
+            self.execution_source_name.setToolTip(str(path))
+            self.output_name_edit.setText(path.stem)
+            self.output_name_hint.setText("已使用原文件名作为默认名称，可直接修改。")
         self.page_stack.setCurrentWidget(self.workspace_page)
-        self.start_button.setEnabled(True)
+        self._validate_output_name(self.output_name_edit.text())
+
+    def _default_output_name(self, source: str) -> str:
+        parsed = urlparse(source)
+        query = parse_qs(parsed.query)
+        candidate = (query.get("v") or query.get("id") or [""])[0]
+        if not candidate:
+            path_parts = [part for part in parsed.path.split("/") if part]
+            candidate = path_parts[-1] if path_parts else parsed.netloc
+        if candidate.lower() in {"watch", "video", "videos"}:
+            candidate = parsed.netloc.removeprefix("www.") or "视频转写"
+        return self._clean_default_output_name(candidate) or "视频转写"
+
+    @staticmethod
+    def _clean_default_output_name(value: str) -> str:
+        cleaned = "".join(
+            "_" if char in "/\\:" or ord(char) < 32 else char
+            for char in value.strip()
+        )
+        if Path(cleaned).suffix.lower() in {".txt", ".srt", ".vtt", ".json", ".md"}:
+            cleaned = str(Path(cleaned).with_suffix(""))
+        return cleaned.strip(" .")
+
+    def _load_link_title(self, url: str) -> None:
+        if url in self._metadata_workers:
+            return
+        worker = LinkMetadataWorker(url)
+        worker.resolved.connect(self._apply_link_title)
+        worker.failed.connect(self._on_link_title_failed)
+        worker.finished.connect(
+            lambda finished_url: self._metadata_workers.pop(finished_url, None)
+        )
+        self._metadata_workers[url] = worker
+        threading.Thread(target=worker.run, daemon=True).start()
+
+    @Slot(str, str)
+    def _apply_link_title(self, url: str, title: str) -> None:
+        if self.source_edit.text().strip() != url:
+            return
+        cleaned = self._clean_default_output_name(title)
+        if not cleaned:
+            self._on_link_title_failed(url)
+            return
+        self.workspace_source_name.setText(title)
+        self.workspace_source_name.setToolTip(url)
+        self.execution_source_name.setText(title)
+        self.execution_source_name.setToolTip(url)
+        if not self._output_name_user_edited:
+            self.output_name_edit.setText(cleaned)
+        self.output_name_hint.setText("已使用视频标题作为默认名称，可直接修改。")
+
+    @Slot(str)
+    def _on_link_title_failed(self, url: str) -> None:
+        if self.source_edit.text().strip() == url:
+            self.output_name_hint.setText("未能读取视频标题，已使用视频 ID，可直接修改。")
+
+    @Slot(str)
+    def _mark_output_name_edited(self, _text: str) -> None:
+        self._output_name_user_edited = True
+        self.output_name_hint.setText("将使用此名称生成所有输出格式。")
 
     @Slot()
     def _clear_source(self) -> None:
@@ -927,13 +1067,21 @@ class MainWindow(QMainWindow):
 
     def _reset_task_feedback(self) -> None:
         self.log_edit.clear()
-        self.detail_stack.setCurrentIndex(0)
-        self.detail_title.setText("准备转写")
-        self.detail_description.setText("确认左侧设置后即可开始，转写过程将在这里显示。")
+        self.output_name_edit.clear()
+        self._output_name_user_edited = False
+        self.output_name_hint.setText("留空时自动命名；请勿填写 .txt 等扩展名。")
         self.status_label.setText("准备转写")
+        self.status_label.setVisible(False)
+        self.config_title.setText("准备转写")
+        self.config_intro.setText("确认素材和转写设置，然后开始处理。")
+        self.execution_title.setText("正在准备")
+        self.execution_description.setText("请保持应用运行；所有语音识别均在本机完成。")
         self._set_stage_state("ready")
+        self._task_outcome = None
         self.last_output_dir = None
         self.open_output_button.setVisible(False)
+        self.back_to_settings_button.setVisible(False)
+        self.new_task_button.setVisible(False)
 
     @Slot()
     def _show_link_dialog(self) -> None:
@@ -960,12 +1108,52 @@ class MainWindow(QMainWindow):
     def _toggle_speaker_count(self, automatic: bool) -> None:
         self.speaker_count.setEnabled(not automatic)
 
+    @Slot(str)
+    def _validate_output_name(self, text: str) -> bool:
+        value = text.strip()
+        error = ""
+        if value in {".", ".."}:
+            error = "请输入有效的文件名。"
+        elif any(char in value for char in "/\\:") or any(
+            ord(char) < 32 for char in value
+        ):
+            error = "文件名不能包含 /、\\、: 或控制字符。"
+        elif Path(value).suffix.lower() in {".txt", ".srt", ".vtt", ".json", ".md"}:
+            error = "无需填写扩展名，应用会自动生成多种格式。"
+        self.output_name_error.setText(error)
+        self.output_name_error.setVisible(bool(error))
+        source_ready = bool(self.source_edit.text().strip())
+        running = bool(self.thread and self.thread.isRunning())
+        self.start_button.setEnabled(source_ready and not error and not running)
+        return not error
+
     @Slot()
     def _toggle_details(self) -> None:
-        self.detail_stack.setCurrentIndex(1 - self.detail_stack.currentIndex())
+        self._set_details_visible(self.page_stack.currentWidget() is not self.execution_page)
 
     def _set_details_visible(self, visible: bool) -> None:
-        self.detail_stack.setCurrentIndex(1 if visible else 0)
+        self.page_stack.setCurrentWidget(
+            self.execution_page if visible else self.workspace_page
+        )
+
+    @Slot()
+    def _return_to_settings(self) -> None:
+        self.page_stack.setCurrentWidget(self.workspace_page)
+        self.config_title.setText("准备重新转写")
+        self.config_intro.setText("调整设置后，可以使用当前素材重新转写。")
+        self.status_label.setVisible(False)
+        self.open_output_button.setVisible(False)
+        self.back_to_settings_button.setVisible(False)
+        self.new_task_button.setVisible(False)
+
+    def _update_execution_summary(self) -> None:
+        dialogue = "区分说话人" if self.dialogue_check.isChecked() else "不区分说话人"
+        output = self.output_summary.text().removeprefix("保存到 ")
+        output_name = self.output_name_edit.text().strip() or "自动命名"
+        self.execution_config_summary.setText(
+            f"{self.model_combo.currentText()}  ·  {dialogue}  ·  "
+            f"{output_name}  ·  保存到 {output}"
+        )
 
     def _set_stage_state(self, state: str) -> None:
         markers = {
@@ -985,7 +1173,7 @@ class MainWindow(QMainWindow):
     @Slot(str)
     def _on_stage(self, stage: str) -> None:
         self.status_label.setText(stage)
-        self.detail_title.setText(stage.rstrip("…"))
+        self.execution_title.setText(stage.rstrip("…"))
         if "准备" in stage or "下载" in stage:
             self._set_stage_state("preparing")
         elif "识别" in stage or "说话人" in stage:
@@ -1002,6 +1190,9 @@ class MainWindow(QMainWindow):
         if not is_url(source) and not Path(source).expanduser().is_file():
             QMessageBox.warning(self, "文件不存在", "选择的文件不存在，请重新选择。")
             return
+        if not self._validate_output_name(self.output_name_edit.text()):
+            self.output_name_edit.setFocus()
+            return
 
         output_dir = Path(self.output_edit.text()).expanduser().resolve()
         try:
@@ -1011,6 +1202,8 @@ class MainWindow(QMainWindow):
             return
 
         self.settings.setValue("output_dir", str(output_dir))
+        self._task_outcome = None
+        self._update_execution_summary()
         self.log_edit.clear()
         if is_url(source):
             self.log_edit.appendPlainText("正在联网下载链接内容；转写将在本机完成。")
@@ -1025,8 +1218,11 @@ class MainWindow(QMainWindow):
         self.progress.setVisible(True)
         self.open_output_button.setVisible(False)
         self.status_label.setText("正在处理…")
-        self.detail_title.setText("正在准备")
-        self.detail_description.setText("请保持应用运行；所有语音识别均在本机完成。")
+        self.status_label.setVisible(False)
+        self.execution_title.setText("正在准备")
+        self.execution_description.setText("请保持应用运行；所有语音识别均在本机完成。")
+        self.back_to_settings_button.setVisible(False)
+        self.new_task_button.setVisible(False)
         self._set_stage_state("preparing")
         self._set_details_visible(True)
 
@@ -1042,6 +1238,7 @@ class MainWindow(QMainWindow):
             output_dir=output_dir,
             dialogue=self.dialogue_check.isChecked(),
             speakers=speakers,
+            output_name=self.output_name_edit.text().strip() or None,
         )
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
@@ -1073,25 +1270,32 @@ class MainWindow(QMainWindow):
             self.log_edit.appendPlainText(f"• {path}")
         self.open_output_button.setVisible(True)
         self.status_label.setText("转写完成")
-        self.detail_title.setText("转写完成")
-        self.detail_description.setText(f"已生成 {len(paths)} 个结果文件，可以在 Finder 中查看。")
+        self.execution_title.setText("转写完成")
+        self.execution_description.setText(f"已生成 {len(paths)} 个结果文件，可以在 Finder 中查看。")
+        self._task_outcome = "complete"
+        self.back_to_settings_button.setVisible(True)
+        self.new_task_button.setVisible(True)
         self._set_stage_state("complete")
         QMessageBox.information(self, "转写完成", f"已生成 {len(paths)} 个结果文件。")
 
     @Slot(str)
     def _on_failed(self, message: str) -> None:
         self.log_edit.appendPlainText(f"\n处理失败：{message}")
-        self.status_label.setText("转写失败")
-        self.detail_title.setText("转写失败")
-        self.detail_description.setText("请查看下方处理记录了解原因，然后调整素材或设置后重试。")
+        self.status_label.setText(f"转写失败：{message}")
+        self.status_label.setVisible(True)
+        self._task_outcome = "failed"
+        self.config_title.setText("重新配置任务")
+        self.config_intro.setText("调整素材或设置后，可以重新开始转写。")
         QMessageBox.critical(self, "转写失败", message)
 
     @Slot()
     def _on_cancelled(self) -> None:
         self.log_edit.appendPlainText("\n转写已停止。")
-        self.status_label.setText("已停止")
-        self.detail_title.setText("转写已停止")
-        self.detail_description.setText("本次任务已停止，可以调整设置后重新开始。")
+        self.status_label.setText("转写已停止，可以调整设置后重新开始。")
+        self.status_label.setVisible(True)
+        self._task_outcome = "cancelled"
+        self.config_title.setText("重新配置任务")
+        self.config_intro.setText("当前素材和设置已保留。")
 
     @Slot()
     def _on_thread_finished(self) -> None:
@@ -1106,6 +1310,8 @@ class MainWindow(QMainWindow):
         self.cancel_button.setText("停止转写")
         self.thread = None
         self.worker = None
+        if self._task_outcome in {"failed", "cancelled"}:
+            self.page_stack.setCurrentWidget(self.workspace_page)
         if self._close_after_cancel:
             self._close_after_cancel = False
             self.close()

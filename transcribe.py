@@ -54,6 +54,27 @@ def _raise_if_cancelled(cancel_check: CancelCheck | None) -> None:
         raise RuntimeError("操作已取消。")
 
 
+def fetch_media_title(url: str) -> str:
+    """Read a remote video's title without downloading its media."""
+    try:
+        import yt_dlp
+    except ImportError as exc:
+        raise RuntimeError("缺少 yt-dlp，无法读取视频标题。") from exc
+
+    options = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "noplaylist": True,
+    }
+    with yt_dlp.YoutubeDL(options) as downloader:
+        info = downloader.extract_info(url, download=False)
+    title = str(info.get("title") or "").strip()
+    if not title:
+        raise RuntimeError("视频链接没有提供标题。")
+    return title
+
+
 def download_audio(
     url: str, download_dir: Path, cancel_check: CancelCheck | None = None
 ) -> Path:

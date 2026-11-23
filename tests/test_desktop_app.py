@@ -1,6 +1,7 @@
 import os
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -13,6 +14,7 @@ from desktop_app import (
     MainWindow,
     TranscriptionWorker,
 )
+from transcribe import TranscriptSegment
 
 
 class DesktopAppTests(unittest.TestCase):
@@ -71,18 +73,77 @@ class DesktopAppTests(unittest.TestCase):
 
         self.assertIs(window.page_stack.currentWidget(), window.workspace_page)
         self.assertEqual(window.workspace_source_name.text(), "example.mp3")
-        self.assertEqual(window.detail_title.text(), "准备转写")
+        self.assertEqual(window.config_title.text(), "准备转写")
+        self.assertEqual(window.control_panel.width(), 760)
+        self.assertEqual(window.output_name_edit.text(), "example")
 
-    def test_processing_stage_uses_right_detail_panel(self):
+    def test_link_source_gets_editable_default_output_name(self):
+        window = MainWindow()
+
+        with patch.object(window, "_load_link_title"):
+            window.set_source("https://www.youtube.com/watch?v=video-123")
+
+        self.assertEqual(window.output_name_edit.text(), "video-123")
+        self.assertTrue(window.start_button.isEnabled())
+
+    def test_link_title_replaces_fallback_but_not_user_edit(self):
+        window = MainWindow()
+        url = "https://www.youtube.com/watch?v=video-123"
+        with patch.object(window, "_load_link_title"):
+            window.set_source(url)
+
+        window._apply_link_title(url, "A Better Video Title")
+        self.assertEqual(window.output_name_edit.text(), "A Better Video Title")
+        self.assertEqual(window.workspace_source_name.text(), "A Better Video Title")
+
+        window.output_name_edit.textEdited.emit("My Custom Name")
+        window.output_name_edit.setText("My Custom Name")
+        window._apply_link_title(url, "A New Remote Title")
+        self.assertEqual(window.output_name_edit.text(), "My Custom Name")
+
+    def test_output_name_validation_controls_start_action(self):
         window = MainWindow()
         window.set_source("/tmp/example.mp3")
 
+        window.output_name_edit.setText("meeting/notes")
+        self.assertTrue(window.output_name_error.isVisibleTo(window))
+        self.assertFalse(window.start_button.isEnabled())
+
+        window.output_name_edit.setText("meeting-notes")
+        self.assertFalse(window.output_name_error.isVisibleTo(window))
+        self.assertTrue(window.start_button.isEnabled())
+
+    def test_cancel_configuration_returns_to_import(self):
+        window = MainWindow()
+        window.set_source("/tmp/example.mp3")
+
+        window.cancel_setup_button.click()
+
+        self.assertIs(window.page_stack.currentWidget(), window.initial_page)
+        self.assertEqual(window.source_edit.text(), "")
+
+    def test_processing_stage_uses_full_width_execution_page(self):
+        window = MainWindow()
+        window.set_source("/tmp/example.mp3")
+
+        window._update_execution_summary()
         window._set_details_visible(True)
         window._on_stage("正在识别语音…")
 
-        self.assertEqual(window.detail_stack.currentIndex(), 1)
-        self.assertEqual(window.detail_title.text(), "正在识别语音")
+        self.assertIs(window.page_stack.currentWidget(), window.execution_page)
+        self.assertEqual(window.execution_title.text(), "正在识别语音")
         self.assertIn("●  识别语音", window.stage_timeline.text())
+        self.assertIn("标准（small，推荐）", window.execution_config_summary.text())
+
+    def test_cancelled_task_returns_to_configuration_workspace(self):
+        window = MainWindow()
+        window.set_source("/tmp/example.mp3")
+        window._set_details_visible(True)
+        window._task_outcome = "cancelled"
+
+        window._on_thread_finished()
+
+        self.assertIs(window.page_stack.currentWidget(), window.workspace_page)
 
     def test_clearing_source_resets_previous_task_feedback(self):
         window = MainWindow()
@@ -121,6 +182,29 @@ class DesktopAppTests(unittest.TestCase):
 
         self.assertEqual(cancelled, [True])
         self.assertEqual(failed, [])
+
+    @patch("desktop_app.write_outputs")
+    @patch("desktop_app.transcribe")
+    def test_worker_uses_custom_output_name(self, transcribe_mock, write_mock):
+        transcribe_mock.return_value = (
+            [TranscriptSegment(0.0, 1.0, "Hello")],
+            [],
+            {"language": "en"},
+        )
+        write_mock.return_value = [Path("/tmp/meeting-notes.txt")]
+        worker = TranscriptionWorker(
+            source=__file__,
+            model="small",
+            language="en",
+            output_dir=Path("/tmp"),
+            dialogue=False,
+            speakers=None,
+            output_name="meeting-notes",
+        )
+
+        worker.run()
+
+        self.assertEqual(write_mock.call_args.kwargs["stem"], "meeting-notes")
 
 
 if __name__ == "__main__":
