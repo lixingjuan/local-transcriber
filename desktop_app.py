@@ -436,7 +436,9 @@ class DropArea(QFrame):
         empty_layout.addWidget(formats)
         empty_layout.addSpacing(3)
         empty_layout.addLayout(action_row)
-        empty_layout.addWidget(privacy_note)
+        empty_layout.addWidget(
+            privacy_note, alignment=Qt.AlignmentFlag.AlignHCenter
+        )
         self.stack.addWidget(empty)
 
         selected = QWidget()

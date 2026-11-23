@@ -10,7 +10,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import Qt
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QPushButton
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
 from desktop_app import (
     APP_DISPLAY_NAME,
@@ -130,6 +130,20 @@ class DesktopAppTests(unittest.TestCase):
         self.assertLessEqual(primary.right(), secondary.left())
         self.assertEqual(primary.top(), secondary.top())
         self.assertEqual(primary.height(), secondary.height())
+        window.close()
+
+    def test_home_privacy_note_stays_compact(self):
+        window = MainWindow()
+        window.show()
+        self.app.processEvents()
+
+        privacy_note = window.drop_area.findChild(QLabel, "privacyNote")
+
+        self.assertLess(privacy_note.width(), window.drop_area.width() // 2)
+        self.assertEqual(
+            privacy_note.geometry().center().x(),
+            window.drop_area.stack.currentWidget().rect().center().x(),
+        )
         window.close()
 
     def test_existing_result_opens_reader_with_recorded_media(self):
