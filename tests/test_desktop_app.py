@@ -496,9 +496,10 @@ class DesktopAppTests(unittest.TestCase):
         fake_player = FakePlayer()
         window.media_player = fake_player
 
-        window.speed_combo.setCurrentText("1.5×")
-
-        self.assertEqual(fake_player.rate, 1.5)
+        for label, rate in (("0.5×", 0.5), ("1.5×", 1.5)):
+            with self.subTest(speed=label):
+                window.speed_combo.setCurrentText(label)
+                self.assertEqual(fake_player.rate, rate)
 
     def test_space_key_toggles_playback_on_result_page(self):
         class FakePlayer:
