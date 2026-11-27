@@ -437,10 +437,11 @@ def main() -> int:
         if not segments:
             raise RuntimeError("没有识别到语音内容。")
 
+        result_dir = args.output_dir.resolve() / media_path.stem
         output_paths = write_outputs(
             segments=segments,
             metadata=metadata,
-            output_dir=args.output_dir.resolve(),
+            output_dir=result_dir,
             stem=media_path.stem,
         )
         if args.dialogue:
@@ -452,7 +453,7 @@ def main() -> int:
                 raise RuntimeError("无法把转写内容匹配到说话人。")
             output_paths.extend(
                 write_dialogue_outputs(
-                    dialogue_turns, args.output_dir.resolve(), media_path.stem
+                    dialogue_turns, result_dir, media_path.stem
                 )
             )
         print("\n转写完成：")

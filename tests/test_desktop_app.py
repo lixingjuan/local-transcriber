@@ -592,7 +592,7 @@ class DesktopAppTests(unittest.TestCase):
             [],
             {"language": "en"},
         )
-        write_mock.return_value = [Path("/tmp/meeting-notes.txt")]
+        write_mock.return_value = [Path("/tmp/meeting-notes/meeting-notes.txt")]
         worker = TranscriptionWorker(
             source=__file__,
             model="small",
@@ -606,6 +606,10 @@ class DesktopAppTests(unittest.TestCase):
         worker.run()
 
         self.assertEqual(write_mock.call_args.kwargs["stem"], "meeting-notes")
+        self.assertEqual(
+            write_mock.call_args.kwargs["output_dir"],
+            Path("/tmp/meeting-notes"),
+        )
 
 
 if __name__ == "__main__":

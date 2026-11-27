@@ -325,10 +325,11 @@ class TranscriptionWorker(QObject):
 
                 self.stage.emit("正在写入结果…")
                 output_stem = self.output_name or media_path.stem
+                result_dir = self.output_dir / output_stem
                 paths = write_outputs(
                     segments=segments,
                     metadata=metadata,
-                    output_dir=self.output_dir,
+                    output_dir=result_dir,
                     stem=output_stem,
                 )
                 if self.dialogue:
@@ -345,7 +346,7 @@ class TranscriptionWorker(QObject):
                         raise RuntimeError("无法把转写内容匹配到说话人。")
                     paths.extend(
                         write_dialogue_outputs(
-                            turns, self.output_dir, output_stem
+                            turns, result_dir, output_stem
                         )
                     )
                 writer.flush()
@@ -356,7 +357,7 @@ class TranscriptionWorker(QObject):
                 ]
                 self.completed.emit(
                     [str(path) for path in paths],
-                    str(self.output_dir),
+                    str(result_dir),
                     str(media_path),
                     transcript_items,
                 )

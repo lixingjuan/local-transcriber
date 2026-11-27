@@ -105,7 +105,8 @@ python transcribe.py "https://www.youtube.com/watch?v=Ts85OjXMtpc"
 
 ## 输出
 
-默认在 `output/` 目录生成四个文件：
+默认会在 `output/` 下按音视频名称创建一个独立文件夹，并在其中生成四个文件。
+例如转写 `访谈.mp3` 时，结果会保存到 `output/访谈/`：
 
 - `.txt`：纯文字
 - `.srt`：常见字幕格式
@@ -130,7 +131,7 @@ python transcribe.py "视频.mp4" --model base
 # 更准确但更慢、占用更多磁盘和内存
 python transcribe.py "视频.mp4" --model medium
 
-# 自定义输出目录
+# 自定义结果的上级目录（仍会按音视频名称创建子文件夹）
 python transcribe.py "视频.mp4" --output-dir "/完整路径/转写结果"
 ```
 
