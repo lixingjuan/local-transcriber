@@ -7,11 +7,15 @@ import contextlib
 from bisect import bisect_right
 import io
 import json
+import shutil
 import sys
 import threading
 import traceback
+from weakref import ref
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from urllib.parse import parse_qs, urlparse
 
 from PySide6.QtCore import (
@@ -71,6 +75,10 @@ from PySide6.QtWidgets import (
 )
 
 from history_store import HistoryStore, TranscriptionRecord
+from bbc_learning import (
+    BBC_PROGRAMMES, SIX_MINUTE_ENGLISH, BBCProgramme, Episode, catalogue_programme, download_episode_audio,
+    episode_id, episode_key, fetch_catalog, is_bbc_url, resolve_episode,
+)
 
 from transcribe import (
     build_dialogue,
@@ -295,6 +303,7 @@ class TranscriptionWorker(QObject):
         dialogue: bool,
         speakers: int | None,
         output_name: str | None = None,
+        bbc_episode: Episode | None = None,
     ) -> None:
         super().__init__()
         self.source = source
@@ -304,6 +313,7 @@ class TranscriptionWorker(QObject):
         self.dialogue = dialogue
         self.speakers = speakers
         self.output_name = output_name
+        self.bbc_episode = bbc_episode
         self._cancel_event = threading.Event()
 
     def request_cancel(self) -> None:
@@ -339,6 +349,10 @@ class TranscriptionWorker(QObject):
                 self.stage.emit("正在写入结果…")
                 output_stem = self.output_name or media_path.stem
                 result_dir = self.output_dir / output_stem
+                if self.bbc_episode is not None:
+                    output_stem = "transcript"
+                    result_dir = self.output_dir / self.bbc_episode.folder
+                    metadata["bbc_episode"] = self.bbc_episode.metadata()
                 paths = write_outputs(
                     segments=segments,
                     metadata=metadata,
@@ -385,6 +399,13 @@ class TranscriptionWorker(QObject):
             self.finished.emit()
 
     def _resolve_media(self) -> Path:
+        if episode_id(self.source):
+            self.stage.emit("正在下载 BBC 音频…")
+            self.bbc_episode = resolve_episode(self.source, self.bbc_episode)
+            self._ensure_active()
+            return download_episode_audio(
+                self.bbc_episode, Path("downloads") / self.bbc_episode.folder, self.is_cancelled
+            ).resolve()
         if is_url(self.source):
             self.stage.emit("正在下载链接内容…")
             return download_audio(
@@ -592,19 +613,132 @@ class DropArea(QFrame):
             event.acceptProposedAction()
 
 
+class BbcCatalogDialog(QDialog):
+    catalog_ready = Signal(object)
+    catalog_failed = Signal(str)
+
+    def __init__(self, parent, is_imported, programme: BBCProgramme = SIX_MINUTE_ENGLISH) -> None:
+        super().__init__(parent)
+        self.programme = programme
+        self.setWindowTitle(f"BBC · {programme.title}")
+        self.setMinimumSize(520, 420)
+        self.is_imported = is_imported
+        self.loading = False
+        self.status = QLabel()
+        self.status.setWordWrap(True)
+        self.list = QListWidget()
+        self.list.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
+        selection_hint = QLabel("按住 ⌘ 点选多期，或按住 Shift 连选。")
+        selection_hint.setObjectName("secondaryText")
+        self.refresh_button = PointerButton("刷新列表")
+        self.refresh_button.setObjectName("dialogSecondaryButton")
+        self.refresh_button.clicked.connect(self.refresh)
+        self.open_button = PointerButton("选择此集")
+        self.open_button.setObjectName("dialogPrimaryButton")
+        self.open_button.setAutoDefault(True)
+        self.open_button.setDefault(True)
+        self.open_button.setEnabled(False)
+        self.open_button.clicked.connect(self.accept)
+        self.list.itemSelectionChanged.connect(self.update_selection)
+        self.list.itemDoubleClicked.connect(self._open_double_clicked_episode)
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.status)
+        layout.addWidget(self.list)
+        layout.addWidget(selection_hint)
+        actions = QHBoxLayout()
+        actions.setSpacing(10)
+        actions.addWidget(self.refresh_button)
+        self.source_button = PointerButton("打开 BBC 官网")
+        self.source_button.setObjectName("dialogSecondaryButton")
+        self.source_button.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(self.programme.url)))
+        actions.addWidget(self.source_button)
+        actions.addStretch()
+        actions.addWidget(self.open_button)
+        for button in (self.refresh_button, self.source_button):
+            button.setAutoDefault(False)
+        for button in (self.refresh_button, self.source_button, self.open_button):
+            button.setFixedHeight(38)
+        self.open_button.setMinimumWidth(104)
+        layout.addLayout(actions)
+        self.catalog_ready.connect(self.show_episodes)
+        self.catalog_failed.connect(self.show_error)
+
+    def selected_episodes(self) -> list[Episode]:
+        return [
+            item.data(Qt.ItemDataRole.UserRole)
+            for item in sorted(self.list.selectedItems(), key=self.list.row)
+        ]
+
+    def update_selection(self) -> None:
+        selected = self.selected_episodes()
+        pending = sum(not self.is_imported(episode.id) for episode in selected)
+        self.open_button.setEnabled(bool(pending) or len(selected) == 1)
+        if len(selected) > 1:
+            self.open_button.setText(f"准备导入 {pending} 期" if pending else "所选节目均已导入")
+        else:
+            self.open_button.setText("打开听读" if selected and not pending else "选择此集")
+
+    def accept(self) -> None:
+        if self.open_button.isEnabled():
+            super().accept()
+
+    def _open_double_clicked_episode(self, item: QListWidgetItem) -> None:
+        if len(self.selected_episodes()) == 1 and item.isSelected():
+            self.accept()
+
+    def refresh(self) -> None:
+        if self.loading:
+            return
+        self.loading = True
+        self.refresh_button.setEnabled(False)
+        self.status.setText("正在读取 BBC 节目列表…")
+        threading.Thread(target=self.load_catalog, daemon=True).start()
+
+    def load_catalog(self) -> None:
+        try:
+            episodes = fetch_catalog(self.programme)
+        except RuntimeError as exc:
+            self.catalog_failed.emit(str(exc))
+        else:
+            self.catalog_ready.emit(episodes)
+
+    @Slot(object)
+    def show_episodes(self, episodes: list[Episode]) -> None:
+        selected = {episode.id for episode in self.selected_episodes()}
+        self.list.clear()
+        for episode in episodes:
+            state = "已加入听读" if self.is_imported(episode.id) else "未导入"
+            item = QListWidgetItem(f"{episode.title or episode.date_label}\n{episode.date_label} · {state}")
+            item.setData(Qt.ItemDataRole.UserRole, episode)
+            self.list.addItem(item)
+            item.setSelected(episode.id in selected)
+        self.status.setText("最近更新")
+        self.loading = False
+        self.refresh_button.setEnabled(True)
+        if not selected:
+            self.list.setCurrentRow(0)
+        self.update_selection()
+
+    @Slot(str)
+    def show_error(self, message: str) -> None:
+        self.status.setText(message)
+        self.loading = False
+        self.refresh_button.setEnabled(True)
+
+
 class LinkImportDialog(QDialog):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("从视频链接导入")
+        self.setWindowTitle("从链接导入")
         self.setModal(True)
         self.setMinimumWidth(460)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 20, 22, 18)
         layout.setSpacing(12)
-        title = QLabel("从视频链接导入")
+        title = QLabel("从链接导入")
         title.setObjectName("dialogTitle")
-        intro = QLabel("粘贴 YouTube 等支持的视频网址")
+        intro = QLabel("粘贴 BBC 单集链接或 YouTube 等支持的视频网址")
         intro.setObjectName("secondaryText")
         self.url_edit = QLineEdit()
         self.url_edit.setPlaceholderText("https://…")
@@ -722,30 +856,71 @@ class HistoryDialog(QDialog):
             return value
 
     def set_records(self, records: list[TranscriptionRecord]) -> None:
+        current_id = self._current_record_id()
         self.record_list.clear()
         if not records:
             empty_item = QListWidgetItem("暂无转写记录\n完成一次转写或导入 JSON 后会显示在这里。")
             empty_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             empty_item.setFlags(Qt.ItemFlag.NoItemFlags)
             self.record_list.addItem(empty_item)
+        grouped: dict[str, list[tuple[str, TranscriptionRecord]]] = {
+            programme.slug: [] for programme in BBC_PROGRAMMES
+        }
+        other = []
         for record in records:
-            details = [self._format_date(record.last_opened_at)]
-            if record.duration_seconds:
-                details.append(self._format_duration(record.duration_seconds))
-            details.append(f"{record.segment_count} 个段落")
-            if not Path(record.result_path).is_file():
-                details.append("结果文件已移动")
-            elif not Path(record.media_path).is_file():
-                details.append("源媒体已移动")
-            item = QListWidgetItem(
-                f"{record.title}\n{'  ·  '.join(details)}"
-            )
-            item.setData(Qt.ItemDataRole.UserRole, record.id)
-            item.setToolTip(record.result_path)
-            self.record_list.addItem(item)
-        if self.record_list.count():
-            self.record_list.setCurrentRow(0)
+            folder = Path(record.result_path).parent.name
+            for programme in BBC_PROGRAMMES:
+                prefix = programme.folder_prefix + "-"
+                code = folder.removeprefix(prefix)
+                if folder != code and len(code) == 6 and code.isascii() and code.isdecimal():
+                    grouped[programme.slug].append((code, record))
+                    break
+            else:
+                other.append(record)
+
+        first_item = selected_item = None
+
+        def add_records(title: str | None, section: list[TranscriptionRecord]) -> None:
+            nonlocal first_item, selected_item
+            if not section:
+                return
+            if title:
+                heading = QListWidgetItem(title)
+                heading.setFlags(Qt.ItemFlag.NoItemFlags)
+                font = heading.font()
+                font.setBold(True)
+                heading.setFont(font)
+                heading.setForeground(QColor("#62676c"))
+                self.record_list.addItem(heading)
+            for record in section:
+                item = self._record_item(record)
+                self.record_list.addItem(item)
+                if first_item is None:
+                    first_item = item
+                if record.id == current_id:
+                    selected_item = item
+
+        for programme in BBC_PROGRAMMES:
+            episodes = sorted(grouped[programme.slug], key=lambda entry: entry[0], reverse=True)
+            add_records(f"BBC · {programme.title}", [record for _, record in episodes])
+        add_records("其他转写" if any(grouped.values()) else None, other)
+        if item := selected_item or first_item:
+            self.record_list.setCurrentItem(item)
         self._update_actions()
+
+    def _record_item(self, record: TranscriptionRecord) -> QListWidgetItem:
+        details = [self._format_date(record.last_opened_at)]
+        if record.duration_seconds:
+            details.append(self._format_duration(record.duration_seconds))
+        details.append(f"{record.segment_count} 个段落")
+        if not Path(record.result_path).is_file():
+            details.append("结果文件已移动")
+        elif not Path(record.media_path).is_file():
+            details.append("源媒体已移动")
+        item = QListWidgetItem(f"{record.title}\n{'  ·  '.join(details)}")
+        item.setData(Qt.ItemDataRole.UserRole, record.id)
+        item.setToolTip(record.result_path)
+        return item
 
     def _current_record_id(self) -> str | None:
         item = self.record_list.currentItem()
@@ -773,6 +948,15 @@ class HistoryDialog(QDialog):
             self.remove_requested.emit(record_id)
 
 
+@dataclass
+class BbcBatch:
+    total: int
+    remaining: list[Episode]
+    completed: int = 0
+    failures: list[str] = field(default_factory=list)
+    stopping: bool = False
+
+
 class MainWindow(QMainWindow):
     def __init__(self, history_store: HistoryStore | None = None) -> None:
         super().__init__()
@@ -782,7 +966,9 @@ class MainWindow(QMainWindow):
         self._height_before_details: int | None = None
         self._close_after_cancel = False
         self._task_outcome: str | None = None
+        self._bbc_batch: BbcBatch | None = None
         self._metadata_workers: dict[str, LinkMetadataWorker] = {}
+        self._bbc_catalog_dialogs: dict[BBCProgramme, BbcCatalogDialog] = {}
         self._output_name_user_edited = False
         self._transcript_items: list[dict[str, object]] = []
         self._transcript_starts: list[int] = []
@@ -916,6 +1102,13 @@ class MainWindow(QMainWindow):
         self.open_result_button.clicked.connect(self.open_existing_result)
         existing_result_layout.addWidget(self.open_result_button)
         home_footer_layout.addWidget(self.existing_result_card)
+        programme_buttons = QHBoxLayout()
+        for programme in BBC_PROGRAMMES:
+            button = PointerButton(f"BBC · {programme.title}")
+            button.setObjectName("softButton")
+            button.clicked.connect(lambda checked=False, item=programme: self._show_bbc_catalog(item))
+            programme_buttons.addWidget(button)
+        home_footer_layout.addLayout(programme_buttons)
 
         initial_content_layout.addWidget(self.home_footer)
         initial_layout.addWidget(
@@ -1225,6 +1418,24 @@ class MainWindow(QMainWindow):
         reader_header.addWidget(reader_history_button)
         reader_header.addWidget(reader_output_button)
         reader_layout.addLayout(reader_header)
+        self.bbc_resources = QWidget()
+        bbc_resources_layout = QHBoxLayout(self.bbc_resources)
+        bbc_resources_layout.setContentsMargins(0, 0, 0, 0)
+        self.bbc_resource_buttons = {}
+        for key, label in (
+            ("worksheet_url", "打开 BBC 练习题"), ("transcript_url", "英文原稿"),
+            ("video_url", "视频"), ("url", "BBC 单集页面"),
+        ):
+            button = PointerButton(label)
+            button.setObjectName("softButton")
+            button.clicked.connect(
+                lambda checked=False, item=button: QDesktopServices.openUrl(QUrl(item.property("bbcUrl")))
+            )
+            self.bbc_resource_buttons[key] = button
+            bbc_resources_layout.addWidget(button)
+        bbc_resources_layout.addStretch()
+        self.bbc_resources.hide()
+        reader_layout.addWidget(self.bbc_resources)
 
         self.transcript_list = QListWidget()
         self.transcript_list.setObjectName("transcriptList")
@@ -1474,6 +1685,9 @@ class MainWindow(QMainWindow):
                 border-radius: 9px; padding: 8px 17px; font-weight: 500;
             }
             QPushButton#dialogSecondaryButton:hover { background: #f4f6f8; }
+            QPushButton#dialogSecondaryButton:disabled {
+                color: #757b82; background: #f3f5f7; border-color: #e2e6ea;
+            }
             QPushButton:default {
                 color: white; background: #2787e3; border: none;
                 border-radius: 9px; padding: 8px 17px; font-weight: 600;
@@ -1505,11 +1719,25 @@ class MainWindow(QMainWindow):
         self.initial_content.setFixedWidth(min(760, available_width))
 
     @Slot(str)
-    def set_source(self, source: str) -> None:
+    def set_source(self, source: str, *, bbc_episode: Episode | None = None) -> None:
         self._reset_task_feedback()
         self.source_edit.setText(source)
+        self._selected_bbc_episode = bbc_episode
         self._output_name_user_edited = False
-        if is_url(source):
+        bbc_key = episode_key(source)
+        self.output_name_edit.setReadOnly(bbc_key is not None)
+        self.start_button.setText("加入听读" if bbc_key else "开始转写")
+        if bbc_key:
+            programme, identity = bbc_key
+            title = (bbc_episode.title if bbc_episode else "") or f"BBC · {programme.title} · {identity}"
+            self.workspace_source_name.setText(title)
+            self.workspace_source_name.setToolTip(source)
+            self.workspace_source_detail.setText("BBC 节目 · 下载音频后在本机转写")
+            self.execution_source_name.setText(title)
+            self.execution_source_name.setToolTip(source)
+            self.output_name_edit.setText(programme.episode_folder(identity))
+            self.output_name_hint.setText("按 BBC 单集编号保存，重复导入会打开已有记录。")
+        elif is_url(source):
             parsed = urlparse(source)
             host = parsed.netloc.removeprefix("www.")
             identity = f"{host}{parsed.path}".rstrip("/") or "视频链接"
@@ -1614,6 +1842,7 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _clear_source(self) -> None:
+        self._bbc_batch = None
         self.source_edit.clear()
         self.drop_area.clear_source()
         self.start_button.setEnabled(False)
@@ -1634,6 +1863,7 @@ class MainWindow(QMainWindow):
         self._repeat_seek_in_progress = False
         self._user_seeking = False
         self.transcript_list.clear()
+        self.bbc_resources.hide()
         self.player_slider.setRange(0, 0)
         self.current_time_label.setText("00:00")
         self.duration_label.setText("00:00")
@@ -1663,7 +1893,98 @@ class MainWindow(QMainWindow):
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         url = dialog.url_edit.text().strip()
-        self.set_source(url)
+        if programme := catalogue_programme(url):
+            self._show_bbc_catalog(programme)
+        elif episode_id(url):
+            self._select_bbc_episode(url)
+        else:
+            self.set_source(url)
+
+    def _show_bbc_catalog(self, programme: BBCProgramme) -> None:
+        dialog = self._bbc_catalog_dialogs.get(programme)
+        if dialog is None:
+            window = ref(self)
+
+            def is_imported(identity: str) -> bool:
+                owner = window()
+                return owner is not None and owner._bbc_result(identity, programme) is not None
+
+            dialog = BbcCatalogDialog(self, is_imported, programme)
+            self._bbc_catalog_dialogs[programme] = dialog
+        dialog.update_selection()
+        dialog.refresh()
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self._prepare_bbc_selection(dialog.selected_episodes())
+
+    def _prepare_bbc_selection(self, episodes: list[Episode]) -> None:
+        if len(episodes) == 1:
+            episode = episodes[0]
+            self._select_bbc_episode(episode.url, episode)
+            return
+        pending = [episode for episode in episodes if not self._bbc_result(episode.id, episode.programme)]
+        if not pending:
+            return
+        first, *remaining = pending
+        self.set_source(first.url, bbc_episode=first)
+        if remaining:
+            self._bbc_batch = BbcBatch(len(pending), remaining)
+            self.config_title.setText(f"准备导入 {len(pending)} 期 BBC 节目")
+            self.config_intro.setText("按列表顺序处理所有选中的未导入节目，统一使用下面的设置。")
+            self.start_button.setText(f"导入 {len(pending)} 期")
+
+    def _bbc_result(self, identity: str, programme: BBCProgramme = SIX_MINUTE_ENGLISH) -> Path | None:
+        folder = programme.episode_folder(identity)
+        candidates = [
+            Path(record.result_path) for record in self.history_store.list_records()
+            if Path(record.result_path).parent.name == folder
+        ]
+        candidates.extend(root / folder / "transcript.json" for root in (
+            Path(self.output_edit.text()).expanduser(), RECORDINGS_DIR, CLOUD_RECORDINGS_DIR
+        ))
+        for path in dict.fromkeys(candidates):
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+                metadata = payload.get("metadata") if isinstance(payload, dict) else None
+                episode = metadata.get("bbc_episode") if isinstance(metadata, dict) else None
+                if not isinstance(episode, dict) or episode.get("id") != identity:
+                    continue
+                if episode.get("programme", SIX_MINUTE_ENGLISH.slug) != programme.slug:
+                    continue
+                _, source = self._parse_transcript_payload(payload)
+                if self._find_recorded_media(source, path):
+                    return path
+            except (OSError, ValueError):
+                continue
+        return None
+
+    def _select_bbc_episode(self, url: str, episode: Episode | None = None) -> None:
+        key = episode_key(url)
+        if key and (result := self._bbc_result(key[1], key[0])):
+            try:
+                if self._open_existing_result_path(result):
+                    mobile_result = CLOUD_RECORDINGS_DIR / result.parent.name / "transcript.json"
+                    if not mobile_result.is_file():
+                        media = Path(self.media_player.source().toLocalFile())
+                        self._sync_bbc_record_in_reader(result, media)
+                    return
+            except (OSError, ValueError) as exc:
+                QMessageBox.warning(self, "无法打开 BBC 听读", str(exc))
+        self.set_source(url, bbc_episode=episode)
+
+    def _set_bbc_reader_resources(self, metadata: dict[str, object], default_title: str) -> None:
+        self.reader_description.setText("点击任意段落，即可从对应位置播放原声。")
+        episode = metadata.get("bbc_episode")
+        episode = episode if isinstance(episode, dict) else {}
+        title = episode.get("title")
+        self.reader_title.setText(title if isinstance(title, str) and title.strip() else default_title)
+        has_resource = False
+        for key, button in self.bbc_resource_buttons.items():
+            url = episode.get(key)
+            available = isinstance(url, str) and is_bbc_url(url)
+            button.setProperty("bbcUrl", url if available else "")
+            button.setVisible(available)
+            has_resource = has_resource or available
+        self.bbc_resources.setVisible(has_resource)
 
     @Slot()
     def show_history(self) -> None:
@@ -1744,7 +2065,10 @@ class MainWindow(QMainWindow):
             duration_seconds = 0.0
         if not duration_seconds and transcript_items:
             duration_seconds = max(float(item["end"]) for item in transcript_items)
-        title = self._result_title(result_path)
+        episode = metadata.get("bbc_episode")
+        title = episode.get("title") if isinstance(episode, dict) else None
+        if not isinstance(title, str) or not title.strip():
+            title = self._result_title(result_path)
         try:
             self.history_store.upsert(
                 title=title,
@@ -1882,10 +2206,11 @@ class MainWindow(QMainWindow):
 
         self.set_source(str(media_path))
         self.last_output_dir = result_path.parent
-        self.output_edit.setText(str(result_path.parent))
-        self._update_output_summary(result_path.parent)
+        if not history_metadata.get("bbc_episode"):
+            self.output_edit.setText(str(result_path.parent))
+            self._update_output_summary(result_path.parent)
         self._task_outcome = "complete"
-        self.reader_title.setText(self._result_title(result_path))
+        self._set_bbc_reader_resources(history_metadata, self._result_title(result_path))
         self._show_transcript_result(str(media_path), transcript_items)
         self._register_history_record(
             result_path,
@@ -1992,6 +2317,11 @@ class MainWindow(QMainWindow):
         if not source:
             QMessageBox.information(self, "请选择文件", "请先选择音视频文件或粘贴视频网址。")
             return
+        if (key := episode_key(source)) and self._bbc_result(key[1], key[0]):
+            self._select_bbc_episode(source, self._selected_bbc_episode)
+            if self._bbc_batch:
+                self._finish_bbc_batch_episode("complete")
+            return
         if not is_url(source) and not Path(source).expanduser().is_file():
             QMessageBox.warning(self, "文件不存在", "选择的文件不存在，请重新选择。")
             return
@@ -2003,7 +2333,12 @@ class MainWindow(QMainWindow):
         try:
             output_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
-            QMessageBox.critical(self, "无法创建目录", str(exc))
+            if self._bbc_batch and len(self._bbc_batch.remaining) + 1 < self._bbc_batch.total:
+                self._bbc_batch.stopping = True
+                self._on_failed(f"无法创建结果目录：{exc}")
+                self._finish_bbc_batch_episode("failed")
+            else:
+                QMessageBox.critical(self, "无法创建目录", str(exc))
             return
 
         self.settings.setValue("output_dir", str(output_dir))
@@ -2018,6 +2353,7 @@ class MainWindow(QMainWindow):
         self.start_button.setText("正在转写…")
         self.start_button.setVisible(False)
         self.cancel_button.setVisible(True)
+        self.cancel_button.setText("停止批量导入" if self._bbc_batch else "停止转写")
         self.remove_source_button.setEnabled(False)
         self.settings_box.setEnabled(False)
         self.progress.setVisible(True)
@@ -2026,6 +2362,10 @@ class MainWindow(QMainWindow):
         self.status_label.setVisible(False)
         self.execution_title.setText("正在准备")
         self.execution_description.setText("请保持应用运行；所有语音识别均在本机完成。")
+        if self._bbc_batch:
+            total = self._bbc_batch.total
+            current = total - len(self._bbc_batch.remaining)
+            self.execution_description.setText(f"正在处理第 {current} / {total} 期，语音识别在本机完成。")
         self.back_to_settings_button.setVisible(False)
         self.new_task_button.setVisible(False)
         self._set_stage_state("preparing")
@@ -2044,6 +2384,7 @@ class MainWindow(QMainWindow):
             dialogue=self.dialogue_check.isChecked(),
             speakers=speakers,
             output_name=self.output_name_edit.text().strip() or None,
+            bbc_episode=self._selected_bbc_episode if episode_id(source) else None,
         )
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
@@ -2063,6 +2404,8 @@ class MainWindow(QMainWindow):
         if not self.worker or not self.thread or not self.thread.isRunning():
             return
         self.cancel_button.setEnabled(False)
+        if self._bbc_batch:
+            self._bbc_batch.stopping = True
         self.cancel_button.setText("正在停止…")
         self.status_label.setText("正在停止，请稍候…")
         self.worker.request_cancel()
@@ -2303,9 +2646,13 @@ class MainWindow(QMainWindow):
             ),
             None,
         )
-        self._show_transcript_result(media_path, transcript_items)
+        if not self._bbc_batch or not self._bbc_batch.remaining or self._bbc_batch.stopping:
+            self._show_transcript_result(media_path, transcript_items)
+        else:
+            self.back_to_settings_button.hide()
+            self.new_task_button.hide()
+            self.open_output_button.hide()
         if result_path is not None:
-            self.reader_title.setText(self._result_title(result_path))
             metadata: dict[str, object] = {}
             try:
                 payload = json.loads(result_path.read_text(encoding="utf-8"))
@@ -2315,22 +2662,58 @@ class MainWindow(QMainWindow):
                     metadata = dict(payload["metadata"])
             except (OSError, json.JSONDecodeError):
                 pass
+            self._set_bbc_reader_resources(metadata, self._result_title(result_path))
             mobile_media_path = Path(media_path)
-            try:
-                mobile_media_path = self._sync_mobile_record(
-                    result_path, mobile_media_path
-                )
-                self.log_edit.appendPlainText(
-                    f"• 手机听读文件已同步到 iCloud Drive/声迹/转写资料/{mobile_media_path.parent.name}"
-                )
-            except OSError as exc:
-                self.log_edit.appendPlainText(f"• iCloud 手机听读副本创建失败：{exc}")
+            if metadata.get("bbc_episode"):
+                self._sync_bbc_record_in_reader(result_path, mobile_media_path)
+            else:
+                try:
+                    mobile_media_path = self._sync_mobile_record(result_path, mobile_media_path)
+                    self.log_edit.appendPlainText(
+                        f"• 手机听读文件已同步到 iCloud Drive/声迹/转写资料/{mobile_media_path.parent.name}"
+                    )
+                except OSError as exc:
+                    self.log_edit.appendPlainText(f"• iCloud 手机听读副本创建失败：{exc}")
             self._register_history_record(
                 result_path,
                 mobile_media_path,
                 transcript_items,
                 metadata,
             )
+
+    def _sync_bbc_record_in_reader(self, result_path: Path, media_path: Path) -> None:
+        try:
+            self._sync_bbc_record(result_path, media_path)
+        except OSError as exc:
+            self.reader_description.setText(f"可在 Mac 听读。iCloud 副本保存失败：{exc}")
+            if self._bbc_batch:
+                self._bbc_batch.failures.append(f"{self.reader_title.fullText()}：iCloud 副本保存失败（{exc}）")
+        else:
+            self.reader_description.setText("已保存到 iCloud Drive。可在 iPhone 的转写记录中刷新查看。")
+
+    @staticmethod
+    def _sync_bbc_record(result_path: Path, media_path: Path) -> None:
+        if not CLOUD_ROOT.parent.is_dir():
+            raise OSError("未找到已启用的 iCloud Drive 文件夹")
+        result_dir = CLOUD_RECORDINGS_DIR / result_path.parent.name
+        result_dir.mkdir(parents=True, exist_ok=True)
+        audio_target = result_dir / media_path.name
+        json_target = result_dir / "transcript.json"
+        for source, target in ((media_path, audio_target), (result_path, json_target)):
+            if source.resolve() == target.resolve():
+                continue
+            with NamedTemporaryFile(dir=result_dir, prefix=".", delete=False) as staging:
+                temporary = Path(staging.name)
+            try:
+                if target == json_target:
+                    payload = json.loads(source.read_text(encoding="utf-8"))
+                    payload["metadata"]["source"] = media_path.name
+                    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                else:
+                    shutil.copyfile(source, temporary)
+                temporary.replace(target)
+            finally:
+                temporary.unlink(missing_ok=True)
 
     @staticmethod
     def _sync_mobile_record(result_path: Path, media_path: Path) -> Path:
@@ -2342,8 +2725,6 @@ class MainWindow(QMainWindow):
         source = media_path.expanduser().resolve()
         audio_target = result_dir / source.name
         json_target = result_dir / "transcript.json"
-        import shutil
-
         if not audio_target.exists() or source != audio_target.resolve():
             shutil.move(source, audio_target)
         if result_path.resolve() != json_target.resolve():
@@ -2370,7 +2751,10 @@ class MainWindow(QMainWindow):
         self._task_outcome = "failed"
         self.config_title.setText("重新配置任务")
         self.config_intro.setText("调整素材或设置后，可以重新开始转写。")
-        QMessageBox.critical(self, "转写失败", message)
+        if self._bbc_batch:
+            self._bbc_batch.failures.append(f"{self.execution_source_name.text()}：{message}")
+        else:
+            QMessageBox.critical(self, "转写失败", message)
 
     @Slot()
     def _on_cancelled(self) -> None:
@@ -2387,7 +2771,7 @@ class MainWindow(QMainWindow):
         self.remove_source_button.setEnabled(True)
         self.settings_box.setEnabled(True)
         self.start_button.setEnabled(bool(self.source_edit.text().strip()))
-        self.start_button.setText("开始转写")
+        self.start_button.setText("加入听读" if episode_id(self.source_edit.text()) else "开始转写")
         self.start_button.setVisible(True)
         self.cancel_button.setVisible(False)
         self.cancel_button.setEnabled(True)
@@ -2398,7 +2782,29 @@ class MainWindow(QMainWindow):
             self.page_stack.setCurrentWidget(self.workspace_page)
         if self._close_after_cancel:
             self._close_after_cancel = False
+            self._bbc_batch = None
             self.close()
+        elif self._bbc_batch:
+            self._finish_bbc_batch_episode(self._task_outcome)
+
+    def _finish_bbc_batch_episode(self, outcome: str | None) -> None:
+        batch = self._bbc_batch
+        if batch is None:
+            return
+        if outcome == "complete":
+            batch.completed += 1
+        if batch.remaining and not batch.stopping and outcome in {"complete", "failed"}:
+            episode = batch.remaining.pop(0)
+            self.set_source(episode.url, bbc_episode=episode)
+            self.start_transcription()
+            return
+        self._bbc_batch = None
+        stopped = batch.stopping or outcome == "cancelled"
+        summary = f"已生成 {batch.completed} / {batch.total} 期听读记录。"
+        if batch.failures:
+            summary += "\n\n需要处理的节目\n" + "\n".join(batch.failures)
+        title = "BBC 批量导入已停止" if stopped else "BBC 批量导入结果"
+        QMessageBox.information(self, title, summary)
 
     @Slot()
     def open_output_dir(self) -> None:
@@ -2453,6 +2859,7 @@ class MainWindow(QMainWindow):
                 self.cancel_transcription()
             event.ignore()
             return
+        self._bbc_batch = None
         self.media_player.stop()
         event.accept()
 

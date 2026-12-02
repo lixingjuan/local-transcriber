@@ -7,13 +7,15 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QCoreApplication, QEvent, Qt
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLabel, QPushButton
+from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QPushButton
 
+from bbc_learning import REAL_EASY_ENGLISH, Episode
 from desktop_app import (
     APP_DISPLAY_NAME,
+    BbcCatalogDialog,
     DESKTOP_LANGUAGE,
     ElidedLabel,
     HistoryDialog,
@@ -45,6 +47,198 @@ class DesktopAppTests(unittest.TestCase):
 
         self.assertFalse(dialog.error_label.isVisibleTo(dialog))
         self.assertTrue(dialog.import_button.isEnabled())
+
+    def test_bbc_import_preserves_resources_in_cloud_and_reopens_same_record(self):
+        url = "https://www.bbc.co.uk/learningenglish/english/features/6-minute-english_2026/ep-260910"
+        worksheet = "https://downloads.bbc.co.uk/learningenglish/example_worksheet.pdf"
+        episode = Episode("260910", "Can apps teach you a language?", url, worksheet_url=worksheet)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "audio.mp3"
+            source.write_bytes(b"sample audio")
+            cloud = root / "cloud"
+            output = root / "output"
+            window = MainWindow()
+            self.addCleanup(window.close)
+            window.history_store = HistoryStore(root / "history.json")
+            window.output_edit.setText(str(output))
+            window.set_source(url, bbc_episode=episode)
+            self.assertEqual(window.start_button.text(), "加入听读")
+            worker = TranscriptionWorker(url, "small", "en", output, False, None, bbc_episode=episode)
+            worker.completed.connect(window._on_completed)
+            with (
+                patch("desktop_app.resolve_episode", return_value=episode),
+                patch("desktop_app.download_episode_audio", return_value=source),
+                patch("desktop_app.transcribe", return_value=(
+                    [TranscriptSegment(0.0, 1.0, "Hello!")], [], {"source": str(source)},
+                )),
+                patch("desktop_app.CLOUD_ROOT", cloud),
+                patch("desktop_app.CLOUD_RECORDINGS_DIR", cloud / "转写资料"),
+            ):
+                worker.run()
+                self.assertEqual(window.reader_title.fullText(), episode.title)
+                self.assertEqual(window.bbc_resource_buttons["worksheet_url"].property("bbcUrl"), worksheet)
+                mobile = cloud / "转写资料" / episode.folder
+                payload = json.loads((mobile / "transcript.json").read_text(encoding="utf-8"))
+                self.assertEqual(payload["metadata"]["bbc_episode"]["worksheet_url"], worksheet)
+                self.assertEqual(payload["metadata"]["source"], "audio.mp3")
+                self.assertEqual(payload["segments"][0]["translation"], "")
+                self.assertEqual((mobile / "audio.mp3").read_bytes(), source.read_bytes())
+                window._select_bbc_episode(url + "?from=share")
+                self.assertIs(window.page_stack.currentWidget(), window.reader_page)
+                self.assertEqual(len(window.history_store.list_records()), 1)
+
+    def test_bbc_catalog_keeps_multiple_selections_and_counts_only_new_episodes(self):
+        episodes = [Episode(identity, identity, "") for identity in ("261126", "261119", "261112")]
+        dialog = BbcCatalogDialog(None, lambda identity: identity == "261126")
+        self.addCleanup(QCoreApplication.sendPostedEvents, dialog, QEvent.Type.DeferredDelete)
+        self.addCleanup(dialog.deleteLater)
+        self.addCleanup(dialog.close)
+        self.addCleanup(dialog.list.clear)
+        self.assertFalse(dialog.open_button.isEnabled())
+        self.assertEqual(dialog.open_button.objectName(), "dialogPrimaryButton")
+        self.assertTrue(dialog.open_button.isDefault())
+        for button in (dialog.refresh_button, dialog.source_button):
+            self.assertEqual(button.objectName(), "dialogSecondaryButton")
+            self.assertFalse(button.autoDefault())
+            self.assertEqual(button.minimumHeight(), dialog.open_button.minimumHeight())
+        dialog.show_episodes(episodes)
+        self.assertEqual(dialog.open_button.text(), "打开听读")
+        dialog.list.item(2).setSelected(True)
+        dialog.list.item(1).setSelected(True)
+        dialog.show_episodes(episodes)
+        self.assertEqual(dialog.selected_episodes(), episodes)
+        self.assertEqual(dialog.open_button.text(), "准备导入 2 期")
+
+    def test_bbc_catalog_actions_have_matching_geometry_while_refreshing(self):
+        window = MainWindow()
+        dialog = BbcCatalogDialog(window, lambda _: False, REAL_EASY_ENGLISH)
+        self.addCleanup(window.close)
+        self.addCleanup(dialog.close)
+        dialog.show()
+        actions = (dialog.refresh_button, dialog.source_button, dialog.open_button)
+        for refreshing in (False, True):
+            dialog.refresh_button.setEnabled(not refreshing)
+            self.app.processEvents()
+            self.assertEqual(len({button.height() for button in actions}), 1)
+            self.assertEqual(len({button.geometry().top() for button in actions}), 1)
+        self.assertFalse(dialog.refresh_button.autoDefault())
+        self.assertTrue(dialog.open_button.isDefault())
+
+    def test_history_groups_bbc_programmes_without_selecting_headings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = HistoryStore(root / "history.json")
+            inserted = {}
+            for folder, title in (
+                ("BBC-6ME-261126", "Gen Z"), ("BBC-REE-261127", "Tea"),
+                ("BBC-REE-261120", "Embarrassment"), ("interview", "Interview"),
+            ):
+                inserted[title] = store.upsert(title=title, result_path=root / folder / "transcript.json",
+                                               media_path=root / folder / "audio.mp3")
+            dialog = HistoryDialog(store.list_records())
+            self.addCleanup(dialog.close)
+            rows = [dialog.record_list.item(i) for i in range(dialog.record_list.count())]
+            self.assertEqual([row.text().splitlines()[0] for row in rows], [
+                "BBC · 6 Minute English", "Gen Z", "BBC · Real Easy English", "Tea",
+                "Embarrassment", "其他转写", "Interview",
+            ])
+            self.assertFalse(rows[0].flags() & Qt.ItemFlag.ItemIsSelectable)
+            self.assertEqual(dialog._current_record_id(), inserted["Gen Z"].id)
+            dialog.record_list.setCurrentItem(rows[3])
+            dialog.set_records(store.list_records())
+            self.assertEqual(dialog._current_record_id(), inserted["Tea"].id)
+
+    def test_bbc_batch_skips_imported_and_continues_after_episode_failure(self):
+        base = "https://www.bbc.co.uk/learningenglish/english/features/6-minute-english_2026/ep-"
+        episodes = [Episode(identity, identity, base + identity) for identity in ("261126", "261119", "261112")]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            audio = root / "sample.mp3"
+            audio.write_bytes(b"sample audio")
+            window = MainWindow(HistoryStore(root / "history.json"))
+            self.addCleanup(window.close)
+            window.output_edit.setText(str(root / "output"))
+            original_lookup = window._bbc_result
+            with (
+                patch.object(window.settings, "setValue"),
+                patch.object(window, "_bbc_result", side_effect=lambda identity, programme:
+                      root / "existing.json" if identity == "261126" else original_lookup(identity, programme)),
+                patch("desktop_app.resolve_episode", side_effect=[RuntimeError("音频暂不可用"), episodes[2]]) as resolve,
+                patch("desktop_app.download_episode_audio", return_value=audio),
+                patch("desktop_app.transcribe", return_value=(
+                    [TranscriptSegment(0.0, 1.0, "Hello!")], [], {"source": str(audio)},
+                )),
+                patch("desktop_app.CLOUD_ROOT", root / "cloud"),
+                patch("desktop_app.CLOUD_RECORDINGS_DIR", root / "cloud" / "转写资料"),
+                patch("desktop_app.RECORDINGS_DIR", root / "output"),
+                patch.object(QMessageBox, "information") as summary,
+            ):
+                window._prepare_bbc_selection(episodes)
+                self.assertEqual(window.start_button.text(), "导入 2 期")
+                window.start_transcription()
+                for _ in range(100):
+                    if summary.called:
+                        break
+                    QTest.qWait(20)
+                self.assertIsNone(window.thread)
+                self.assertEqual([call.args[0] for call in resolve.call_args_list], [e.url for e in episodes[1:]])
+                self.assertEqual([record.title for record in window.history_store.list_records()], ["261112"])
+                self.assertIn("1 / 2", summary.call_args.args[2])
+                self.assertIn("261119：音频暂不可用", summary.call_args.args[2])
+
+    def test_bbc_programmes_can_import_the_same_date_without_overwriting(self):
+        base = "https://www.bbc.co.uk/learningenglish/english/features/"
+        episodes = [
+            Episode("261127", "Six-minute episode", base + "6-minute-english_2026/ep-261127"),
+            Episode("261127", "Talking about tea", base + "real-easy-english/261127"),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "sample.mp3"
+            source.write_bytes(b"sample audio")
+            window = MainWindow(HistoryStore(root / "history.json"))
+            self.addCleanup(window.close)
+            window.output_edit.setText(str(root / "output"))
+            with (
+                patch.object(window, "_show_transcript_result"),
+                patch("desktop_app.resolve_episode", side_effect=episodes),
+                patch("desktop_app.download_episode_audio", return_value=source),
+                patch("desktop_app.transcribe", return_value=(
+                    [TranscriptSegment(0.0, 1.0, "Hello!")], [], {"source": str(source)},
+                )),
+                patch("desktop_app.CLOUD_ROOT", root / "cloud"),
+                patch("desktop_app.CLOUD_RECORDINGS_DIR", root / "cloud" / "转写资料"),
+                patch("desktop_app.RECORDINGS_DIR", root / "output"),
+            ):
+                for episode in episodes:
+                    window.set_source(episode.url)
+                    self.assertEqual(window.output_name_edit.text(), episode.folder)
+                    worker = TranscriptionWorker(episode.url, "small", "en", root / "output", False, None)
+                    worker.completed.connect(window._on_completed)
+                    worker.run()
+                self.assertEqual(len(window.history_store.list_records()), 2)
+                self.assertEqual(window._bbc_result("261127").parent.name, "BBC-6ME-261127")
+                self.assertEqual(window._bbc_result("261127", REAL_EASY_ENGLISH).parent.name, "BBC-REE-261127")
+                mobile = root / "cloud" / "转写资料" / episodes[1].folder / "transcript.json"
+                self.assertEqual(json.loads(mobile.read_text())["metadata"]["bbc_episode"]["programme"],
+                                 "real-easy-english")
+
+    def test_bbc_batch_cancellation_does_not_start_next_episode(self):
+        base = "https://www.bbc.co.uk/learningenglish/english/features/6-minute-english_2026/ep-"
+        episodes = [Episode(identity, identity, base + identity) for identity in ("261126", "261119")]
+        window = MainWindow()
+        self.addCleanup(window.close)
+        with (
+            patch.object(window, "_bbc_result", return_value=None),
+            patch.object(window, "start_transcription") as start,
+            patch.object(QMessageBox, "information") as summary,
+        ):
+            window._prepare_bbc_selection(episodes)
+            window._finish_bbc_batch_episode("cancelled")
+        start.assert_not_called()
+        self.assertIsNone(window._bbc_batch)
+        self.assertIn("已停止", summary.call_args.args[1])
 
     def test_link_dialog_buttons_keep_their_visual_roles(self):
         dialog = LinkImportDialog()

@@ -33,7 +33,29 @@ struct Transcript: Decodable {
             translation = value.flatMap { $0.isEmpty ? nil : $0 }
         }
     }
-    struct Metadata: Decodable { let duration_seconds: Double? }
+    struct Metadata: Decodable {
+        struct BBCEpisode: Decodable {
+            let id: String?
+            let programme: String?
+            let title: String?
+            let url: String?
+            let worksheet_url: String?
+            let transcript_url: String?
+            let video_url: String?
+
+            var worksheet: URL? { bbcResourceURL(worksheet_url) }
+
+            var links: [(label: String, url: URL)] {
+                [("英文原稿", transcript_url),
+                 ("视频", video_url), ("BBC 单集页面", url)].compactMap { label, address in
+                    bbcResourceURL(address).map { (label, $0) }
+                }
+            }
+        }
+
+        let duration_seconds: Double?
+        let bbc_episode: BBCEpisode?
+    }
     let metadata: Metadata?
     let chapters: [Chapter]?
     let segments: [Segment]
@@ -41,30 +63,6 @@ struct Transcript: Decodable {
     var hasTranslation: Bool {
         segments.contains { $0.translation != nil }
     }
-}
-
-struct SavedRecord: Codable, Identifiable, Hashable {
-    let id: UUID
-    let title: String
-    let jsonName: String
-    let audioName: String
-    let addedAt: Date
-    var cloudFolder: String? = nil
-    var hasTranslation: Bool? = nil
-
-    func isSameRecording(as candidate: SavedRecord) -> Bool {
-        if let folder = cloudFolder, let candidateFolder = candidate.cloudFolder {
-            // A recording may have moved from the old flat iCloud layout.
-            return folder.split(separator: "/").last == candidateFolder.split(separator: "/").last
-                && jsonName == candidate.jsonName && audioName == candidate.audioName
-        }
-        return cloudFolder == nil && candidate.cloudFolder == nil && id == candidate.id
-    }
-}
-
-struct ListeningProgress: Codable, Equatable {
-    let record: SavedRecord
-    let position: TimeInterval
 }
 
 private func recordingArtwork(for record: SavedRecord) -> MPMediaItemArtwork {
@@ -75,10 +73,7 @@ private func recordingArtwork(for record: SavedRecord) -> MPMediaItemArtwork {
         (0x203B36, 0x5C8249), (0x253149, 0x477E9C),
     ]
     // Cloud records may get a new UUID after a refresh or move to the grouped folder.
-    let identity = record.cloudFolder.flatMap { $0.split(separator: "/").last }.map {
-        ["icloud", String($0), record.jsonName, record.audioName].joined(separator: "\u{0}")
-    } ?? record.id.uuidString
-    let seed = Array(SHA256.hash(data: Data(identity.utf8)))
+    let seed = Array(SHA256.hash(data: Data(record.storageKey.utf8)))
     let (shadow, light) = palettes[Int(seed[0]) % palettes.count]
     let size = CGSize(width: 1024, height: 1024)
     let format = UIGraphicsImageRendererFormat()
@@ -143,6 +138,20 @@ private struct LoadedRecording: @unchecked Sendable {
     let player: AVAudioPlayer
 }
 
+private final class PlaybackEndObserver: NSObject, AVAudioPlayerDelegate {
+    let onFinish: @MainActor (ObjectIdentifier) -> Void
+
+    init(onFinish: @escaping @MainActor (ObjectIdentifier) -> Void) {
+        self.onFinish = onFinish
+    }
+
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        guard flag else { return }
+        let identity = ObjectIdentifier(player)
+        Task { @MainActor [onFinish] in onFinish(identity) }
+    }
+}
+
 enum SentencePlaybackMode: Int, CaseIterable {
     case continuous = 1
     case twice = 2
@@ -203,8 +212,8 @@ struct SentenceRepeatProgress {
     @Published var cloudRecords: [SavedRecord] = []
     @Published var cloudConnected = false
     @Published private(set) var refreshingCloudRecords = false
-    @Published private(set) var listeningProgress: ListeningProgress?
-    private static let progressKey = "lastListeningProgress"
+    @Published private var finishedInitialCloudScan = false
+    @Published private var listeningProgress = ListeningProgressLibrary()
     private var openRecord: SavedRecord?
     private var nowPlayingArtwork: MPMediaItemArtwork?
     private var lastProgressWrite: TimeInterval = 0
@@ -216,25 +225,34 @@ struct SentenceRepeatProgress {
     private var importedAudio: (URL, String)?
     private var sentenceRepeat: SentenceRepeatProgress?
     private var cloudRefreshTask: Task<Void, Never>?
+    private lazy var playbackEndObserver = PlaybackEndObserver { [weak self] identity in
+        guard let self, let audio = self.audio,
+              ObjectIdentifier(audio) == identity, !audio.isPlaying else { return }
+        self.refreshPlaybackPosition(reachedFileEnd: true)
+    }
 
     init() {
-        if let data = UserDefaults.standard.data(forKey: Self.progressKey),
-           let progress = try? JSONDecoder().decode(ListeningProgress.self, from: data),
-           progress.position.isFinite, progress.position > 0 {
-            listeningProgress = progress
-        }
         loadRecords()
     }
 
     var continuationRecord: SavedRecord? {
-        guard let listeningProgress else { return nil }
-        let available = listeningProgress.record.cloudFolder == nil ? records : cloudRecords
-        return available.first(where: listeningProgress.record.isSameRecording)
+        guard !waitingForCloudContinuation else { return nil }
+        return listeningProgress.mostRecentUnfinished(in: cloudRecords + records)
+    }
+
+    var waitingForCloudContinuation: Bool {
+        !finishedInitialCloudScan && listeningProgress.mostRecentUnfinishedIsInCloud
+            && UserDefaults.standard.data(forKey: "icloudFolderBookmark") != nil
     }
 
     func savedPosition(for record: SavedRecord) -> TimeInterval? {
-        guard let listeningProgress, listeningProgress.record.isSameRecording(as: record) else { return nil }
-        return listeningProgress.position
+        listeningProgress.resumePosition(for: record)
+    }
+
+    func progressLabel(for record: SavedRecord) -> String {
+        guard let progress = listeningProgress.entry(for: record) else { return "未听" }
+        if progress.completed { return "已听完" }
+        return progress.position > 0 ? "听到 \(playbackClock(progress.position))" : "听了一部分"
     }
 
     deinit {
@@ -280,11 +298,13 @@ struct SentenceRepeatProgress {
                 self?.cloudRecords = result.records
                 self?.cloudConnected = true
                 self?.refreshingCloudRecords = false
+                self?.finishedInitialCloudScan = true
             } catch {
                 guard !Task.isCancelled else { return }
                 self?.error = "读取 iCloud 文件夹失败：\(error.localizedDescription)"
                 self?.cloudConnected = false
                 self?.refreshingCloudRecords = false
+                self?.finishedInitialCloudScan = true
             }
         }
     }
@@ -310,9 +330,13 @@ struct SentenceRepeatProgress {
             guard foundNames.insert(folder.lastPathComponent).inserted else { continue }
             let relativeFolder = folder.deletingLastPathComponent() == grouped
                 ? "转写资料/\(folder.lastPathComponent)" : folder.lastPathComponent
-            let hasTranslation = (try? Data(contentsOf: json))
-                .flatMap(Self.transcriptHasTranslation) ?? false
-            found.append(SavedRecord(id: UUID(uuidString: folder.lastPathComponent) ?? UUID(), title: folder.lastPathComponent, jsonName: json.lastPathComponent, audioName: audio.lastPathComponent, addedAt: (try? folder.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date(), cloudFolder: relativeFolder, hasTranslation: hasTranslation))
+            let transcript = (try? Data(contentsOf: json)).flatMap {
+                try? JSONDecoder().decode(Transcript.self, from: $0)
+            }
+            let episode = transcript?.metadata?.bbc_episode
+            let episodeTitle = episode?.title
+            let title = episodeTitle.flatMap { $0.isEmpty ? nil : $0 } ?? folder.lastPathComponent
+            found.append(SavedRecord(id: UUID(uuidString: folder.lastPathComponent) ?? UUID(), title: title, jsonName: json.lastPathComponent, audioName: audio.lastPathComponent, addedAt: (try? folder.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date(), cloudFolder: relativeFolder, hasTranslation: transcript?.hasTranslation ?? false, bbcEpisodeID: episode.map { $0.id ?? "" }, bbcProgrammeSlug: episode?.programme))
         }
         return (found.sorted { $0.addedAt > $1.addedAt }, stale ? try root.bookmarkData() : nil)
     }
@@ -403,6 +427,7 @@ struct SentenceRepeatProgress {
         stopPlayback()
         player.enableRate = true
         player.rate = rate
+        player.delegate = playbackEndObserver
         audio = player
     }
 
@@ -468,6 +493,7 @@ struct SentenceRepeatProgress {
     func stopPlayback() {
         saveListeningProgress()
         stopProgressTimer()
+        audio?.delegate = nil
         audio?.stop()
         audio = nil
         openRecord = nil
@@ -482,14 +508,11 @@ struct SentenceRepeatProgress {
         sentenceRepeat = nil
     }
 
-    func saveListeningProgress() {
+    func saveListeningProgress(allowStart: Bool = false) {
         guard hasStartedPlayback, let audio, let openRecord else { return }
         let position = audio.currentTime
-        guard position.isFinite, position > 0, position < audio.duration else { return }
-        let progress = ListeningProgress(record: openRecord, position: position)
-        guard progress != listeningProgress, let data = try? JSONEncoder().encode(progress) else { return }
-        listeningProgress = progress
-        UserDefaults.standard.set(data, forKey: Self.progressKey)
+        guard position.isFinite, position < audio.duration, position > 0 || allowStart else { return }
+        listeningProgress.save(for: openRecord, position: position)
         lastProgressWrite = ProcessInfo.processInfo.systemUptime
     }
 
@@ -503,19 +526,18 @@ struct SentenceRepeatProgress {
         let url = Self.recordsDirectory().appendingPathComponent("records.json")
         if let data = try? Data(contentsOf: url), let saved = try? JSONDecoder().decode([SavedRecord].self, from: data) {
             records = saved.map { record in
-                guard record.hasTranslation == nil,
-                      let transcriptData = try? Data(contentsOf: Self.recordsDirectory().appendingPathComponent(record.jsonName)) else {
+                guard record.hasTranslation == nil || record.bbcEpisodeID == nil,
+                      let transcriptData = try? Data(contentsOf: Self.recordsDirectory().appendingPathComponent(record.jsonName)),
+                      let transcript = try? JSONDecoder().decode(Transcript.self, from: transcriptData) else {
                     return record
                 }
                 var updated = record
-                updated.hasTranslation = Self.transcriptHasTranslation(transcriptData)
+                updated.hasTranslation = transcript.hasTranslation
+                updated.bbcEpisodeID = transcript.metadata?.bbc_episode.map { $0.id ?? "" }
+                updated.bbcProgrammeSlug = transcript.metadata?.bbc_episode?.programme
                 return updated
             }
         }
-    }
-
-    private nonisolated static func transcriptHasTranslation(_ data: Data) -> Bool {
-        (try? JSONDecoder().decode(Transcript.self, from: data))?.hasTranslation ?? false
     }
 
     private func saveImportedPairIfReady() {
@@ -526,7 +548,9 @@ struct SentenceRepeatProgress {
             let audioName = audioURL.lastPathComponent
             let jsonURL = Self.recordsDirectory().appendingPathComponent(jsonName)
             try jsonData.write(to: jsonURL, options: .atomic)
-            let record = SavedRecord(id: id, title: URL(fileURLWithPath: jsonSourceName).deletingPathExtension().lastPathComponent, jsonName: jsonName, audioName: audioName, addedAt: Date(), hasTranslation: Self.transcriptHasTranslation(jsonData))
+            let transcript = try JSONDecoder().decode(Transcript.self, from: jsonData)
+            let episode = transcript.metadata?.bbc_episode
+            let record = SavedRecord(id: id, title: episode?.title ?? URL(fileURLWithPath: jsonSourceName).deletingPathExtension().lastPathComponent, jsonName: jsonName, audioName: audioName, addedAt: Date(), hasTranslation: transcript.hasTranslation, bbcEpisodeID: episode.map { $0.id ?? "" }, bbcProgrammeSlug: episode?.programme)
             records.insert(record, at: 0)
             try JSONEncoder().encode(records).write(to: Self.recordsDirectory().appendingPathComponent("records.json"), options: .atomic)
             importedJSON = nil
@@ -600,7 +624,7 @@ struct SentenceRepeatProgress {
         }
         playing = true
         hasStartedPlayback = true
-        saveListeningProgress()
+        saveListeningProgress(allowStart: true)
         startProgressTimer()
         updateNowPlayingInfo()
         return true
@@ -637,16 +661,13 @@ struct SentenceRepeatProgress {
         if let index { sentenceRepeat = SentenceRepeatProgress(index: index) }
     }
 
-    private func refreshPlaybackPosition() {
+    private func refreshPlaybackPosition(reachedFileEnd: Bool = false) {
         guard let audio else { return }
         let isPlaying = audio.isPlaying
         let time = audio.currentTime
         if var repeatProgress = sentenceRepeat, let segments = transcript?.segments,
            segments.indices.contains(repeatProgress.index) {
             let segment = segments[repeatProgress.index]
-            // AVAudioPlayer can reset to zero at EOF before the timer sees the boundary.
-            let reachedFileEnd = playing && !isPlaying && time == 0
-                && segment.end >= audio.duration - 0.05 * Double(rate)
             if time >= min(segment.end, audio.duration) || reachedFileEnd {
                 let next = segments.indices.dropFirst(repeatProgress.index + 1)
                     .first { min(segments[$0].end, audio.duration) > segments[$0].start }
@@ -655,6 +676,8 @@ struct SentenceRepeatProgress {
                     audio.currentTime = target.start
                     if audio.isPlaying || audio.play() {
                         sentenceRepeat = repeatProgress
+                        if !playing { playing = true }
+                        startProgressTimer()
                         currentSegment = target.id
                         updateCurrentChapter(at: target.start)
                         updateNowPlayingInfo()
@@ -669,10 +692,11 @@ struct SentenceRepeatProgress {
             updateNowPlayingInfo()
         }
         guard isPlaying else {
-            if let openRecord, listeningProgress?.record.isSameRecording(as: openRecord) == true,
-               audio.currentTime == 0 || audio.currentTime >= audio.duration {
-                listeningProgress = nil
-                UserDefaults.standard.removeObject(forKey: Self.progressKey)
+            if reachedFileEnd, let openRecord {
+                listeningProgress.save(for: openRecord, position: audio.duration, completed: true)
+                audio.currentTime = 0
+                startSentenceRepeat()
+                updateNowPlayingInfo()
             } else {
                 saveListeningProgress()
             }
@@ -798,7 +822,7 @@ struct ReaderView: View {
                 if let selectedRecord {
                     TranscriptReaderPage(record: selectedRecord, model: model)
                         .id(selectedRecord)
-                } else if model.refreshingCloudRecords && model.listeningProgress?.record.cloudFolder != nil {
+                } else if model.waitingForCloudContinuation {
                     ProgressView("正在查找上次听读的记录…")
                 } else {
                     ContentUnavailableView {
@@ -865,6 +889,10 @@ private struct RecordPicker: View {
     @State private var showFolderImporter = false
 
     var body: some View {
+        let bbcRecords = Dictionary(grouping: (model.cloudRecords + model.records).filter(\.isBBC),
+                                    by: \.bbcProgramme)
+        let otherCloudRecords = model.cloudRecords.filter { !$0.isBBC }
+        let otherLocalRecords = model.records.filter { !$0.isBBC }
         VStack(spacing: 0) {
             HStack(spacing: 12) {
                 Text("转写记录").font(.title2.weight(.semibold))
@@ -885,6 +913,17 @@ private struct RecordPicker: View {
 
             List {
                 if let error = model.error { Text(error).foregroundStyle(.red).font(.footnote) }
+                ForEach(BBCProgramme.allCases, id: \.self) { programme in
+                    if let episodes = bbcRecords[programme] {
+                        Section {
+                            ForEach(episodes.sorted(by: SavedRecord.newestEpisodeFirst), id: \.storageKey) { record in
+                                recordRow(record)
+                            }
+                        } header: {
+                            sectionTitle(programme.title)
+                        }
+                    }
+                }
                 if model.cloudRecords.isEmpty {
                     Section {
                         if model.refreshingCloudRecords {
@@ -893,16 +932,16 @@ private struct RecordPicker: View {
                             ContentUnavailableView("尚无 iCloud 记录", systemImage: "icloud", description: Text("连接 iCloud Drive/声迹 文件夹，或先在电脑端完成一条新转写。"))
                         }
                     }
-                } else {
+                } else if !otherCloudRecords.isEmpty {
                     Section {
-                        ForEach(model.cloudRecords) { record in recordRow(record) }
+                        ForEach(otherCloudRecords, id: \.storageKey) { record in recordRow(record) }
                     } header: {
                         sectionTitle("iCloud 记录")
                     }
                 }
-                if !model.records.isEmpty {
+                if !otherLocalRecords.isEmpty {
                     Section {
-                        ForEach(model.records) { record in recordRow(record) }
+                        ForEach(otherLocalRecords) { record in recordRow(record) }
                     } header: {
                         sectionTitle("手机已导入")
                     }
@@ -975,9 +1014,16 @@ private struct RecordPicker: View {
                                 .accessibilityLabel("含译文")
                         }
                     }
-                    Text(record.addedAt.formatted(date: .abbreviated, time: .shortened))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    HStack {
+                        if let date = record.publishedDate {
+                            Text(date.formatted(Date.FormatStyle(date: .abbreviated, time: .omitted, timeZone: .gmt)))
+                        } else {
+                            Text(record.addedAt, format: .dateTime.year().month().day().hour().minute())
+                        }
+                        Text(model.progressLabel(for: record))
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
                 if isSelected {
@@ -1010,6 +1056,7 @@ private struct TranscriptReaderPage: View {
     @State private var loadAttempt = 0
     @State private var activeTextSelection: UUID?
     @State private var showChapters = false
+    @State private var showWorksheet = false
 
     private var followedSegment: Int? {
         activeTextSelection == nil ? model.currentSegment : nil
@@ -1054,6 +1101,31 @@ private struct TranscriptReaderPage: View {
                     Button("重试") { loadAttempt += 1 }
                 }
             } else if let transcript = model.transcript {
+                if let episode = transcript.metadata?.bbc_episode {
+                    HStack {
+                        if let worksheet = episode.worksheet {
+                            Button {
+                                showWorksheet = true
+                            } label: {
+                                Label("打开 BBC 练习题", systemImage: "doc.text")
+                            }
+                            .buttonStyle(.bordered)
+                            .sheet(isPresented: $showWorksheet) {
+                                BBCWorksheetPreview(source: worksheet)
+                            }
+                        }
+                        if !episode.links.isEmpty {
+                            Menu("BBC 资料", systemImage: "link") {
+                                ForEach(episode.links, id: \.label) { resource in
+                                    Link(resource.label, destination: resource.url)
+                                }
+                            }
+                        }
+                        Spacer()
+                    }
+                    .font(.subheadline)
+                    .padding(.horizontal)
+                }
                 let chapters = model.playableChapters
                 if !chapters.isEmpty {
                     Button { showChapters = true } label: {
