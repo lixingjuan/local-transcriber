@@ -77,6 +77,28 @@ python desktop_app.py
 这个轻量应用会复用项目目录中的 `.venv`，因此移动项目目录后，需要重新运行
 上面的构建命令。也可以把音视频文件拖到应用图标上打开。
 
+## iOS 手机 App（本地自用）
+
+iOS 项目位于 `iOSApp/Shengji.xcodeproj`。在 macOS 上安装 Xcode 后，可以从项目根目录构建面向 iPhone 的 Debug App：
+
+```bash
+xcodebuild \
+  -project iOSApp/Shengji.xcodeproj \
+  -scheme Shengji \
+  -configuration Debug \
+  -sdk iphoneos \
+  -destination 'generic/platform=iOS' \
+  -derivedDataPath .build/device \
+  CODE_SIGNING_ALLOWED=NO \
+  build
+```
+
+构建产物位于 `.build/device/Build/Products/Debug-iphoneos/Shengji.app`。该命令生成未签名的开发构建，不能直接安装到 iPhone；要安装到自己的设备，需要在 Xcode 中配置 Apple 开发者签名，然后选择连接的 iPhone 并构建/运行，或使用相应的签名方式导出安装包。
+
+App 图标资源在 `iOSApp/Shengji/Assets.xcassets/AppIcon.appiconset`。修改图标或资源目录后，需在 Xcode 项目的 **Build Phases → Copy Bundle Resources** 中确认包含 `Assets.xcassets`。成功构建后，可检查 `.app` 包含 `Assets.car`，确认资源已被编入。
+
+如果 Xcode 构建报 Swift 宏插件启动失败（例如 `sandbox_apply: Operation not permitted` 或 `SwiftUIMacros.StateMacro`），通常是构建环境阻止了 Xcode 的编译插件；在允许 Xcode 子进程正常运行的终端/开发环境重试，不要据此直接判断为 Swift 源码错误。
+
 ## 按说话人生成对话稿
 
 ```bash
