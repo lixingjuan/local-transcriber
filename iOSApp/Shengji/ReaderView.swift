@@ -2,6 +2,8 @@ import SwiftUI
 import AVFoundation
 import CryptoKit
 import MediaPlayer
+import NaturalLanguage
+import Translation
 import UIKit
 import UniformTypeIdentifiers
 
@@ -136,6 +138,8 @@ private func playbackClock(_ seconds: TimeInterval) -> String {
 private struct LoadedRecording: @unchecked Sendable {
     let transcript: Transcript
     let player: AVAudioPlayer
+    let translationCacheURL: URL
+    let cachedTranslations: [Int: String]
 }
 
 private final class PlaybackEndObserver: NSObject, AVAudioPlayerDelegate {
@@ -190,6 +194,7 @@ struct SentenceRepeatProgress {
 
 @MainActor final class ReaderModel: ObservableObject {
     @Published var transcript: Transcript?
+    @Published private(set) var cachedTranslations: [Int: String] = [:]
     @Published var title = "导入转写文件开始听读" {
         didSet { updateNowPlayingInfo() }
     }
@@ -215,6 +220,7 @@ struct SentenceRepeatProgress {
     @Published private var finishedInitialCloudScan = false
     @Published private var listeningProgress = ListeningProgressLibrary()
     private var openRecord: SavedRecord?
+    private var translationCacheURL: URL?
     private var nowPlayingArtwork: MPMediaItemArtwork?
     private var lastProgressWrite: TimeInterval = 0
     private var audio: AVAudioPlayer?
@@ -330,13 +336,13 @@ struct SentenceRepeatProgress {
             guard foundNames.insert(folder.lastPathComponent).inserted else { continue }
             let relativeFolder = folder.deletingLastPathComponent() == grouped
                 ? "转写资料/\(folder.lastPathComponent)" : folder.lastPathComponent
-            let transcript = (try? Data(contentsOf: json)).flatMap {
-                try? JSONDecoder().decode(Transcript.self, from: $0)
-            }
+            let data = try? Data(contentsOf: json)
+            let transcript = data.flatMap { try? JSONDecoder().decode(Transcript.self, from: $0) }
+            let hasTranslation = transcript?.hasTranslation == true || (data.map { !readCachedTranslations(at: translationCacheURL(for: $0)).isEmpty } ?? false)
             let episode = transcript?.metadata?.bbc_episode
             let episodeTitle = episode?.title
             let title = episodeTitle.flatMap { $0.isEmpty ? nil : $0 } ?? folder.lastPathComponent
-            found.append(SavedRecord(id: UUID(uuidString: folder.lastPathComponent) ?? UUID(), title: title, jsonName: json.lastPathComponent, audioName: audio.lastPathComponent, addedAt: (try? folder.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date(), cloudFolder: relativeFolder, hasTranslation: transcript?.hasTranslation ?? false, bbcEpisodeID: episode.map { $0.id ?? "" }, bbcProgrammeSlug: episode?.programme))
+            found.append(SavedRecord(id: UUID(uuidString: folder.lastPathComponent) ?? UUID(), title: title, jsonName: json.lastPathComponent, audioName: audio.lastPathComponent, addedAt: (try? folder.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date(), cloudFolder: relativeFolder, hasTranslation: hasTranslation, bbcEpisodeID: episode.map { $0.id ?? "" }, bbcProgrammeSlug: episode?.programme))
         }
         return (found.sorted { $0.addedAt > $1.addedAt }, stale ? try root.bookmarkData() : nil)
     }
@@ -365,7 +371,10 @@ struct SentenceRepeatProgress {
     func open(_ record: SavedRecord, resumeFrom position: TimeInterval? = nil) async throws {
         try Task.checkCancellation()
         stopPlayback()
+        openRecord = nil
+        translationCacheURL = nil
         transcript = nil
+        cachedTranslations = [:]
         title = record.title
 
         let bookmark = UserDefaults.standard.data(forKey: "icloudFolderBookmark")
@@ -403,7 +412,9 @@ struct SentenceRepeatProgress {
             try Task.checkCancellation()
             let transcript = try JSONDecoder().decode(Transcript.self, from: jsonData)
             try Task.checkCancellation()
-            return LoadedRecording(transcript: transcript, player: try AVAudioPlayer(contentsOf: audioURL))
+            let cacheURL = Self.translationCacheURL(for: jsonData)
+            return LoadedRecording(transcript: transcript, player: try AVAudioPlayer(contentsOf: audioURL),
+                                   translationCacheURL: cacheURL, cachedTranslations: Self.readCachedTranslations(at: cacheURL))
         }
         let recording = try await withTaskCancellationHandler {
             try await loader.value
@@ -412,6 +423,8 @@ struct SentenceRepeatProgress {
         }
         try Task.checkCancellation()
         setAudio(recording.player)
+        translationCacheURL = recording.translationCacheURL
+        cachedTranslations = recording.cachedTranslations
         transcript = recording.transcript
         openRecord = record
         nowPlayingArtwork = recordingArtwork(for: record)
@@ -522,17 +535,46 @@ struct SentenceRepeatProgress {
         return url
     }
 
+    private nonisolated static func translationCacheURL(for data: Data) -> URL {
+        // A changed transcript can have different segment indices. Never reuse its old translations.
+        let fingerprint = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        return recordsDirectory().appendingPathComponent("Translations", isDirectory: true)
+            .appendingPathComponent("\(fingerprint).zh-Hans.json")
+    }
+
+    private nonisolated static func readCachedTranslations(at url: URL) -> [Int: String] {
+        guard let data = try? Data(contentsOf: url) else { return [:] }
+        return (try? JSONDecoder().decode([Int: String].self, from: data)) ?? [:]
+    }
+
+    func saveTranslations(_ translations: [Int: String], for record: SavedRecord) throws {
+        try Task.checkCancellation()
+        guard openRecord?.isSameRecording(as: record) == true, let translationCacheURL else {
+            throw CancellationError()
+        }
+        let merged = cachedTranslations.merging(translations) { existing, _ in existing }
+        try FileManager.default.createDirectory(at: translationCacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(merged).write(to: translationCacheURL, options: .atomic)
+        cachedTranslations = merged
+        if let index = records.firstIndex(where: { $0.isSameRecording(as: record) }), records[index].hasTranslation != true {
+            records[index].hasTranslation = true
+        }
+        if let index = cloudRecords.firstIndex(where: { $0.isSameRecording(as: record) }), cloudRecords[index].hasTranslation != true {
+            cloudRecords[index].hasTranslation = true
+        }
+    }
+
     private func loadRecords() {
         let url = Self.recordsDirectory().appendingPathComponent("records.json")
         if let data = try? Data(contentsOf: url), let saved = try? JSONDecoder().decode([SavedRecord].self, from: data) {
             records = saved.map { record in
-                guard record.hasTranslation == nil || record.bbcEpisodeID == nil,
+                guard record.hasTranslation != true || record.bbcEpisodeID == nil,
                       let transcriptData = try? Data(contentsOf: Self.recordsDirectory().appendingPathComponent(record.jsonName)),
                       let transcript = try? JSONDecoder().decode(Transcript.self, from: transcriptData) else {
                     return record
                 }
                 var updated = record
-                updated.hasTranslation = transcript.hasTranslation
+                updated.hasTranslation = transcript.hasTranslation || !Self.readCachedTranslations(at: Self.translationCacheURL(for: transcriptData)).isEmpty
                 updated.bbcEpisodeID = transcript.metadata?.bbc_episode.map { $0.id ?? "" }
                 updated.bbcProgrammeSlug = transcript.metadata?.bbc_episode?.programme
                 return updated
@@ -1101,6 +1143,9 @@ private struct TranscriptReaderPage: View {
                     Button("重试") { loadAttempt += 1 }
                 }
             } else if let transcript = model.transcript {
+                if #available(iOS 18.0, *) {
+                    TranscriptTranslationControl(record: record, model: model, transcript: transcript)
+                }
                 if let episode = transcript.metadata?.bbc_episode {
                     HStack {
                         if let worksheet = episode.worksheet {
@@ -1148,10 +1193,11 @@ private struct TranscriptReaderPage: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(spacing: 6) {
-                            ForEach(transcript.segments) { segment in
+                            ForEach(transcript.segments.indices, id: \.self) { index in
+                                let segment = transcript.segments[index]
                                 VStack(alignment: .leading, spacing: 6) {
                                     selectableText(segment.text, in: segment)
-                                    if let translation = segment.translation {
+                                    if let translation = segment.translation ?? model.cachedTranslations[index] {
                                         selectableText(translation, in: segment, isTranslation: true)
                                     }
                                     Button {
@@ -1257,6 +1303,93 @@ private struct TranscriptReaderPage: View {
                 }
             }
         )
+    }
+}
+
+@available(iOS 18.0, *)
+private struct TranscriptTranslationControl: View {
+    let record: SavedRecord
+    @ObservedObject var model: ReaderModel
+    let transcript: Transcript
+    @State private var configuration: TranslationSession.Configuration?
+    @State private var total = 0
+    @State private var completed = 0
+    @State private var errorMessage: String?
+
+    private var missingIndices: [Int] {
+        transcript.segments.indices.filter { index in
+            let segment = transcript.segments[index]
+            return segment.translation == nil && model.cachedTranslations[index] == nil
+                && !segment.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    var body: some View {
+        Group {
+            if configuration != nil {
+                ProgressView(value: Double(completed), total: Double(total)) {
+                    Text(completed == 0 ? "正在准备翻译…" : "正在翻译 \(completed)/\(total) 段")
+                }
+            } else if !missingIndices.isEmpty {
+                Button("翻译本篇", systemImage: "translate") {
+                    let sample = transcript.segments.prefix(24).map(\.text).joined(separator: " ")
+                    let source = NLLanguageRecognizer.dominantLanguage(for: sample)
+                        .map { Locale.Language(identifier: $0.rawValue) }
+                    total = missingIndices.count
+                    completed = 0
+                    configuration = .init(source: source, target: Locale.Language(identifier: "zh-Hans"))
+                }
+                .buttonStyle(.bordered)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .font(.subheadline)
+        .padding(.horizontal)
+        .translationTask(configuration) { session in
+            await translate(using: session)
+        }
+        .alert("翻译未完成", isPresented: Binding(
+            get: { errorMessage != nil },
+            set: { if !$0 { errorMessage = nil } }
+        )) {
+            Button("好", role: .cancel) { errorMessage = nil }
+        } message: {
+            Text(errorMessage ?? "")
+        }
+    }
+
+    @MainActor
+    private func translate(using session: TranslationSession) async {
+        defer { configuration = nil }
+        let pending = missingIndices
+        let batchSize = 24
+        do {
+            for offset in stride(from: 0, to: pending.count, by: batchSize) {
+                try Task.checkCancellation()
+                let batch = pending.dropFirst(offset).prefix(batchSize)
+                let requests = batch.map { index in
+                    TranslationSession.Request(sourceText: transcript.segments[index].text, clientIdentifier: String(index))
+                }
+                let responses = try await session.translations(from: requests)
+                var translations: [Int: String] = [:]
+                for response in responses {
+                    guard let index = response.clientIdentifier.flatMap(Int.init), batch.contains(index) else { continue }
+                    let text = response.targetText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !text.isEmpty { translations[index] = text }
+                }
+                if !translations.isEmpty {
+                    try model.saveTranslations(translations, for: record)
+                    completed += translations.count
+                }
+            }
+            if completed < total {
+                errorMessage = "有些段落未返回译文，可以再次点击「翻译本篇」补译。"
+            }
+        } catch {
+            if !Task.isCancelled, !(error is CancellationError) {
+                errorMessage = error.localizedDescription
+            }
+        }
     }
 }
 
