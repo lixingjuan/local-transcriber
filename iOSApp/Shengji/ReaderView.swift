@@ -37,6 +37,10 @@ struct Transcript: Decodable {
     let metadata: Metadata?
     let chapters: [Chapter]?
     let segments: [Segment]
+
+    var hasTranslation: Bool {
+        segments.contains { $0.translation != nil }
+    }
 }
 
 struct SavedRecord: Codable, Identifiable, Hashable {
@@ -46,6 +50,7 @@ struct SavedRecord: Codable, Identifiable, Hashable {
     let audioName: String
     let addedAt: Date
     var cloudFolder: String? = nil
+    var hasTranslation: Bool? = nil
 
     func isSameRecording(as candidate: SavedRecord) -> Bool {
         if let folder = cloudFolder, let candidateFolder = candidate.cloudFolder {
@@ -305,7 +310,9 @@ struct SentenceRepeatProgress {
             guard foundNames.insert(folder.lastPathComponent).inserted else { continue }
             let relativeFolder = folder.deletingLastPathComponent() == grouped
                 ? "转写资料/\(folder.lastPathComponent)" : folder.lastPathComponent
-            found.append(SavedRecord(id: UUID(uuidString: folder.lastPathComponent) ?? UUID(), title: folder.lastPathComponent, jsonName: json.lastPathComponent, audioName: audio.lastPathComponent, addedAt: (try? folder.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date(), cloudFolder: relativeFolder))
+            let hasTranslation = (try? Data(contentsOf: json))
+                .flatMap(Self.transcriptHasTranslation) ?? false
+            found.append(SavedRecord(id: UUID(uuidString: folder.lastPathComponent) ?? UUID(), title: folder.lastPathComponent, jsonName: json.lastPathComponent, audioName: audio.lastPathComponent, addedAt: (try? folder.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date(), cloudFolder: relativeFolder, hasTranslation: hasTranslation))
         }
         return (found.sorted { $0.addedAt > $1.addedAt }, stale ? try root.bookmarkData() : nil)
     }
@@ -494,7 +501,21 @@ struct SentenceRepeatProgress {
 
     private func loadRecords() {
         let url = Self.recordsDirectory().appendingPathComponent("records.json")
-        if let data = try? Data(contentsOf: url), let saved = try? JSONDecoder().decode([SavedRecord].self, from: data) { records = saved }
+        if let data = try? Data(contentsOf: url), let saved = try? JSONDecoder().decode([SavedRecord].self, from: data) {
+            records = saved.map { record in
+                guard record.hasTranslation == nil,
+                      let transcriptData = try? Data(contentsOf: Self.recordsDirectory().appendingPathComponent(record.jsonName)) else {
+                    return record
+                }
+                var updated = record
+                updated.hasTranslation = Self.transcriptHasTranslation(transcriptData)
+                return updated
+            }
+        }
+    }
+
+    private nonisolated static func transcriptHasTranslation(_ data: Data) -> Bool {
+        (try? JSONDecoder().decode(Transcript.self, from: data))?.hasTranslation ?? false
     }
 
     private func saveImportedPairIfReady() {
@@ -505,7 +526,7 @@ struct SentenceRepeatProgress {
             let audioName = audioURL.lastPathComponent
             let jsonURL = Self.recordsDirectory().appendingPathComponent(jsonName)
             try jsonData.write(to: jsonURL, options: .atomic)
-            let record = SavedRecord(id: id, title: URL(fileURLWithPath: jsonSourceName).deletingPathExtension().lastPathComponent, jsonName: jsonName, audioName: audioName, addedAt: Date())
+            let record = SavedRecord(id: id, title: URL(fileURLWithPath: jsonSourceName).deletingPathExtension().lastPathComponent, jsonName: jsonName, audioName: audioName, addedAt: Date(), hasTranslation: Self.transcriptHasTranslation(jsonData))
             records.insert(record, at: 0)
             try JSONEncoder().encode(records).write(to: Self.recordsDirectory().appendingPathComponent("records.json"), options: .atomic)
             importedJSON = nil
@@ -936,12 +957,24 @@ private struct RecordPicker: View {
         } label: {
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(record.title)
-                        .font(.body.weight(.medium))
-                        .foregroundStyle(.primary)
-                        .multilineTextAlignment(.leading)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(record.title)
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .multilineTextAlignment(.leading)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if record.hasTranslation == true {
+                            Text("译")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.teal)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.teal.opacity(0.12), in: Capsule())
+                                .fixedSize()
+                                .accessibilityLabel("含译文")
+                        }
+                    }
                     Text(record.addedAt.formatted(date: .abbreviated, time: .shortened))
                         .font(.caption)
                         .foregroundStyle(.secondary)
