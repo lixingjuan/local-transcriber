@@ -9,11 +9,13 @@
 /* Begin PBXBuildFile section */
 		A10000000000000000000001 /* ShengjiApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000001 /* ShengjiApp.swift */; };
 		A10000000000000000000002 /* ReaderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000002 /* ReaderView.swift */; };
+		A10000000000000000000003 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000004 /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
 		A20000000000000000000001 /* ShengjiApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShengjiApp.swift; sourceTree = "<group>"; };
 		A20000000000000000000002 /* ReaderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderView.swift; sourceTree = "<group>"; };
+		A20000000000000000000004 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		A20000000000000000000003 /* Shengji.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Shengji.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -22,6 +24,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A10000000000000000000003 /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -41,6 +44,7 @@
 			children = (
 				A20000000000000000000001 /* ShengjiApp.swift */,
 				A20000000000000000000002 /* ReaderView.swift */,
+				A20000000000000000000004 /* Assets.xcassets */,
 			);
 			path = Shengji;
 			sourceTree = "<group>";
@@ -110,6 +114,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A10000000000000000000003 /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
