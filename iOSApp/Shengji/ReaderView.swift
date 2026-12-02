@@ -936,6 +936,11 @@ private struct TranscriptReaderPage: View {
     @State private var isLoading = true
     @State private var loadError: String?
     @State private var loadAttempt = 0
+    @State private var activeTextSelection: UUID?
+
+    private var followedSegment: Int? {
+        activeTextSelection == nil ? model.currentSegment : nil
+    }
 
     var body: some View {
         VStack(spacing: 10) {
@@ -980,27 +985,39 @@ private struct TranscriptReaderPage: View {
                     ScrollView {
                         LazyVStack(spacing: 6) {
                             ForEach(transcript.segments) { segment in
-                                Button { model.play(segment) } label: {
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        Text(segment.text).foregroundStyle(.primary).multilineTextAlignment(.leading)
-                                        if let translation = segment.translation {
-                                            Text(translation)
-                                                .font(.subheadline)
-                                                .foregroundStyle(.secondary)
-                                                .multilineTextAlignment(.leading)
-                                        }
-                                        Text(playbackClock(segment.start)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                VStack(alignment: .leading, spacing: 6) {
+                                    selectableText(segment.text, in: segment)
+                                    if let translation = segment.translation {
+                                        selectableText(translation, in: segment, isTranslation: true)
                                     }
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(12)
-                                    .background(model.currentSegment == segment.id ? Color.blue.opacity(0.14) : Color.clear)
-                                    .clipShape(RoundedRectangle(cornerRadius: 10))
-                                    .contentShape(Rectangle())
-                                }.buttonStyle(.plain).id(segment.id)
+                                    Button {
+                                        model.play(segment)
+                                    } label: {
+                                        HStack {
+                                            Text(playbackClock(segment.start))
+                                                .font(.caption.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                            Spacer(minLength: 0)
+                                        }
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("从 \(playbackClock(segment.start)) 播放此句")
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(12)
+                                .background {
+                                    RoundedRectangle(cornerRadius: 10)
+                                        .fill(model.currentSegment == segment.id ? Color.blue.opacity(0.14) : Color.clear)
+                                        .contentShape(Rectangle())
+                                        .onTapGesture { model.play(segment) }
+                                        .accessibilityHidden(true)
+                                }
+                                .id(segment.id)
                             }
                         }.padding(.horizontal, 12)
                     }
-                    .onChange(of: model.currentSegment, initial: true) { _, id in
+                    .onChange(of: followedSegment, initial: true) { _, id in
                         guard let id else { return }
                         withAnimation(.easeInOut(duration: 0.2)) { proxy.scrollTo(id, anchor: .center) }
                     }
@@ -1017,6 +1034,118 @@ private struct TranscriptReaderPage: View {
                 loadError = error.localizedDescription
             }
             isLoading = false
+        }
+    }
+
+    private func selectableText(_ text: String, in segment: Transcript.Segment, isTranslation: Bool = false) -> some View {
+        SelectableTranscriptText(
+            text: text,
+            style: isTranslation ? .subheadline : .body,
+            color: isTranslation ? .secondaryLabel : .label,
+            play: { model.play(segment) },
+            selectionChanged: { id, isSelected in
+                if isSelected {
+                    activeTextSelection = id
+                } else if activeTextSelection == id {
+                    activeTextSelection = nil
+                }
+            }
+        )
+    }
+}
+
+private struct SelectableTranscriptText: UIViewRepresentable {
+    let text: String
+    let style: UIFont.TextStyle
+    let color: UIColor
+    let play: () -> Void
+    let selectionChanged: (UUID, Bool) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(play: play, selectionChanged: selectionChanged)
+    }
+
+    func makeUIView(context: Context) -> UITextView {
+        let view = UITextView()
+        view.backgroundColor = .clear
+        view.isEditable = false
+        view.isSelectable = true
+        view.isScrollEnabled = false
+        view.textContainerInset = .zero
+        view.textContainer.lineFragmentPadding = 0
+        view.font = .preferredFont(forTextStyle: style)
+        view.adjustsFontForContentSizeCategory = true
+        view.textColor = color
+        view.text = text
+        view.delegate = context.coordinator
+
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.playTapped))
+        tap.delegate = context.coordinator
+        tap.cancelsTouchesInView = false
+        view.addGestureRecognizer(tap)
+        return view
+    }
+
+    func updateUIView(_ view: UITextView, context: Context) {
+        context.coordinator.play = play
+        context.coordinator.selectionChanged = selectionChanged
+        if view.text != text { view.text = text }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
+        guard let width = proposal.width, width.isFinite else { return nil }
+        let size = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+        return CGSize(width: width, height: ceil(size.height))
+    }
+
+    static func dismantleUIView(_ view: UITextView, coordinator: Coordinator) {
+        view.delegate = nil
+        if coordinator.isSelected {
+            // SwiftUI may dismantle a lazy row during a view update.
+            DispatchQueue.main.async { coordinator.clearSelection() }
+        }
+    }
+
+    final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate {
+        private let id = UUID()
+        private(set) var isSelected = false
+        var play: () -> Void
+        var selectionChanged: (UUID, Bool) -> Void
+
+        init(play: @escaping () -> Void, selectionChanged: @escaping (UUID, Bool) -> Void) {
+            self.play = play
+            self.selectionChanged = selectionChanged
+        }
+
+        func textViewDidChangeSelection(_ textView: UITextView) {
+            let selected = textView.selectedRange.length > 0
+            guard isSelected != selected else { return }
+            isSelected = selected
+            selectionChanged(id, selected)
+        }
+
+        func textViewDidEndEditing(_ textView: UITextView) {
+            clearSelection()
+        }
+
+        func clearSelection() {
+            guard isSelected else { return }
+            isSelected = false
+            selectionChanged(id, false)
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            // A tap on selected text lets UIKit handle dismissal or reopen its menu.
+            !isSelected
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            otherGestureRecognizer.view === gestureRecognizer.view
+        }
+
+        @objc func playTapped() {
+            if !isSelected { play() }
         }
     }
 }
