@@ -1,5 +1,8 @@
 import SwiftUI
 import AVFoundation
+import CryptoKit
+import MediaPlayer
+import UIKit
 import UniformTypeIdentifiers
 
 struct Transcript: Decodable {
@@ -7,7 +10,22 @@ struct Transcript: Decodable {
         let start: Double
         let end: Double
         let text: String
+        let translation: String?
         var id: Int { Int(start * 1000) }
+
+        private enum CodingKeys: String, CodingKey {
+            case start, end, text, translation
+        }
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            start = try fields.decode(Double.self, forKey: .start)
+            end = try fields.decode(Double.self, forKey: .end)
+            text = try fields.decode(String.self, forKey: .text)
+            let value = (try? fields.decode(String.self, forKey: .translation))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            translation = value.flatMap { $0.isEmpty ? nil : $0 }
+        }
     }
     struct Metadata: Decodable { let duration_seconds: Double? }
     let metadata: Metadata?
@@ -21,11 +39,103 @@ struct SavedRecord: Codable, Identifiable, Hashable {
     let audioName: String
     let addedAt: Date
     var cloudFolder: String? = nil
+
+    func isSameRecording(as candidate: SavedRecord) -> Bool {
+        if let folder = cloudFolder, let candidateFolder = candidate.cloudFolder {
+            // A recording may have moved from the old flat iCloud layout.
+            return folder.split(separator: "/").last == candidateFolder.split(separator: "/").last
+                && jsonName == candidate.jsonName && audioName == candidate.audioName
+        }
+        return cloudFolder == nil && candidate.cloudFolder == nil && id == candidate.id
+    }
+}
+
+struct ListeningProgress: Codable, Equatable {
+    let record: SavedRecord
+    let position: TimeInterval
+}
+
+private func recordingArtwork(for record: SavedRecord) -> MPMediaItemArtwork {
+    let palettes: [(UInt32, UInt32)] = [
+        (0x14284E, 0x2E72BA), (0x103B42, 0x168878),
+        (0x48204F, 0xA64581), (0x552528, 0xBF593E),
+        (0x252455, 0x6756B4), (0x52351D, 0xA16C20),
+        (0x203B36, 0x5C8249), (0x253149, 0x477E9C),
+    ]
+    // Cloud records may get a new UUID after a refresh or move to the grouped folder.
+    let identity = record.cloudFolder.flatMap { $0.split(separator: "/").last }.map {
+        ["icloud", String($0), record.jsonName, record.audioName].joined(separator: "\u{0}")
+    } ?? record.id.uuidString
+    let seed = Array(SHA256.hash(data: Data(identity.utf8)))
+    let (shadow, light) = palettes[Int(seed[0]) % palettes.count]
+    let size = CGSize(width: 1024, height: 1024)
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    format.opaque = true
+    let image = UIGraphicsImageRenderer(size: size, format: format).image { rendering in
+        let context = rendering.cgContext
+        let background = artworkColor(shadow)
+        context.setFillColor(background)
+        context.fill(CGRect(origin: .zero, size: size))
+        let colors = [artworkColor(light), background]
+        if let gradient = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB), colors: colors as CFArray, locations: nil) {
+            context.drawLinearGradient(gradient, start: CGPoint(x: 0, y: 120),
+                                       end: CGPoint(x: 900, y: 1024),
+                                       options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+        }
+
+        let center = size.width / 2
+        UIColor.white.withAlphaComponent(0.10).setFill()
+        UIBezierPath(ovalIn: CGRect(x: center - 322, y: center - 322, width: 644, height: 644)).fill()
+        UIColor.white.setFill()
+        let envelope: [CGFloat] = [70, 145, 230, 320, 386, 320, 230, 145, 70]
+        for (index, amplitude) in envelope.enumerated() {
+            let variation = 0.70 + 0.42 * CGFloat(seed[index + 1]) / 255
+            let height = amplitude * variation
+            let x = center + CGFloat(index - envelope.count / 2) * 54 - 14
+            let bar = CGRect(x: x, y: center - height / 2, width: 28, height: height)
+            UIBezierPath(roundedRect: bar, cornerRadius: 14).fill()
+        }
+    }
+
+    return MPMediaItemArtwork(boundsSize: size) { requestedSize in
+        guard requestedSize.width > 0, requestedSize.height > 0, requestedSize != size else { return image }
+        let thumbnailFormat = UIGraphicsImageRendererFormat()
+        thumbnailFormat.scale = 1
+        thumbnailFormat.opaque = true
+        let edge = max(requestedSize.width, requestedSize.height)
+        let crop = CGRect(x: (requestedSize.width - edge) / 2, y: (requestedSize.height - edge) / 2,
+                          width: edge, height: edge)
+        return UIGraphicsImageRenderer(size: requestedSize, format: thumbnailFormat).image { _ in
+            image.draw(in: crop)
+        }
+    }
+}
+
+private func artworkColor(_ rgb: UInt32) -> CGColor {
+    UIColor(red: CGFloat((rgb >> 16) & 255) / 255, green: CGFloat((rgb >> 8) & 255) / 255,
+            blue: CGFloat(rgb & 255) / 255, alpha: 1).cgColor
+}
+
+private func playbackClock(_ seconds: TimeInterval) -> String {
+    let count = max(0, Int(seconds))
+    if count >= 3600 {
+        return String(format: "%d:%02d:%02d", count / 3600, count / 60 % 60, count % 60)
+    }
+    return String(format: "%02d:%02d", count / 60, count % 60)
+}
+
+// The loader only creates the player. The main actor owns all subsequent use.
+private struct LoadedRecording: @unchecked Sendable {
+    let transcript: Transcript
+    let player: AVAudioPlayer
 }
 
 @MainActor final class ReaderModel: ObservableObject {
     @Published var transcript: Transcript?
-    @Published var title = "导入转写文件开始听读"
+    @Published var title = "导入转写文件开始听读" {
+        didSet { updateNowPlayingInfo() }
+    }
     @Published var error: String?
     @Published var currentSegment: Int?
     @Published var playing = false
@@ -35,15 +145,49 @@ struct SavedRecord: Codable, Identifiable, Hashable {
     @Published var records: [SavedRecord] = []
     @Published var cloudRecords: [SavedRecord] = []
     @Published var cloudConnected = false
+    @Published private(set) var refreshingCloudRecords = false
+    @Published private(set) var listeningProgress: ListeningProgress?
+    private static let progressKey = "lastListeningProgress"
+    private var openRecord: SavedRecord?
+    private var nowPlayingArtwork: MPMediaItemArtwork?
+    private var lastProgressWrite: TimeInterval = 0
     private var audio: AVAudioPlayer?
     private var progressTimer: Timer?
-    private var securityURLs: [URL] = []
-    private var importedJSON: (Transcript, String, Data)?
+    private var remoteCommandTargets: [(MPRemoteCommand, Any)] = []
+    private var hasStartedPlayback = false
+    private var importedJSON: (String, Data)?
     private var importedAudio: (URL, String)?
     private var repeatingSegment: Transcript.Segment?
     private var repeatPlays = 0
+    private var cloudRefreshTask: Task<Void, Never>?
 
-    init() { loadRecords(); refreshCloudRecords() }
+    init() {
+        if let data = UserDefaults.standard.data(forKey: Self.progressKey),
+           let progress = try? JSONDecoder().decode(ListeningProgress.self, from: data),
+           progress.position.isFinite, progress.position > 0 {
+            listeningProgress = progress
+        }
+        loadRecords()
+    }
+
+    var continuationRecord: SavedRecord? {
+        guard let listeningProgress else { return nil }
+        let available = listeningProgress.record.cloudFolder == nil ? records : cloudRecords
+        return available.first(where: listeningProgress.record.isSameRecording)
+    }
+
+    func savedPosition(for record: SavedRecord) -> TimeInterval? {
+        guard let listeningProgress, listeningProgress.record.isSameRecording(as: record) else { return nil }
+        return listeningProgress.position
+    }
+
+    deinit {
+        cloudRefreshTask?.cancel()
+        progressTimer?.invalidate()
+        for (command, target) in remoteCommandTargets {
+            command.removeTarget(target)
+        }
+    }
 
     func connectCloudFolder(_ url: URL) {
         let didStartAccess = url.startAccessingSecurityScopedResource()
@@ -60,52 +204,75 @@ struct SavedRecord: Codable, Identifiable, Hashable {
     }
 
     func refreshCloudRecords() {
+        cloudRefreshTask?.cancel()
         guard let data = UserDefaults.standard.data(forKey: "icloudFolderBookmark") else { return }
-        do {
-            var stale = false
-            let root = try URL(resolvingBookmarkData: data, options: .withoutUI, relativeTo: nil, bookmarkDataIsStale: &stale)
-            if stale { UserDefaults.standard.set(try root.bookmarkData(), forKey: "icloudFolderBookmark") }
-            guard root.startAccessingSecurityScopedResource() else { throw CocoaError(.fileReadNoPermission) }
-            defer { root.stopAccessingSecurityScopedResource() }
-            let folders = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])
-            var found: [SavedRecord] = []
-            for folder in folders where (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
-                let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
-                guard let json = files.first(where: { $0.pathExtension.lowercased() == "json" && !$0.lastPathComponent.hasSuffix(".dialogue.json") }),
-                      let audio = files.first(where: { ["mp3", "m4a", "wav", "aac", "aiff"].contains($0.pathExtension.lowercased()) }) else { continue }
-                found.append(SavedRecord(id: UUID(uuidString: folder.lastPathComponent) ?? UUID(), title: folder.lastPathComponent, jsonName: json.lastPathComponent, audioName: audio.lastPathComponent, addedAt: (try? folder.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date(), cloudFolder: folder.lastPathComponent))
+        refreshingCloudRecords = true
+        cloudRefreshTask = Task { [weak self] in
+            let scan = Task.detached(priority: .userInitiated) {
+                try Self.readCloudRecords(bookmark: data)
             }
-            cloudRecords = found.sorted { $0.addedAt > $1.addedAt }
-            cloudConnected = true
-        } catch { self.error = "读取 iCloud 文件夹失败：\(error.localizedDescription)"; cloudConnected = false }
+            do {
+                let result = try await withTaskCancellationHandler {
+                    try await scan.value
+                } onCancel: {
+                    scan.cancel()
+                }
+                try Task.checkCancellation()
+                if let bookmark = result.renewedBookmark {
+                    UserDefaults.standard.set(bookmark, forKey: "icloudFolderBookmark")
+                }
+                self?.cloudRecords = result.records
+                self?.cloudConnected = true
+                self?.refreshingCloudRecords = false
+            } catch {
+                guard !Task.isCancelled else { return }
+                self?.error = "读取 iCloud 文件夹失败：\(error.localizedDescription)"
+                self?.cloudConnected = false
+                self?.refreshingCloudRecords = false
+            }
+        }
+    }
+
+    private nonisolated static func readCloudRecords(bookmark: Data) throws
+        -> (records: [SavedRecord], renewedBookmark: Data?) {
+        var stale = false
+        let root = try URL(resolvingBookmarkData: bookmark, options: .withoutUI, relativeTo: nil, bookmarkDataIsStale: &stale)
+        guard root.startAccessingSecurityScopedResource() else { throw CocoaError(.fileReadNoPermission) }
+        defer { root.stopAccessingSecurityScopedResource() }
+        let files = FileManager.default
+        let grouped = root.appendingPathComponent("转写资料", isDirectory: true)
+        let legacy = try files.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])
+            .filter { $0.lastPathComponent != "转写资料" }
+        let organized = (try? files.contentsOfDirectory(at: grouped, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])) ?? []
+        var found: [SavedRecord] = []
+        var foundNames = Set<String>()
+        for folder in organized + legacy where (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+            try Task.checkCancellation()
+            let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+            guard let json = files.first(where: { $0.lastPathComponent == "transcript.json" }) ?? files.first(where: { $0.pathExtension.lowercased() == "json" && !$0.lastPathComponent.hasSuffix(".dialogue.json") }),
+                  let audio = files.first(where: { ["mp3", "m4a", "wav", "aac", "aiff"].contains($0.pathExtension.lowercased()) }) else { continue }
+            guard foundNames.insert(folder.lastPathComponent).inserted else { continue }
+            let relativeFolder = folder.deletingLastPathComponent() == grouped
+                ? "转写资料/\(folder.lastPathComponent)" : folder.lastPathComponent
+            found.append(SavedRecord(id: UUID(uuidString: folder.lastPathComponent) ?? UUID(), title: folder.lastPathComponent, jsonName: json.lastPathComponent, audioName: audio.lastPathComponent, addedAt: (try? folder.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date(), cloudFolder: relativeFolder))
+        }
+        return (found.sorted { $0.addedAt > $1.addedAt }, stale ? try root.bookmarkData() : nil)
     }
 
     func importFiles(_ urls: [URL]) {
         error = nil
         for url in urls {
             guard url.startAccessingSecurityScopedResource() else { continue }
-            securityURLs.append(url)
+            defer { url.stopAccessingSecurityScopedResource() }
             do {
                 if url.pathExtension.lowercased() == "json" {
                     let data = try Data(contentsOf: url)
-                    let value = try JSONDecoder().decode(Transcript.self, from: data)
-                    importedJSON = (value, url.lastPathComponent, data)
-                    transcript = value
-                    title = url.deletingPathExtension().lastPathComponent
+                    _ = try JSONDecoder().decode(Transcript.self, from: data)
+                    importedJSON = (url.lastPathComponent, data)
                 } else if ["mp3", "m4a", "wav", "aac", "aiff"].contains(url.pathExtension.lowercased()) {
-                    let localURL = recordsDirectory().appendingPathComponent(UUID().uuidString).appendingPathExtension(url.pathExtension)
+                    let localURL = Self.recordsDirectory().appendingPathComponent(UUID().uuidString).appendingPathExtension(url.pathExtension)
+                    _ = try AVAudioPlayer(contentsOf: url)
                     try FileManager.default.copyItem(at: url, to: localURL)
-                    try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
-                    try AVAudioSession.sharedInstance().setActive(true)
-                    audio = try AVAudioPlayer(contentsOf: localURL)
-                    audio?.enableRate = true
-                    audio?.rate = rate
-                    audio?.prepareToPlay()
-                    progressTimer?.invalidate()
-                    progressTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
-                        Task { @MainActor in self?.refreshPlaybackPosition() }
-                    }
-                    title = url.deletingPathExtension().lastPathComponent
                     importedAudio = (localURL, url.lastPathComponent)
                 }
                 saveImportedPairIfReady()
@@ -113,62 +280,178 @@ struct SavedRecord: Codable, Identifiable, Hashable {
         }
     }
 
-    func open(_ record: SavedRecord) {
-        do {
-            let folder = recordsDirectory()
-            var jsonURL = folder.appendingPathComponent(record.jsonName)
+    func open(_ record: SavedRecord, resumeFrom position: TimeInterval? = nil) async throws {
+        try Task.checkCancellation()
+        stopPlayback()
+        transcript = nil
+        title = record.title
+
+        let bookmark = UserDefaults.standard.data(forKey: "icloudFolderBookmark")
+        let loader = Task.detached(priority: .userInitiated) {
+            let folder = Self.recordsDirectory()
+            let jsonData: Data
             var audioURL = folder.appendingPathComponent(record.audioName)
-            if let cloudFolder = record.cloudFolder, let data = UserDefaults.standard.data(forKey: "icloudFolderBookmark") {
+            if let cloudFolder = record.cloudFolder, let bookmark {
                 var stale = false
-                let root = try URL(resolvingBookmarkData: data, options: .withoutUI, relativeTo: nil, bookmarkDataIsStale: &stale)
+                let root = try URL(resolvingBookmarkData: bookmark, options: .withoutUI, relativeTo: nil, bookmarkDataIsStale: &stale)
                 guard root.startAccessingSecurityScopedResource() else { throw CocoaError(.fileReadNoPermission) }
                 defer { root.stopAccessingSecurityScopedResource() }
-                let remote = root.appendingPathComponent(cloudFolder, isDirectory: true)
-                let remoteJSON = remote.appendingPathComponent(record.jsonName)
+                let listedFolder = root.appendingPathComponent(cloudFolder, isDirectory: true)
+                let remote = !cloudFolder.contains("/") && !FileManager.default.fileExists(atPath: listedFolder.path)
+                    ? root.appendingPathComponent("转写资料", isDirectory: true).appendingPathComponent(cloudFolder, isDirectory: true)
+                    : listedFolder
+                jsonData = try Data(contentsOf: remote.appendingPathComponent(record.jsonName))
+                try Task.checkCancellation()
                 let remoteAudio = remote.appendingPathComponent(record.audioName)
-                jsonURL = folder.appendingPathComponent("\(record.id.uuidString).json")
                 audioURL = folder.appendingPathComponent("\(record.id.uuidString).\(record.audioName.split(separator: ".").last ?? "mp3")")
-                try Data(contentsOf: remoteJSON).write(to: jsonURL, options: .atomic)
-                try FileManager.default.copyItem(at: remoteAudio, to: audioURL)
+                if !FileManager.default.fileExists(atPath: audioURL.path) {
+                    let stagingURL = folder.appendingPathComponent(UUID().uuidString).appendingPathExtension("download")
+                    defer { try? FileManager.default.removeItem(at: stagingURL) }
+                    try FileManager.default.copyItem(at: remoteAudio, to: stagingURL)
+                    try Task.checkCancellation()
+                    do {
+                        try FileManager.default.moveItem(at: stagingURL, to: audioURL)
+                    } catch CocoaError.fileWriteFileExists {
+                        // A second open may have finished caching this record first.
+                    }
+                }
+            } else {
+                jsonData = try Data(contentsOf: folder.appendingPathComponent(record.jsonName))
             }
-            transcript = try JSONDecoder().decode(Transcript.self, from: Data(contentsOf: jsonURL))
-            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
-            try AVAudioSession.sharedInstance().setActive(true)
-            audio = try AVAudioPlayer(contentsOf: audioURL)
-            audio?.enableRate = true
-            audio?.rate = rate
-            audio?.prepareToPlay()
-            title = record.title
-            currentSegment = nil
-            progressTimer?.invalidate()
-            progressTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
-                Task { @MainActor in self?.refreshPlaybackPosition() }
-            }
-        } catch { self.error = "无法打开记录：\(error.localizedDescription)" }
+            try Task.checkCancellation()
+            let transcript = try JSONDecoder().decode(Transcript.self, from: jsonData)
+            try Task.checkCancellation()
+            return LoadedRecording(transcript: transcript, player: try AVAudioPlayer(contentsOf: audioURL))
+        }
+        let recording = try await withTaskCancellationHandler {
+            try await loader.value
+        } onCancel: {
+            loader.cancel()
+        }
+        try Task.checkCancellation()
+        setAudio(recording.player)
+        transcript = recording.transcript
+        openRecord = record
+        nowPlayingArtwork = recordingArtwork(for: record)
+        if let position, position < recording.player.duration {
+            recording.player.currentTime = position
+            currentSegment = segmentID(at: position, in: recording.transcript.segments)
+        }
     }
 
-    private func recordsDirectory() -> URL {
+    private func setAudio(_ player: AVAudioPlayer) {
+        stopPlayback()
+        player.enableRate = true
+        player.rate = rate
+        audio = player
+    }
+
+    private func startProgressTimer() {
+        guard progressTimer == nil else { return }
+        progressTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshPlaybackPosition() }
+        }
+    }
+
+    private func stopProgressTimer() {
+        progressTimer?.invalidate()
+        progressTimer = nil
+    }
+
+    private func registerRemoteCommands() {
+        guard remoteCommandTargets.isEmpty else { return }
+        let center = MPRemoteCommandCenter.shared()
+        let commands: [(MPRemoteCommand, @MainActor (ReaderModel) -> Void)] = [
+            (center.playCommand, { $0.resumePlayback() }),
+            (center.pauseCommand, { $0.pausePlayback() }),
+            (center.togglePlayPauseCommand, { $0.togglePlayback() }),
+        ]
+        for (command, action) in commands {
+            let target = command.addTarget { [weak self] _ in
+                guard let self else { return .noActionableNowPlayingItem }
+                Task { @MainActor in
+                    guard self.hasStartedPlayback else { return }
+                    action(self)
+                }
+                return .success
+            }
+            remoteCommandTargets.append((command, target))
+        }
+    }
+
+    private func updateNowPlayingInfo() {
+        guard hasStartedPlayback, let audio else { return }
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: title,
+            MPMediaItemPropertyPlaybackDuration: audio.duration,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: audio.currentTime,
+            MPNowPlayingInfoPropertyPlaybackRate: audio.isPlaying ? Double(audio.rate) : 0.0,
+            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
+        ]
+        if let nowPlayingArtwork {
+            info[MPMediaItemPropertyArtwork] = nowPlayingArtwork
+        }
+        if let segments = transcript?.segments,
+           let segment = segment(at: audio.currentTime, in: segments) {
+            let sentence = segment.text.split(whereSeparator: \.isNewline).joined(separator: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !sentence.isEmpty {
+                info[MPMediaItemPropertyArtist] = sentence
+            }
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    func stopPlayback() {
+        saveListeningProgress()
+        stopProgressTimer()
+        audio?.stop()
+        audio = nil
+        openRecord = nil
+        nowPlayingArtwork = nil
+        if hasStartedPlayback {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            hasStartedPlayback = false
+        }
+        if playing { playing = false }
+        if currentSegment != nil { currentSegment = nil }
+        repeatingSegment = nil
+        repeatPlays = 0
+    }
+
+    func saveListeningProgress() {
+        guard hasStartedPlayback, let audio, let openRecord else { return }
+        let position = audio.currentTime
+        guard position.isFinite, position > 0, position < audio.duration else { return }
+        let progress = ListeningProgress(record: openRecord, position: position)
+        guard progress != listeningProgress, let data = try? JSONEncoder().encode(progress) else { return }
+        listeningProgress = progress
+        UserDefaults.standard.set(data, forKey: Self.progressKey)
+        lastProgressWrite = ProcessInfo.processInfo.systemUptime
+    }
+
+    private nonisolated static func recordsDirectory() -> URL {
         let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Records", isDirectory: true)
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
     }
 
     private func loadRecords() {
-        let url = recordsDirectory().appendingPathComponent("records.json")
+        let url = Self.recordsDirectory().appendingPathComponent("records.json")
         if let data = try? Data(contentsOf: url), let saved = try? JSONDecoder().decode([SavedRecord].self, from: data) { records = saved }
     }
 
     private func saveImportedPairIfReady() {
-        guard let (_, jsonSourceName, jsonData) = importedJSON, let (audioURL, _) = importedAudio else { return }
+        guard let (jsonSourceName, jsonData) = importedJSON, let (audioURL, _) = importedAudio else { return }
         do {
             let id = UUID()
             let jsonName = "\(id.uuidString).json"
             let audioName = audioURL.lastPathComponent
-            let jsonURL = recordsDirectory().appendingPathComponent(jsonName)
+            let jsonURL = Self.recordsDirectory().appendingPathComponent(jsonName)
             try jsonData.write(to: jsonURL, options: .atomic)
             let record = SavedRecord(id: id, title: URL(fileURLWithPath: jsonSourceName).deletingPathExtension().lastPathComponent, jsonName: jsonName, audioName: audioName, addedAt: Date())
             records.insert(record, at: 0)
-            try JSONEncoder().encode(records).write(to: recordsDirectory().appendingPathComponent("records.json"), options: .atomic)
+            try JSONEncoder().encode(records).write(to: Self.recordsDirectory().appendingPathComponent("records.json"), options: .atomic)
             importedJSON = nil
             importedAudio = nil
         } catch { self.error = "保存记录失败：\(error.localizedDescription)" }
@@ -176,39 +459,89 @@ struct SavedRecord: Codable, Identifiable, Hashable {
 
     func play(_ segment: Transcript.Segment) {
         guard let audio else { error = "请先导入对应的音频文件"; return }
-        if currentSegment == segment.id && audio.isPlaying { audio.pause(); playing = false; repeatingSegment = nil; return }
+        if currentSegment == segment.id && audio.isPlaying {
+            repeatingSegment = nil
+            pausePlayback()
+            return
+        }
         audio.currentTime = segment.start
         audio.enableRate = true
         audio.rate = rate
         repeatingSegment = repeatEnabled ? segment : nil
         repeatPlays = repeatEnabled ? 1 : 0
-        guard audio.play() else { error = "音频无法启动，请重新导入音频文件"; playing = false; return }
-        currentSegment = segment.id
-        playing = true
+        if resumePlayback() { currentSegment = segment.id }
     }
 
     func togglePlayback() {
         guard let audio else { error = "请先导入音频文件"; return }
-        if audio.isPlaying { audio.pause(); playing = false }
-        else {
-            do { try AVAudioSession.sharedInstance().setActive(true) }
-            catch { self.error = "无法启用 iPhone 音频：\(error.localizedDescription)"; return }
-            playing = audio.play()
-            if !playing { error = "音频无法启动，请重新导入音频文件" }
+        if audio.isPlaying { pausePlayback() }
+        else { resumePlayback() }
+    }
+
+    @discardableResult
+    private func resumePlayback() -> Bool {
+        guard let audio else { return false }
+        if !audio.isPlaying {
+            let session = AVAudioSession.sharedInstance()
+            do {
+                try session.setCategory(.playback, mode: .default)
+                try session.setActive(true)
+            } catch {
+                self.error = "无法启用 iPhone 音频：\(error.localizedDescription)"
+                return false
+            }
+            registerRemoteCommands()
+            guard audio.play() else {
+                error = "音频无法启动，请重新导入音频文件"
+                return false
+            }
         }
+        playing = true
+        hasStartedPlayback = true
+        saveListeningProgress()
+        startProgressTimer()
+        updateNowPlayingInfo()
+        return true
+    }
+
+    private func pausePlayback() {
+        audio?.pause()
+        saveListeningProgress()
+        stopProgressTimer()
+        playing = false
+        updateNowPlayingInfo()
     }
 
     func setPlaybackRate(_ newRate: Float) {
         if let audio {
             audio.enableRate = true
             audio.rate = newRate
+            updateNowPlayingInfo()
         }
     }
 
     private func refreshPlaybackPosition() {
-        guard let audio, let segments = transcript?.segments else { return }
-        playing = audio.isPlaying
-        guard audio.isPlaying else { return }
+        guard let audio else { return }
+        let isPlaying = audio.isPlaying
+        if playing != isPlaying {
+            playing = isPlaying
+            updateNowPlayingInfo()
+        }
+        guard isPlaying else {
+            if let openRecord, listeningProgress?.record.isSameRecording(as: openRecord) == true,
+               audio.currentTime == 0 || audio.currentTime >= audio.duration {
+                listeningProgress = nil
+                UserDefaults.standard.removeObject(forKey: Self.progressKey)
+            } else {
+                saveListeningProgress()
+            }
+            stopProgressTimer()
+            return
+        }
+        if ProcessInfo.processInfo.systemUptime - lastProgressWrite >= 2 {
+            saveListeningProgress()
+        }
+        guard let segments = transcript?.segments else { return }
         let time = audio.currentTime
         if let segment = repeatingSegment, time >= segment.end {
             if repeatLimit == nil || repeatPlays < repeatLimit! {
@@ -216,94 +549,320 @@ struct SavedRecord: Codable, Identifiable, Hashable {
                 audio.currentTime = segment.start
                 audio.rate = rate
                 _ = audio.play()
+                updateNowPlayingInfo()
                 return
             }
             repeatingSegment = nil
         }
-        let active = segments.last(where: { $0.start <= time && time < $0.end })
+        let id = segmentID(at: time, in: segments)
+        if currentSegment != id {
+            currentSegment = id
+            updateNowPlayingInfo()
+        }
+    }
+
+    private func segmentID(at time: TimeInterval, in segments: [Transcript.Segment]) -> Int? {
+        segment(at: time, in: segments)?.id
+    }
+
+    private func segment(at time: TimeInterval, in segments: [Transcript.Segment]) -> Transcript.Segment? {
+        segments.last(where: { $0.start <= time && time < $0.end })
             ?? segments.last(where: { $0.start <= time })
-        if currentSegment != active?.id { currentSegment = active?.id }
     }
 }
 
 struct ReaderView: View {
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var model = ReaderModel()
-    @State private var showImporter = false
-    @State private var showFolderImporter = false
     @State private var selectedRecord: SavedRecord?
+    @State private var showRecords = false
+    @State private var drawerProgress: CGFloat = 0
+
     var body: some View {
+        GeometryReader { geometry in
+            let width = min(360, geometry.size.width * 0.78)
+            let visibleWidth = width * drawerProgress
+            let corner = 32 * drawerProgress
+            let pageShape = UnevenRoundedRectangle(topLeadingRadius: corner, bottomLeadingRadius: corner)
+            ZStack(alignment: .leading) {
+                RecordPicker(model: model, selectedRecord: selectedRecord, close: {
+                    setRecordsVisible(false)
+                }) { record in
+                    if selectedRecord?.isSameRecording(as: record) != true {
+                        selectedRecord = record
+                    }
+                    setRecordsVisible(false)
+                }
+                .frame(width: width)
+                .background(Color(uiColor: .secondarySystemBackground).ignoresSafeArea(edges: .vertical))
+                .allowsHitTesting(showRecords)
+                .accessibilityHidden(!showRecords)
+                .accessibilityAction(.escape) { setRecordsVisible(false) }
+
+                listeningHome
+                    .background(Color(uiColor: .systemBackground).ignoresSafeArea())
+                    .allowsHitTesting(drawerProgress == 0)
+                    .accessibilityHidden(showRecords)
+                    .overlay {
+                        if showRecords || drawerProgress > 0 {
+                            Color.black.opacity(0.025 * Double(drawerProgress))
+                                .ignoresSafeArea()
+                                .contentShape(Rectangle())
+                                .onTapGesture { setRecordsVisible(false) }
+                                .gesture(drawerGesture(width: width, opening: false))
+                                .allowsHitTesting(showRecords)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    .mask {
+                        pageShape.ignoresSafeArea(edges: .vertical)
+                    }
+                    .background {
+                        if drawerProgress > 0 {
+                            // Cast the shadow from the card shape, not the scrolling content.
+                            pageShape
+                                .fill(Color(uiColor: .systemBackground))
+                                .shadow(color: .black.opacity(0.18 * Double(drawerProgress)),
+                                        radius: 16, x: -7, y: 0)
+                                .ignoresSafeArea(edges: .vertical)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    .offset(x: visibleWidth)
+            }
+            .overlay(alignment: .leading) {
+                if !showRecords {
+                    Color.clear
+                        .frame(width: 24)
+                        .frame(maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                        .gesture(drawerGesture(width: width, opening: true))
+                        .accessibilityHidden(true)
+                }
+            }
+            .coordinateSpace(name: "readerDrawer")
+        }
+        .task { model.refreshCloudRecords() }
+        .onChange(of: model.continuationRecord, initial: true) { _, record in
+            if selectedRecord == nil { selectedRecord = record }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { model.saveListeningProgress() }
+        }
+    }
+
+    private var listeningHome: some View {
         NavigationStack {
-            List {
-                if let error = model.error { Text(error).foregroundStyle(.red).font(.footnote) }
-                if model.cloudRecords.isEmpty {
-                    Section {
-                        ContentUnavailableView("尚无 iCloud 记录", systemImage: "icloud", description: Text("连接 iCloud Drive/声迹 文件夹，或先在电脑端完成一条新转写。"))
-                    }
+            Group {
+                if let selectedRecord {
+                    TranscriptReaderPage(record: selectedRecord, model: model)
+                        .id(selectedRecord)
+                } else if model.refreshingCloudRecords && model.listeningProgress?.record.cloudFolder != nil {
+                    ProgressView("正在查找上次听读的记录…")
                 } else {
-                    Section("iCloud 记录") {
-                        ForEach(model.cloudRecords) { record in recordRow(record, cloud: true) }
-                    }
-                }
-                if !model.records.isEmpty {
-                    Section("手机已导入") {
-                        ForEach(model.records) { record in recordRow(record, cloud: false) }
+                    ContentUnavailableView {
+                        Label("开始听读", systemImage: "waveform")
+                    } actions: {
+                        Button("选择转写记录") { setRecordsVisible(true) }
+                            .buttonStyle(.borderedProminent)
                     }
                 }
             }
-            .listStyle(.insetGrouped)
-            .navigationTitle("转写记录")
+            .navigationTitle("听读")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button { model.refreshCloudRecords() } label: { Image(systemName: "arrow.clockwise") }.accessibilityLabel("刷新记录")
-                    Button { showFolderImporter = true } label: { Image(systemName: "icloud") }.accessibilityLabel("连接 iCloud 文件夹")
-                    Button { showImporter = true } label: { Image(systemName: "plus") }.accessibilityLabel("导入转写文件")
+                ToolbarItem(placement: .topBarLeading) {
+                    Button { setRecordsVisible(true) } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Capsule().frame(width: 20, height: 2)
+                            Capsule().frame(width: 13, height: 2)
+                        }
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("转写记录")
                 }
-            }
-            .navigationDestination(item: $selectedRecord) { record in
-                TranscriptReaderPage(model: model)
-                    .onAppear { model.open(record) }
-            }
-            .fileImporter(isPresented: $showImporter, allowedContentTypes: [.json, .audio, .mp3], allowsMultipleSelection: true) { result in
-                switch result { case .success(let urls): model.importFiles(urls); case .failure(let e): model.error = e.localizedDescription }
-            }
-            .fileImporter(isPresented: $showFolderImporter, allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
-                switch result { case .success(let urls): if let url = urls.first { model.connectCloudFolder(url) }; case .failure(let e): model.error = e.localizedDescription }
             }
         }
     }
 
-    private func recordRow(_ record: SavedRecord, cloud: Bool) -> some View {
-        Button { selectedRecord = record } label: {
+    private func setRecordsVisible(_ visible: Bool) {
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.23)) {
+            showRecords = visible
+            drawerProgress = visible ? 1 : 0
+        }
+    }
+
+    private func drawerGesture(width: CGFloat, opening: Bool) -> some Gesture {
+        DragGesture(minimumDistance: 12, coordinateSpace: .named("readerDrawer"))
+            .onChanged { value in
+                let horizontal = value.translation.width
+                guard drawerProgress != (opening ? 0 : 1)
+                        || abs(horizontal) > abs(value.translation.height) * 1.3 else { return }
+                let start: CGFloat = opening ? 0 : 1
+                drawerProgress = min(1, max(0, start + horizontal / max(width, 1)))
+            }
+            .onEnded { value in
+                let direction: CGFloat = opening ? 1 : -1
+                let distance = direction * value.translation.width
+                let projected = direction * value.predictedEndTranslation.width
+                let moved = abs(value.translation.width) > abs(value.translation.height) * 1.3
+                    && distance >= 24 && projected >= min(90, width * 0.28)
+                setRecordsVisible(moved ? opening : !opening)
+            }
+    }
+}
+
+private struct RecordPicker: View {
+    @ObservedObject var model: ReaderModel
+    let selectedRecord: SavedRecord?
+    let close: () -> Void
+    let select: (SavedRecord) -> Void
+    @State private var showImporter = false
+    @State private var showFolderImporter = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Text("转写记录").font(.title2.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button(action: close) {
+                    Image(systemName: "xmark")
+                        .font(.footnote.weight(.semibold))
+                        .frame(width: 44, height: 44)
+                        .background(.primary.opacity(0.07), in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭转写记录")
+            }
+            .padding(.horizontal, 18)
+            .padding(.bottom, 8)
+
+            List {
+                if let error = model.error { Text(error).foregroundStyle(.red).font(.footnote) }
+                if model.cloudRecords.isEmpty {
+                    Section {
+                        if model.refreshingCloudRecords {
+                            ProgressView("正在读取 iCloud 记录…")
+                        } else {
+                            ContentUnavailableView("尚无 iCloud 记录", systemImage: "icloud", description: Text("连接 iCloud Drive/声迹 文件夹，或先在电脑端完成一条新转写。"))
+                        }
+                    }
+                } else {
+                    Section {
+                        ForEach(model.cloudRecords) { record in recordRow(record) }
+                    } header: {
+                        sectionTitle("iCloud 记录")
+                    }
+                }
+                if !model.records.isEmpty {
+                    Section {
+                        ForEach(model.records) { record in recordRow(record) }
+                    } header: {
+                        sectionTitle("手机已导入")
+                    }
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+
+            HStack(spacing: 10) {
+                Button { showImporter = true } label: {
+                    Label("导入转写", systemImage: "plus")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 44)
+                        .background(Color.teal.opacity(0.15), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                Spacer(minLength: 0)
+                Menu {
+                    Button("刷新记录", systemImage: "arrow.clockwise") { model.refreshCloudRecords() }
+                    Button("连接 iCloud 文件夹", systemImage: "icloud") { showFolderImporter = true }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .frame(width: 44, height: 44)
+                        .background(.primary.opacity(0.07), in: Circle())
+                }
+                .accessibilityLabel("更多记录操作")
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 10)
+            .padding(.bottom, 4)
+        }
+        .fileImporter(isPresented: $showImporter, allowedContentTypes: [.json, .audio, .mp3], allowsMultipleSelection: true) { result in
+            switch result { case .success(let urls): model.importFiles(urls); case .failure(let e): model.error = e.localizedDescription }
+        }
+        .fileImporter(isPresented: $showFolderImporter, allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
+            switch result { case .success(let urls): if let url = urls.first { model.connectCloudFolder(url) }; case .failure(let e): model.error = e.localizedDescription }
+        }
+    }
+
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title)
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .textCase(nil)
+    }
+
+    private func recordRow(_ record: SavedRecord) -> some View {
+        let isSelected = selectedRecord?.isSameRecording(as: record) == true
+        return Button {
+            select(record)
+        } label: {
             HStack(alignment: .top, spacing: 12) {
-                Image(systemName: cloud ? "icloud.and.arrow.down" : "waveform")
-                    .foregroundStyle(.blue)
-                    .frame(width: 24)
-                VStack(alignment: .leading, spacing: 5) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(record.title)
                         .font(.body.weight(.medium))
                         .foregroundStyle(.primary)
                         .multilineTextAlignment(.leading)
-                        .lineLimit(3)
+                        .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
                     Text(record.addedAt.formatted(date: .abbreviated, time: .shortened))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
-                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
-            }.padding(.vertical, 5)
+                if isSelected {
+                    Image(systemName: "checkmark").font(.caption.weight(.semibold)).foregroundStyle(.teal)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .frame(minHeight: 44)
+            .background {
+                if isSelected {
+                    RoundedRectangle(cornerRadius: 10).fill(Color.teal.opacity(0.10))
+                }
+            }
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .listRowInsets(EdgeInsets(top: 0, leading: 8, bottom: 0, trailing: 8))
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
 private struct TranscriptReaderPage: View {
+    let record: SavedRecord
     @ObservedObject var model: ReaderModel
+    @State private var isLoading = true
+    @State private var loadError: String?
+    @State private var loadAttempt = 0
+
     var body: some View {
         VStack(spacing: 10) {
             HStack {
-                Text(model.title).font(.headline).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
-                Button { model.togglePlayback() } label: { Image(systemName: model.playing ? "pause.fill" : "play.fill") }.buttonStyle(.borderedProminent)
+                Text(record.title).font(.headline).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+                Button { model.togglePlayback() } label: { Image(systemName: model.playing ? "pause.fill" : "play.fill") }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(isLoading || loadError != nil)
                 Menu {
                     ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { v in Button("\(v, specifier: "%g")×") { model.rate = Float(v); model.setPlaybackRate(Float(v)) } }
                 } label: { Text("\(model.rate, specifier: "%g")×") }
@@ -314,7 +873,18 @@ private struct TranscriptReaderPage: View {
                     Button("无限循环") { model.repeatLimit = nil }
                 } label: { Image(systemName: model.repeatEnabled ? "repeat.1" : "repeat") }
             }.padding(.horizontal).padding(.top, 8)
-            if let transcript = model.transcript {
+            if isLoading {
+                ProgressView("正在打开音频…")
+                    .frame(maxHeight: .infinity)
+            } else if let loadError {
+                ContentUnavailableView {
+                    Label("无法打开记录", systemImage: "exclamationmark.circle")
+                } description: {
+                    Text(loadError)
+                } actions: {
+                    Button("重试") { loadAttempt += 1 }
+                }
+            } else if let transcript = model.transcript {
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(spacing: 6) {
@@ -322,27 +892,40 @@ private struct TranscriptReaderPage: View {
                                 Button { model.play(segment) } label: {
                                     VStack(alignment: .leading, spacing: 6) {
                                         Text(segment.text).foregroundStyle(.primary).multilineTextAlignment(.leading)
-                                        Text(clock(segment.start)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                        if let translation = segment.translation {
+                                            Text(translation)
+                                                .font(.subheadline)
+                                                .foregroundStyle(.secondary)
+                                                .multilineTextAlignment(.leading)
+                                        }
+                                        Text(playbackClock(segment.start)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                                     }
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .padding(12)
                                     .background(model.currentSegment == segment.id ? Color.blue.opacity(0.14) : Color.clear)
                                     .clipShape(RoundedRectangle(cornerRadius: 10))
+                                    .contentShape(Rectangle())
                                 }.buttonStyle(.plain).id(segment.id)
                             }
                         }.padding(.horizontal, 12)
                     }
-                    .onChange(of: model.currentSegment) { _, id in
+                    .onChange(of: model.currentSegment, initial: true) { _, id in
                         guard let id else { return }
                         withAnimation(.easeInOut(duration: 0.2)) { proxy.scrollTo(id, anchor: .center) }
                     }
                 }
             }
         }
-        .navigationTitle("听读")
-        .navigationBarTitleDisplayMode(.inline)
-    }
-    private func clock(_ seconds: Double) -> String {
-        let s = max(0, Int(seconds)); return String(format: "%02d:%02d", s / 60, s % 60)
+        .task(id: loadAttempt) {
+            isLoading = true
+            loadError = nil
+            do {
+                try await model.open(record, resumeFrom: model.savedPosition(for: record))
+            } catch {
+                guard !Task.isCancelled else { return }
+                loadError = error.localizedDescription
+            }
+            isLoading = false
+        }
     }
 }

@@ -17,6 +17,8 @@ class TranscriptSegment:
     start: float
     end: float
     text: str
+    # Optional user-supplied translation; transcription never fills this automatically.
+    translation: str = ""
 
 
 @dataclass(frozen=True)

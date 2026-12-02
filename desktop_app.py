@@ -133,6 +133,19 @@ SEGMENT_REPEAT_TOLERANCE_MS = 120
 APP_DISPLAY_NAME = "声迹"
 INTERNAL_APP_NAME = "本地音视频转文字"
 DESKTOP_LANGUAGE = "en"
+LIBRARY_DIR = Path(__file__).resolve().parent / "output"
+RECORDINGS_DIR = LIBRARY_DIR / "转写资料"
+CLOUD_ROOT = Path.home() / "Library/Mobile Documents/com~apple~CloudDocs/声迹"
+CLOUD_RECORDINGS_DIR = CLOUD_ROOT / "转写资料"
+
+
+def relocated_cloud_record_file(path: Path) -> Path:
+    """Resolve files from the old flat iCloud recording layout."""
+    if not path.is_file() and path.parent.parent == CLOUD_ROOT:
+        candidate = CLOUD_RECORDINGS_DIR / path.parent.name / path.name
+        if candidate.is_file():
+            return candidate
+    return path
 
 
 class SoftBackground(QWidget):
@@ -1672,7 +1685,7 @@ class MainWindow(QMainWindow):
             dialog.set_records(self.history_store.list_records())
             return
 
-        result_path = Path(record.result_path)
+        result_path = relocated_cloud_record_file(Path(record.result_path))
         if not result_path.is_file():
             replacement, _ = QFileDialog.getOpenFileName(
                 dialog,
@@ -1684,7 +1697,9 @@ class MainWindow(QMainWindow):
                 return
             result_path = Path(replacement)
         try:
-            opened = self._open_existing_result_path(result_path)
+            opened = self._open_existing_result_path(
+                result_path, fallback_media=Path(record.media_path)
+            )
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             QMessageBox.critical(dialog, "无法打开转写记录", str(exc))
             return
@@ -1797,7 +1812,11 @@ class MainWindow(QMainWindow):
             speaker = str(raw_item.get("speaker", "")).strip()
             if speaker:
                 text = f"{speaker}：{text}"
-            transcript_items.append({"start": start, "end": end, "text": text})
+            item = {"start": start, "end": end, "text": text}
+            translation = raw_item.get("translation", "")
+            if isinstance(translation, str) and translation.strip():
+                item["translation"] = translation.strip()
+            transcript_items.append(item)
 
         if not transcript_items:
             raise ValueError("转写结果中没有可显示的文本段。")
@@ -1810,17 +1829,18 @@ class MainWindow(QMainWindow):
         if not recorded_source or is_url(recorded_source):
             return None
         source_path = Path(recorded_source).expanduser()
-        candidates = [source_path]
+        candidates = [result_path.parent / source_path.name, relocated_cloud_record_file(source_path)]
         if not source_path.is_absolute():
             candidates.insert(0, result_path.parent / source_path)
-        candidates.append(result_path.parent / source_path.name)
         for candidate in candidates:
             if candidate.is_file():
                 return candidate.resolve()
         return None
 
-    def _open_existing_result_path(self, result_path: Path) -> bool:
-        result_path = result_path.expanduser().resolve()
+    def _open_existing_result_path(
+        self, result_path: Path, *, fallback_media: Path | None = None
+    ) -> bool:
+        result_path = relocated_cloud_record_file(result_path.expanduser().resolve())
         payload = json.loads(result_path.read_text(encoding="utf-8"))
         transcript_items, recorded_source = self._parse_transcript_payload(payload)
         history_metadata: dict[str, object] = {}
@@ -1840,6 +1860,15 @@ class MainWindow(QMainWindow):
                             recorded_source = metadata["source"]
 
         media_path = self._find_recorded_media(recorded_source, result_path)
+        if media_path is None and fallback_media is not None:
+            candidate = relocated_cloud_record_file(fallback_media)
+            if candidate.is_file():
+                media_path = candidate
+        if media_path is None and result_path.parent.parent == CLOUD_RECORDINGS_DIR:
+            candidates = [file for file in result_path.parent.iterdir()
+                          if file.is_file() and file.suffix.lower() in MEDIA_EXTENSIONS]
+            if len(candidates) == 1:
+                media_path = candidates[0]
         if media_path is None:
             selected_media, _ = QFileDialog.getOpenFileName(
                 self,
@@ -2143,7 +2172,11 @@ class MainWindow(QMainWindow):
         for item_data in transcript_items:
             start = float(item_data["start"])
             text = str(item_data["text"]).strip()
-            item = QListWidgetItem(f"{format_clock(start)}    {text}")
+            translation = str(item_data.get("translation", "")).strip()
+            display_text = f"{format_clock(start)}    {text}"
+            if translation:
+                display_text += f"\n{translation}"
+            item = QListWidgetItem(display_text)
             item.setData(Qt.ItemDataRole.UserRole, round(start * 1000))
             item.setToolTip("点击从此处播放")
             self.transcript_list.addItem(item)
@@ -2288,7 +2321,7 @@ class MainWindow(QMainWindow):
                     result_path, mobile_media_path
                 )
                 self.log_edit.appendPlainText(
-                    f"• 手机听读文件已同步到 iCloud Drive/声迹/{result_path.parent.name}"
+                    f"• 手机听读文件已同步到 iCloud Drive/声迹/转写资料/{mobile_media_path.parent.name}"
                 )
             except OSError as exc:
                 self.log_edit.appendPlainText(f"• iCloud 手机听读副本创建失败：{exc}")
@@ -2302,10 +2335,9 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _sync_mobile_record(result_path: Path, media_path: Path) -> Path:
         """Create a compact iCloud folder containing only JSON and source audio."""
-        cloud_root = Path.home() / "Library/Mobile Documents/com~apple~CloudDocs"
-        if not cloud_root.is_dir():
+        if not CLOUD_ROOT.parent.is_dir():
             raise OSError("未找到已启用的 iCloud Drive 文件夹")
-        result_dir = cloud_root / "声迹" / result_path.parent.name
+        result_dir = CLOUD_RECORDINGS_DIR / result_path.parent.name
         result_dir.mkdir(parents=True, exist_ok=True)
         source = media_path.expanduser().resolve()
         audio_target = result_dir / source.name
@@ -2374,11 +2406,12 @@ class MainWindow(QMainWindow):
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.last_output_dir)))
 
     def _restore_settings(self) -> None:
-        default_output = Path(__file__).resolve().parent / "output"
+        default_output = RECORDINGS_DIR
         stored_output = self.settings.value("output_dir")
         old_cloud_outputs = {
             Path.home() / "Library/Mobile Documents/com~apple~CloudDocs/声迹",
             Path.home() / "Library/Mobile Documents/com~apple~CloudDocs/声迹测试",
+            LIBRARY_DIR,
         }
         if stored_output is None or Path(str(stored_output)).expanduser() in old_cloud_outputs:
             output_dir = default_output
