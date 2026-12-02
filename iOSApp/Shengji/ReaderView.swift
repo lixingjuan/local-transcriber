@@ -131,6 +131,42 @@ private struct LoadedRecording: @unchecked Sendable {
     let player: AVAudioPlayer
 }
 
+enum SentencePlaybackMode: Int, CaseIterable {
+    case continuous = 1
+    case twice = 2
+    case threeTimes = 3
+    case fiveTimes = 5
+    case unlimited = 0
+
+    var label: String {
+        switch self {
+        case .continuous: "正常播放（每句 1 遍）"
+        case .unlimited: "无限循环"
+        default: "每句 \(rawValue) 遍"
+        }
+    }
+
+    func shouldRepeat(after passes: Int) -> Bool {
+        self == .unlimited || passes < rawValue
+    }
+}
+
+struct SentenceRepeatProgress {
+    private(set) var index: Int
+    private(set) var plays = 1
+
+    mutating func finishPass(mode: SentencePlaybackMode, nextIndex: Int?) -> Bool {
+        if mode.shouldRepeat(after: plays) {
+            plays += 1
+        } else if let nextIndex, nextIndex > index {
+            self = Self(index: nextIndex)
+        } else {
+            return false
+        }
+        return true
+    }
+}
+
 @MainActor final class ReaderModel: ObservableObject {
     @Published var transcript: Transcript?
     @Published var title = "导入转写文件开始听读" {
@@ -140,8 +176,16 @@ private struct LoadedRecording: @unchecked Sendable {
     @Published var currentSegment: Int?
     @Published var playing = false
     @Published var rate: Float = 1
-    @Published var repeatEnabled = false
-    @Published var repeatLimit: Int? = 1
+    @Published var sentencePlaybackMode: SentencePlaybackMode = .continuous {
+        didSet {
+            guard sentencePlaybackMode != oldValue else { return }
+            startSentenceRepeat()
+            if playing {
+                stopProgressTimer()
+                startProgressTimer()
+            }
+        }
+    }
     @Published var records: [SavedRecord] = []
     @Published var cloudRecords: [SavedRecord] = []
     @Published var cloudConnected = false
@@ -157,8 +201,7 @@ private struct LoadedRecording: @unchecked Sendable {
     private var hasStartedPlayback = false
     private var importedJSON: (String, Data)?
     private var importedAudio: (URL, String)?
-    private var repeatingSegment: Transcript.Segment?
-    private var repeatPlays = 0
+    private var sentenceRepeat: SentenceRepeatProgress?
     private var cloudRefreshTask: Task<Void, Never>?
 
     init() {
@@ -337,6 +380,7 @@ private struct LoadedRecording: @unchecked Sendable {
             recording.player.currentTime = position
             currentSegment = segmentID(at: position, in: recording.transcript.segments)
         }
+        startSentenceRepeat()
     }
 
     private func setAudio(_ player: AVAudioPlayer) {
@@ -348,9 +392,12 @@ private struct LoadedRecording: @unchecked Sendable {
 
     private func startProgressTimer() {
         guard progressTimer == nil else { return }
-        progressTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
+        let interval = sentencePlaybackMode == .continuous ? 0.15 : 0.05
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.refreshPlaybackPosition() }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        progressTimer = timer
     }
 
     private func stopProgressTimer() {
@@ -415,8 +462,7 @@ private struct LoadedRecording: @unchecked Sendable {
         }
         if playing { playing = false }
         if currentSegment != nil { currentSegment = nil }
-        repeatingSegment = nil
-        repeatPlays = 0
+        sentenceRepeat = nil
     }
 
     func saveListeningProgress() {
@@ -460,15 +506,13 @@ private struct LoadedRecording: @unchecked Sendable {
     func play(_ segment: Transcript.Segment) {
         guard let audio else { error = "请先导入对应的音频文件"; return }
         if currentSegment == segment.id && audio.isPlaying {
-            repeatingSegment = nil
             pausePlayback()
             return
         }
         audio.currentTime = segment.start
         audio.enableRate = true
         audio.rate = rate
-        repeatingSegment = repeatEnabled ? segment : nil
-        repeatPlays = repeatEnabled ? 1 : 0
+        startSentenceRepeat(selected: segment)
         if resumePlayback() { currentSegment = segment.id }
     }
 
@@ -520,9 +564,47 @@ private struct LoadedRecording: @unchecked Sendable {
         }
     }
 
+    private func startSentenceRepeat(selected: Transcript.Segment? = nil) {
+        sentenceRepeat = nil
+        guard sentencePlaybackMode != .continuous, let audio, let segments = transcript?.segments else { return }
+        let time = audio.currentTime
+        let playable = segments.indices.filter { min(segments[$0].end, audio.duration) > segments[$0].start }
+        let index: Int?
+        if let selected {
+            index = playable.first { segments[$0].id == selected.id && segments[$0].end == selected.end }
+        } else {
+            index = playable.last { segments[$0].start <= time && time < segments[$0].end }
+                ?? playable.first { segments[$0].start >= time }
+        }
+        if let index { sentenceRepeat = SentenceRepeatProgress(index: index) }
+    }
+
     private func refreshPlaybackPosition() {
         guard let audio else { return }
         let isPlaying = audio.isPlaying
+        let time = audio.currentTime
+        if var repeatProgress = sentenceRepeat, let segments = transcript?.segments,
+           segments.indices.contains(repeatProgress.index) {
+            let segment = segments[repeatProgress.index]
+            // AVAudioPlayer can reset to zero at EOF before the timer sees the boundary.
+            let reachedFileEnd = playing && !isPlaying && time == 0
+                && segment.end >= audio.duration - 0.05 * Double(rate)
+            if time >= min(segment.end, audio.duration) || reachedFileEnd {
+                let next = segments.indices.dropFirst(repeatProgress.index + 1)
+                    .first { min(segments[$0].end, audio.duration) > segments[$0].start }
+                if repeatProgress.finishPass(mode: sentencePlaybackMode, nextIndex: next) {
+                    let target = segments[repeatProgress.index]
+                    audio.currentTime = target.start
+                    if audio.isPlaying || audio.play() {
+                        sentenceRepeat = repeatProgress
+                        currentSegment = target.id
+                        updateNowPlayingInfo()
+                        return
+                    }
+                }
+                sentenceRepeat = nil
+            }
+        }
         if playing != isPlaying {
             playing = isPlaying
             updateNowPlayingInfo()
@@ -542,19 +624,7 @@ private struct LoadedRecording: @unchecked Sendable {
             saveListeningProgress()
         }
         guard let segments = transcript?.segments else { return }
-        let time = audio.currentTime
-        if let segment = repeatingSegment, time >= segment.end {
-            if repeatLimit == nil || repeatPlays < repeatLimit! {
-                repeatPlays += 1
-                audio.currentTime = segment.start
-                audio.rate = rate
-                _ = audio.play()
-                updateNowPlayingInfo()
-                return
-            }
-            repeatingSegment = nil
-        }
-        let id = segmentID(at: time, in: segments)
+        let id = sentenceRepeat.map { segments[$0.index].id } ?? segmentID(at: time, in: segments)
         if currentSegment != id {
             currentSegment = id
             updateNowPlayingInfo()
@@ -573,11 +643,20 @@ private struct LoadedRecording: @unchecked Sendable {
 
 struct ReaderView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var model = ReaderModel()
     @State private var selectedRecord: SavedRecord?
     @State private var showRecords = false
     @State private var drawerProgress: CGFloat = 0
+
+    private var pageBackground: Color {
+        colorScheme == .dark ? Color(white: 0.08) : .white
+    }
+
+    private var drawerBackground: Color {
+        Color(white: colorScheme == .dark ? 0.12 : 0.97)
+    }
 
     var body: some View {
         GeometryReader { geometry in
@@ -595,13 +674,13 @@ struct ReaderView: View {
                     setRecordsVisible(false)
                 }
                 .frame(width: width)
-                .background(Color(uiColor: .secondarySystemBackground).ignoresSafeArea(edges: .vertical))
+                .background(drawerBackground.ignoresSafeArea(edges: .vertical))
                 .allowsHitTesting(showRecords)
                 .accessibilityHidden(!showRecords)
                 .accessibilityAction(.escape) { setRecordsVisible(false) }
 
                 listeningHome
-                    .background(Color(uiColor: .systemBackground).ignoresSafeArea())
+                    .background(pageBackground.ignoresSafeArea())
                     .allowsHitTesting(drawerProgress == 0)
                     .accessibilityHidden(showRecords)
                     .overlay {
@@ -622,7 +701,7 @@ struct ReaderView: View {
                         if drawerProgress > 0 {
                             // Cast the shadow from the card shape, not the scrolling content.
                             pageShape
-                                .fill(Color(uiColor: .systemBackground))
+                                .fill(pageBackground)
                                 .shadow(color: .black.opacity(0.18 * Double(drawerProgress)),
                                         radius: 16, x: -7, y: 0)
                                 .ignoresSafeArea(edges: .vertical)
@@ -672,6 +751,8 @@ struct ReaderView: View {
             }
             .navigationTitle("听读")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(pageBackground, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button { setRecordsVisible(true) } label: {
@@ -867,11 +948,21 @@ private struct TranscriptReaderPage: View {
                     ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { v in Button("\(v, specifier: "%g")×") { model.rate = Float(v); model.setPlaybackRate(Float(v)) } }
                 } label: { Text("\(model.rate, specifier: "%g")×") }
                 Menu {
-                    Toggle("单句循环", isOn: $model.repeatEnabled)
-                    Divider()
-                    ForEach([1, 2, 3, 5], id: \.self) { count in Button("播放 \(count) 遍") { model.repeatLimit = count } }
-                    Button("无限循环") { model.repeatLimit = nil }
-                } label: { Image(systemName: model.repeatEnabled ? "repeat.1" : "repeat") }
+                    Picker("单句播放次数", selection: $model.sentencePlaybackMode) {
+                        ForEach(SentencePlaybackMode.allCases, id: \.self) { mode in
+                            Text(mode.label).tag(mode)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "repeat")
+                        Text(model.sentencePlaybackMode == .unlimited ? "∞" : String(model.sentencePlaybackMode.rawValue))
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                    }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("单句播放次数")
+                    .accessibilityValue(model.sentencePlaybackMode.label)
+                }
             }.padding(.horizontal).padding(.top, 8)
             if isLoading {
                 ProgressView("正在打开音频…")
