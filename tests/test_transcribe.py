@@ -6,6 +6,7 @@ from pathlib import Path
 from transcribe import (
     DialogueTurn,
     SpeakerSpan,
+    TranscriptChapter,
     TranscriptSegment,
     TranscriptWord,
     build_dialogue,
@@ -53,7 +54,30 @@ class TranscribeTests(unittest.TestCase):
                 (output_dir / "sample.json").read_text(encoding="utf-8")
             )
             self.assertEqual(payload["metadata"]["language"], "zh")
+            self.assertIsNone(payload["chapters"])
             self.assertEqual(len(payload["segments"]), 2)
+
+    def test_writes_optional_chapters(self):
+        segments = [TranscriptSegment(0.0, 8.0, "正文")]
+        chapters = [TranscriptChapter("开场", 0.0, 8.0)]
+
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            write_outputs(
+                segments,
+                {},
+                output_dir,
+                "sample",
+                chapters=chapters,
+            )
+
+            payload = json.loads(
+                (output_dir / "sample.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                payload["chapters"],
+                [{"title": "开场", "start": 0.0, "end": 8.0}],
+            )
 
     def test_builds_dialogue_by_speaker_turn(self):
         words = [

@@ -133,7 +133,7 @@ python transcribe.py "https://www.youtube.com/watch?v=Ts85OjXMtpc"
 - `.txt`：纯文字
 - `.srt`：常见字幕格式
 - `.vtt`：网页字幕格式
-- `.json`：包含时间段和识别信息的结构化结果
+- `.json`：包含时间段和识别信息的结构化结果；顶层 `chapters` 字段为可选章节列表，未分章时为 `null`
 
 使用 `--dialogue` 时，还会生成：
 

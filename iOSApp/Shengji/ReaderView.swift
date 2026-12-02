@@ -6,6 +6,12 @@ import UIKit
 import UniformTypeIdentifiers
 
 struct Transcript: Decodable {
+    struct Chapter: Decodable, Equatable {
+        let title: String
+        let start: Double
+        let end: Double
+    }
+
     struct Segment: Decodable, Identifiable {
         let start: Double
         let end: Double
@@ -29,6 +35,7 @@ struct Transcript: Decodable {
     }
     struct Metadata: Decodable { let duration_seconds: Double? }
     let metadata: Metadata?
+    let chapters: [Chapter]?
     let segments: [Segment]
 }
 
@@ -174,6 +181,7 @@ struct SentenceRepeatProgress {
     }
     @Published var error: String?
     @Published var currentSegment: Int?
+    @Published private(set) var currentChapter: Transcript.Chapter?
     @Published var playing = false
     @Published var rate: Float = 1
     @Published var sentencePlaybackMode: SentencePlaybackMode = .continuous {
@@ -380,6 +388,7 @@ struct SentenceRepeatProgress {
             recording.player.currentTime = position
             currentSegment = segmentID(at: position, in: recording.transcript.segments)
         }
+        updateCurrentChapter(at: recording.player.currentTime)
         startSentenceRepeat()
     }
 
@@ -462,6 +471,7 @@ struct SentenceRepeatProgress {
         }
         if playing { playing = false }
         if currentSegment != nil { currentSegment = nil }
+        if currentChapter != nil { currentChapter = nil }
         sentenceRepeat = nil
     }
 
@@ -510,10 +520,37 @@ struct SentenceRepeatProgress {
             return
         }
         audio.currentTime = segment.start
+        updateCurrentChapter(at: audio.currentTime)
         audio.enableRate = true
         audio.rate = rate
         startSentenceRepeat(selected: segment)
         if resumePlayback() { currentSegment = segment.id }
+    }
+
+    var playableChapters: [Transcript.Chapter] {
+        guard let audio else { return [] }
+        return (transcript?.chapters ?? []).filter {
+            $0.start >= 0 && $0.start < audio.duration && $0.end > $0.start
+        }.sorted { $0.start < $1.start }
+    }
+
+    @discardableResult
+    func jump(to chapter: Transcript.Chapter) -> Int? {
+        guard let audio, let segments = transcript?.segments else { return nil }
+        audio.currentTime = chapter.start
+        startSentenceRepeat()
+        updateCurrentChapter(at: chapter.start)
+        let target = segments.first { $0.start <= chapter.start && chapter.start < $0.end }
+            ?? segments.first { $0.start >= chapter.start }
+        currentSegment = target?.id
+        saveListeningProgress()
+        updateNowPlayingInfo()
+        return target?.id
+    }
+
+    private func updateCurrentChapter(at time: TimeInterval) {
+        let chapter = playableChapters.last { $0.start <= time && time < $0.end }
+        if currentChapter != chapter { currentChapter = chapter }
     }
 
     func togglePlayback() {
@@ -598,6 +635,7 @@ struct SentenceRepeatProgress {
                     if audio.isPlaying || audio.play() {
                         sentenceRepeat = repeatProgress
                         currentSegment = target.id
+                        updateCurrentChapter(at: target.start)
                         updateNowPlayingInfo()
                         return
                     }
@@ -620,6 +658,7 @@ struct SentenceRepeatProgress {
             stopProgressTimer()
             return
         }
+        updateCurrentChapter(at: time)
         if ProcessInfo.processInfo.systemUptime - lastProgressWrite >= 2 {
             saveListeningProgress()
         }
@@ -937,6 +976,7 @@ private struct TranscriptReaderPage: View {
     @State private var loadError: String?
     @State private var loadAttempt = 0
     @State private var activeTextSelection: UUID?
+    @State private var showChapters = false
 
     private var followedSegment: Int? {
         activeTextSelection == nil ? model.currentSegment : nil
@@ -981,6 +1021,25 @@ private struct TranscriptReaderPage: View {
                     Button("重试") { loadAttempt += 1 }
                 }
             } else if let transcript = model.transcript {
+                let chapters = model.playableChapters
+                if !chapters.isEmpty {
+                    Button { showChapters = true } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "list.bullet")
+                            Text(model.currentChapter?.title ?? "章节").lineLimit(1)
+                            Spacer(minLength: 0)
+                            Image(systemName: "chevron.down")
+                        }
+                        .font(.subheadline.weight(.medium))
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.horizontal)
+                    .accessibilityLabel("章节")
+                    .accessibilityValue(model.currentChapter?.title ?? "")
+                }
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(spacing: 6) {
@@ -1020,6 +1079,48 @@ private struct TranscriptReaderPage: View {
                     .onChange(of: followedSegment, initial: true) { _, id in
                         guard let id else { return }
                         withAnimation(.easeInOut(duration: 0.2)) { proxy.scrollTo(id, anchor: .center) }
+                    }
+                    .sheet(isPresented: $showChapters) {
+                        NavigationStack {
+                            List(chapters.indices, id: \.self) { index in
+                                let chapter = chapters[index]
+                                let selected = chapter == model.currentChapter
+                                Button {
+                                    activeTextSelection = nil
+                                    if let id = model.jump(to: chapter) {
+                                        withAnimation(.easeInOut(duration: 0.2)) {
+                                            proxy.scrollTo(id, anchor: .center)
+                                        }
+                                    }
+                                    showChapters = false
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        Text(chapter.title)
+                                            .foregroundStyle(selected ? Color.accentColor : Color.primary)
+                                        Spacer()
+                                        Text(playbackClock(chapter.start))
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                        if selected {
+                                            Image(systemName: "checkmark")
+                                                .foregroundStyle(Color.accentColor)
+                                                .accessibilityHidden(true)
+                                        }
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityAddTraits(selected ? .isSelected : [])
+                            }
+                            .navigationTitle("章节")
+                            .navigationBarTitleDisplayMode(.inline)
+                            .toolbar {
+                                ToolbarItem(placement: .confirmationAction) {
+                                    Button("完成") { showChapters = false }
+                                }
+                            }
+                        }
+                        .presentationDetents([.medium, .large])
                     }
                 }
             }

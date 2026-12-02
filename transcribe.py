@@ -29,6 +29,15 @@ class TranscriptWord:
 
 
 @dataclass(frozen=True)
+class TranscriptChapter:
+    """Optional chapter metadata; transcription does not generate it."""
+
+    title: str
+    start: float
+    end: float
+
+
+@dataclass(frozen=True)
 class SpeakerSpan:
     start: float
     end: float
@@ -310,6 +319,7 @@ def write_outputs(
     metadata: dict[str, object],
     output_dir: Path,
     stem: str,
+    chapters: Iterable[TranscriptChapter] | None = None,
 ) -> list[Path]:
     output_dir.mkdir(parents=True, exist_ok=True)
     items = list(segments)
@@ -334,7 +344,12 @@ def write_outputs(
     vtt_path.write_text("\n".join(vtt_parts), encoding="utf-8")
 
     json_path = output_dir / f"{stem}.json"
-    payload = {"metadata": metadata, "segments": [asdict(item) for item in items]}
+    chapter_items = None if chapters is None else [asdict(item) for item in chapters]
+    payload = {
+        "metadata": metadata,
+        "chapters": chapter_items,
+        "segments": [asdict(item) for item in items],
+    }
     json_path.write_text(
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
