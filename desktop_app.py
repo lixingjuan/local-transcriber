@@ -1215,6 +1215,7 @@ class MainWindow(QMainWindow):
 
         self.transcript_list = QListWidget()
         self.transcript_list.setObjectName("transcriptList")
+        self.transcript_list.setWordWrap(True)
         self.transcript_list.setSelectionMode(
             QListWidget.SelectionMode.SingleSelection
         )
@@ -2281,12 +2282,53 @@ class MainWindow(QMainWindow):
                     metadata = dict(payload["metadata"])
             except (OSError, json.JSONDecodeError):
                 pass
+            mobile_media_path = Path(media_path)
+            try:
+                mobile_media_path = self._sync_mobile_record(
+                    result_path, mobile_media_path
+                )
+                self.log_edit.appendPlainText(
+                    f"• 手机听读文件已同步到 iCloud Drive/声迹/{result_path.parent.name}"
+                )
+            except OSError as exc:
+                self.log_edit.appendPlainText(f"• iCloud 手机听读副本创建失败：{exc}")
             self._register_history_record(
                 result_path,
-                Path(media_path),
+                mobile_media_path,
                 transcript_items,
                 metadata,
             )
+
+    @staticmethod
+    def _sync_mobile_record(result_path: Path, media_path: Path) -> Path:
+        """Create a compact iCloud folder containing only JSON and source audio."""
+        cloud_root = Path.home() / "Library/Mobile Documents/com~apple~CloudDocs"
+        if not cloud_root.is_dir():
+            raise OSError("未找到已启用的 iCloud Drive 文件夹")
+        result_dir = cloud_root / "声迹" / result_path.parent.name
+        result_dir.mkdir(parents=True, exist_ok=True)
+        source = media_path.expanduser().resolve()
+        audio_target = result_dir / source.name
+        json_target = result_dir / "transcript.json"
+        import shutil
+
+        if not audio_target.exists() or source != audio_target.resolve():
+            shutil.move(source, audio_target)
+        if result_path.resolve() != json_target.resolve():
+            shutil.copy2(result_path, json_target)
+        try:
+            for json_file in (result_path, json_target):
+                payload = json.loads(json_file.read_text(encoding="utf-8"))
+                metadata = payload.get("metadata")
+                if isinstance(metadata, dict):
+                    metadata["source"] = str(audio_target.resolve())
+                    json_file.write_text(
+                        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                        encoding="utf-8",
+                    )
+        except (OSError, json.JSONDecodeError):
+            pass
+        return audio_target
 
     @Slot(str)
     def _on_failed(self, message: str) -> None:
@@ -2333,7 +2375,15 @@ class MainWindow(QMainWindow):
 
     def _restore_settings(self) -> None:
         default_output = Path(__file__).resolve().parent / "output"
-        output_dir = Path(str(self.settings.value("output_dir", default_output)))
+        stored_output = self.settings.value("output_dir")
+        old_cloud_outputs = {
+            Path.home() / "Library/Mobile Documents/com~apple~CloudDocs/声迹",
+            Path.home() / "Library/Mobile Documents/com~apple~CloudDocs/声迹测试",
+        }
+        if stored_output is None or Path(str(stored_output)).expanduser() in old_cloud_outputs:
+            output_dir = default_output
+        else:
+            output_dir = Path(str(stored_output))
         self.output_edit.setText(str(output_dir))
         self._update_output_summary(output_dir)
 
