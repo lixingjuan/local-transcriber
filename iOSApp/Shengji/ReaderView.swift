@@ -98,6 +98,8 @@ struct SavedRecord: Codable, Identifiable, Hashable {
                     try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
                     try AVAudioSession.sharedInstance().setActive(true)
                     audio = try AVAudioPlayer(contentsOf: localURL)
+                    audio?.enableRate = true
+                    audio?.rate = rate
                     audio?.prepareToPlay()
                     progressTimer?.invalidate()
                     progressTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
@@ -133,6 +135,8 @@ struct SavedRecord: Codable, Identifiable, Hashable {
             try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
             try AVAudioSession.sharedInstance().setActive(true)
             audio = try AVAudioPlayer(contentsOf: audioURL)
+            audio?.enableRate = true
+            audio?.rate = rate
             audio?.prepareToPlay()
             title = record.title
             currentSegment = nil
@@ -195,7 +199,10 @@ struct SavedRecord: Codable, Identifiable, Hashable {
     }
 
     func setPlaybackRate(_ newRate: Float) {
-        if let audio, audio.isPlaying { audio.rate = newRate }
+        if let audio {
+            audio.enableRate = true
+            audio.rate = newRate
+        }
     }
 
     private func refreshPlaybackPosition() {
