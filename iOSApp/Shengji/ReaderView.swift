@@ -231,6 +231,12 @@ struct SentenceRepeatProgress {
     private var importedAudio: (URL, String)?
     private var sentenceRepeat: SentenceRepeatProgress?
     private var cloudRefreshTask: Task<Void, Never>?
+
+    var audioDuration: TimeInterval? {
+        guard let duration = audio?.duration, duration.isFinite, duration > 0 else { return nil }
+        return duration
+    }
+
     private lazy var playbackEndObserver = PlaybackEndObserver { [weak self] identity in
         guard let self, let audio = self.audio,
               ObjectIdentifier(audio) == identity, !audio.isPlaying else { return }
@@ -1107,7 +1113,17 @@ private struct TranscriptReaderPage: View {
     var body: some View {
         VStack(spacing: 10) {
             HStack {
-                Text(record.title).font(.headline).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(record.title)
+                        .font(.headline)
+                        .lineLimit(2)
+                    if !isLoading, loadError == nil, let duration = model.audioDuration {
+                        Label("时长 \(playbackClock(duration))", systemImage: "clock")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 Button { model.togglePlayback() } label: { Image(systemName: model.playing ? "pause.fill" : "play.fill") }
                     .buttonStyle(.borderedProminent)
                     .disabled(isLoading || loadError != nil)
