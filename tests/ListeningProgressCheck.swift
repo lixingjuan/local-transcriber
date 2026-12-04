@@ -42,6 +42,23 @@ struct ListeningProgressCheck {
         library.save(for: next, position: 0)
         precondition(library.resumePosition(for: next) == 0)
         precondition(library.entry(for: next)?.completed == false)
-        print("Legacy migration, independent resume, completion, replay, and BBC ordering passed.")
+
+        let previous = library.entry(for: refreshed)!
+        let rewind = ListeningProgressLibrary.Entry(position: 15, completed: false,
+                                                    updatedAt: previous.updatedAt.addingTimeInterval(1))
+        library.mergeCloudEntries([refreshed.storageKey: rewind, next.storageKey: rewind])
+        precondition(library.resumePosition(for: refreshed) == 15)
+        precondition(library.resumePosition(for: next) == 0)
+        precondition(library.cloudEntries[next.storageKey] == nil)
+        precondition(library.mostRecentUnfinished(in: [refreshed, next]) == refreshed)
+        library.mergeCloudEntries([refreshed.storageKey: previous])
+        precondition(library.resumePosition(for: refreshed) == 15)
+        let finished = ListeningProgressLibrary.Entry(position: 360, completed: true,
+                                                       updatedAt: rewind.updatedAt.addingTimeInterval(1))
+        library.mergeCloudEntries([refreshed.storageKey: finished])
+        library = ListeningProgressLibrary(defaults: defaults)
+        precondition(library.entry(for: refreshed)?.completed == true)
+        precondition(library.resumePosition(for: refreshed) == nil)
+        print("Listening progress checks passed, including cloud rewind, completion, and local-only records.")
     }
 }

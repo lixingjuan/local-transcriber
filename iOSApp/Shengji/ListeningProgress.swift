@@ -98,6 +98,7 @@ struct ListeningProgressLibrary {
     private let defaults: UserDefaults
     private var entries: [String: Entry]
     private static let key = "listeningProgressByRecording"
+    private static let cloudPrefix = "icloud\u{0}"
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -107,7 +108,7 @@ struct ListeningProgressLibrary {
         } else if let data = defaults.data(forKey: "lastListeningProgress"),
                   let old = try? JSONDecoder().decode(LegacyProgress.self, from: data),
                   old.position.isFinite, old.position > 0 {
-            entries = [old.record.storageKey: Entry(position: old.position, completed: false)]
+            entries = [old.record.storageKey: Entry(position: old.position, completed: false, updatedAt: .distantPast)]
             persist()
         } else {
             entries = [:]
@@ -121,9 +122,30 @@ struct ListeningProgressLibrary {
         return entry.position
     }
 
-    var mostRecentUnfinishedIsInCloud: Bool {
-        entries.filter { !$0.value.completed }.max { $0.value.updatedAt < $1.value.updatedAt }?
-            .key.hasPrefix("icloud\u{0}") == true
+    var cloudEntries: [String: Entry] { entries.filter { $0.key.hasPrefix(Self.cloudPrefix) } }
+
+    static func mergeCloudEntries(_ incoming: [String: Entry], into current: inout [String: Entry]) {
+        for (key, entry) in incoming where key.hasPrefix(cloudPrefix) && entry.position.isFinite && entry.position >= 0 {
+            if let previous = current[key] {
+                if previous.updatedAt > entry.updatedAt { continue }
+                if previous.updatedAt == entry.updatedAt {
+                    if previous.completed != entry.completed {
+                        if previous.completed { continue }
+                    } else if previous.position >= entry.position {
+                        continue
+                    }
+                }
+            }
+            current[key] = entry
+        }
+    }
+
+    mutating func mergeCloudEntries(_ incoming: [String: Entry]) {
+        var merged = entries
+        Self.mergeCloudEntries(incoming, into: &merged)
+        guard merged != entries else { return }
+        entries = merged
+        persist()
     }
 
     func mostRecentUnfinished(in records: [SavedRecord]) -> SavedRecord? {
@@ -133,12 +155,14 @@ struct ListeningProgressLibrary {
         }.max { $0.1 < $1.1 }?.0
     }
 
-    mutating func save(for record: SavedRecord, position: TimeInterval, completed: Bool = false) {
-        guard position.isFinite, position >= 0 else { return }
+    @discardableResult
+    mutating func save(for record: SavedRecord, position: TimeInterval, completed: Bool = false) -> Bool {
+        guard position.isFinite, position >= 0 else { return false }
         if let previous = entry(for: record),
-           previous.position == position, previous.completed == completed { return }
+           previous.position == position, previous.completed == completed { return false }
         entries[record.storageKey] = Entry(position: position, completed: completed)
         persist()
+        return true
     }
 
     private func persist() {
@@ -147,3 +171,65 @@ struct ListeningProgressLibrary {
         }
     }
 }
+
+#if os(iOS)
+actor CloudListeningProgress {
+    static let shared = CloudListeningProgress()
+    private typealias Entries = [String: ListeningProgressLibrary.Entry]
+
+    // Each installation writes its own file so two devices can save independently.
+    func synchronize(bookmark: Data, deviceID: UUID, local: [String: ListeningProgressLibrary.Entry]) throws
+        -> [String: ListeningProgressLibrary.Entry] {
+        var stale = false
+        let root = try URL(resolvingBookmarkData: bookmark, options: .withoutUI, relativeTo: nil, bookmarkDataIsStale: &stale)
+        guard root.startAccessingSecurityScopedResource() else { throw CocoaError(.fileReadNoPermission) }
+        defer { root.stopAccessingSecurityScopedResource() }
+
+        let folder = root.appendingPathComponent("听读进度", isDirectory: true)
+        let files = FileManager.default
+        if !files.fileExists(atPath: folder.path) {
+            guard !local.isEmpty else { return [:] }
+            try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        let ownFile = folder.appendingPathComponent(deviceID.uuidString).appendingPathExtension("json")
+        var own: Entries = [:]
+        var merged: Entries = [:]
+        for url in try files.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
+            where url.pathExtension == "json" && UUID(uuidString: url.deletingPathExtension().lastPathComponent) != nil {
+            try Task.checkCancellation()
+            if url == ownFile {
+                own = try read(url)
+            } else if let entries = try? read(url) {
+                ListeningProgressLibrary.mergeCloudEntries(entries, into: &merged)
+            }
+        }
+        var updated = own
+        ListeningProgressLibrary.mergeCloudEntries(local, into: &updated)
+        if updated != own {
+            let data = try JSONEncoder().encode(updated)
+            var coordinationError: NSError?
+            var writeError: Error?
+            NSFileCoordinator().coordinate(writingItemAt: ownFile, options: .forReplacing, error: &coordinationError) { url in
+                do { try data.write(to: url, options: .atomic) }
+                catch { writeError = error }
+            }
+            if let error = coordinationError ?? writeError { throw error }
+        }
+        ListeningProgressLibrary.mergeCloudEntries(updated, into: &merged)
+        return merged
+    }
+
+    private func read(_ url: URL) throws -> Entries {
+        var data: Data?
+        var coordinationError: NSError?
+        var readError: Error?
+        NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { url in
+            do { data = try Data(contentsOf: url) }
+            catch { readError = error }
+        }
+        if let error = coordinationError ?? readError { throw error }
+        guard let data else { throw CocoaError(.fileReadUnknown) }
+        return try JSONDecoder().decode(Entries.self, from: data)
+    }
+}
+#endif

@@ -14,12 +14,11 @@ struct Transcript: Decodable {
         let end: Double
     }
 
-    struct Segment: Decodable, Identifiable {
+    struct Segment: Decodable {
         let start: Double
         let end: Double
         let text: String
         let translation: String?
-        var id: Int { Int(start * 1000) }
 
         private enum CodingKeys: String, CodingKey {
             case start, end, text, translation
@@ -237,6 +236,13 @@ struct SentenceRepeatProgress {
         return duration
     }
 
+    private let progressDeviceID: UUID = {
+        let key = "listeningProgressDeviceID"
+        if let value = UserDefaults.standard.string(forKey: key), let id = UUID(uuidString: value) { return id }
+        let id = UUID()
+        UserDefaults.standard.set(id.uuidString, forKey: key)
+        return id
+    }()
     private lazy var playbackEndObserver = PlaybackEndObserver { [weak self] identity in
         guard let self, let audio = self.audio,
               ObjectIdentifier(audio) == identity, !audio.isPlaying else { return }
@@ -253,12 +259,7 @@ struct SentenceRepeatProgress {
     }
 
     var waitingForCloudContinuation: Bool {
-        !finishedInitialCloudScan && listeningProgress.mostRecentUnfinishedIsInCloud
-            && UserDefaults.standard.data(forKey: "icloudFolderBookmark") != nil
-    }
-
-    func savedPosition(for record: SavedRecord) -> TimeInterval? {
-        listeningProgress.resumePosition(for: record)
+        !finishedInitialCloudScan && UserDefaults.standard.data(forKey: "icloudFolderBookmark") != nil
     }
 
     func progressLabel(for record: SavedRecord) -> String {
@@ -307,6 +308,8 @@ struct SentenceRepeatProgress {
                 if let bookmark = result.renewedBookmark {
                     UserDefaults.standard.set(bookmark, forKey: "icloudFolderBookmark")
                 }
+                await self?.synchronizeListeningProgress()
+                try Task.checkCancellation()
                 self?.cloudRecords = result.records
                 self?.cloudConnected = true
                 self?.refreshingCloudRecords = false
@@ -319,6 +322,35 @@ struct SentenceRepeatProgress {
                 self?.finishedInitialCloudScan = true
             }
         }
+    }
+
+    func synchronizeListeningProgress() async {
+        let defaults = UserDefaults.standard
+        guard let bookmark = defaults.data(forKey: "icloudFolderBookmark") else { return }
+        do {
+            let incoming = try await CloudListeningProgress.shared.synchronize(
+                bookmark: bookmark, deviceID: progressDeviceID, local: listeningProgress.cloudEntries
+            )
+            guard !Task.isCancelled, defaults.data(forKey: "icloudFolderBookmark") == bookmark else { return }
+            let previous = openRecord.flatMap { listeningProgress.entry(for: $0) }
+            listeningProgress.mergeCloudEntries(incoming)
+            if let record = openRecord, let audio, !audio.isPlaying, let transcript,
+               let entry = listeningProgress.entry(for: record), entry != previous {
+                let position = entry.completed || entry.position >= audio.duration ? 0 : entry.position
+                audio.currentTime = position
+                currentSegment = segmentIndex(at: position, in: transcript.segments)
+                updateCurrentChapter(at: position)
+                startSentenceRepeat()
+                updateNowPlayingInfo()
+            }
+        } catch {
+            if !Task.isCancelled { NSLog("Listening progress sync failed: %@", error.localizedDescription) }
+        }
+    }
+
+    private func publishListeningProgress(for record: SavedRecord) {
+        guard record.cloudFolder != nil else { return }
+        Task { await synchronizeListeningProgress() }
     }
 
     private nonisolated static func readCloudRecords(bookmark: Data) throws
@@ -374,7 +406,7 @@ struct SentenceRepeatProgress {
         }
     }
 
-    func open(_ record: SavedRecord, resumeFrom position: TimeInterval? = nil) async throws {
+    func open(_ record: SavedRecord) async throws {
         try Task.checkCancellation()
         stopPlayback()
         openRecord = nil
@@ -434,9 +466,9 @@ struct SentenceRepeatProgress {
         transcript = recording.transcript
         openRecord = record
         nowPlayingArtwork = recordingArtwork(for: record)
-        if let position, position < recording.player.duration {
+        if let position = listeningProgress.resumePosition(for: record), position < recording.player.duration {
             recording.player.currentTime = position
-            currentSegment = segmentID(at: position, in: recording.transcript.segments)
+            currentSegment = segmentIndex(at: position, in: recording.transcript.segments)
         }
         updateCurrentChapter(at: recording.player.currentTime)
         startSentenceRepeat()
@@ -499,7 +531,8 @@ struct SentenceRepeatProgress {
             info[MPMediaItemPropertyArtwork] = nowPlayingArtwork
         }
         if let segments = transcript?.segments,
-           let segment = segment(at: audio.currentTime, in: segments) {
+           let index = segmentIndex(at: audio.currentTime, in: segments) {
+            let segment = segments[index]
             let sentence = segment.text.split(whereSeparator: \.isNewline).joined(separator: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if !sentence.isEmpty {
@@ -527,12 +560,13 @@ struct SentenceRepeatProgress {
         sentenceRepeat = nil
     }
 
-    func saveListeningProgress(allowStart: Bool = false) {
-        guard hasStartedPlayback, let audio, let openRecord else { return }
+    func saveListeningProgress(allowStart: Bool = false, sync: Bool = true) {
+        guard let audio, let openRecord, hasStartedPlayback || allowStart else { return }
         let position = audio.currentTime
         guard position.isFinite, position < audio.duration, position > 0 || allowStart else { return }
         listeningProgress.save(for: openRecord, position: position)
         lastProgressWrite = ProcessInfo.processInfo.systemUptime
+        if sync { publishListeningProgress(for: openRecord) }
     }
 
     private nonisolated static func recordsDirectory() -> URL {
@@ -606,18 +640,19 @@ struct SentenceRepeatProgress {
         } catch { self.error = "保存记录失败：\(error.localizedDescription)" }
     }
 
-    func play(_ segment: Transcript.Segment) {
+    func playSegment(at index: Int) {
         guard let audio else { error = "请先导入对应的音频文件"; return }
-        if currentSegment == segment.id && audio.isPlaying {
+        guard let segments = transcript?.segments, segments.indices.contains(index) else { return }
+        if currentSegment == index && audio.isPlaying {
             pausePlayback()
             return
         }
-        audio.currentTime = segment.start
+        audio.currentTime = segments[index].start
         updateCurrentChapter(at: audio.currentTime)
         audio.enableRate = true
         audio.rate = rate
-        startSentenceRepeat(selected: segment)
-        if resumePlayback() { currentSegment = segment.id }
+        startSentenceRepeat(selected: index)
+        if resumePlayback() { currentSegment = index }
     }
 
     var playableChapters: [Transcript.Chapter] {
@@ -633,12 +668,11 @@ struct SentenceRepeatProgress {
         audio.currentTime = chapter.start
         startSentenceRepeat()
         updateCurrentChapter(at: chapter.start)
-        let target = segments.first { $0.start <= chapter.start && chapter.start < $0.end }
-            ?? segments.first { $0.start >= chapter.start }
-        currentSegment = target?.id
-        saveListeningProgress()
+        let target = segmentIndex(at: chapter.start, in: segments)
+        currentSegment = target
+        saveListeningProgress(allowStart: true)
         updateNowPlayingInfo()
-        return target?.id
+        return target
     }
 
     private func updateCurrentChapter(at time: TimeInterval) {
@@ -694,14 +728,14 @@ struct SentenceRepeatProgress {
         }
     }
 
-    private func startSentenceRepeat(selected: Transcript.Segment? = nil) {
+    private func startSentenceRepeat(selected: Int? = nil) {
         sentenceRepeat = nil
         guard sentencePlaybackMode != .continuous, let audio, let segments = transcript?.segments else { return }
         let time = audio.currentTime
         let playable = segments.indices.filter { min(segments[$0].end, audio.duration) > segments[$0].start }
         let index: Int?
         if let selected {
-            index = playable.first { segments[$0].id == selected.id && segments[$0].end == selected.end }
+            index = playable.contains(selected) ? selected : nil
         } else {
             index = playable.last { segments[$0].start <= time && time < segments[$0].end }
                 ?? playable.first { segments[$0].start >= time }
@@ -726,7 +760,7 @@ struct SentenceRepeatProgress {
                         sentenceRepeat = repeatProgress
                         if !playing { playing = true }
                         startProgressTimer()
-                        currentSegment = target.id
+                        currentSegment = repeatProgress.index
                         updateCurrentChapter(at: target.start)
                         updateNowPlayingInfo()
                         return
@@ -742,6 +776,7 @@ struct SentenceRepeatProgress {
         guard isPlaying else {
             if reachedFileEnd, let openRecord {
                 listeningProgress.save(for: openRecord, position: audio.duration, completed: true)
+                publishListeningProgress(for: openRecord)
                 audio.currentTime = 0
                 startSentenceRepeat()
                 updateNowPlayingInfo()
@@ -753,23 +788,20 @@ struct SentenceRepeatProgress {
         }
         updateCurrentChapter(at: time)
         if ProcessInfo.processInfo.systemUptime - lastProgressWrite >= 2 {
-            saveListeningProgress()
+            saveListeningProgress(sync: false)
         }
         guard let segments = transcript?.segments else { return }
-        let id = sentenceRepeat.map { segments[$0.index].id } ?? segmentID(at: time, in: segments)
-        if currentSegment != id {
-            currentSegment = id
+        let index = sentenceRepeat?.index ?? segmentIndex(at: time, in: segments)
+        if currentSegment != index {
+            currentSegment = index
             updateNowPlayingInfo()
         }
     }
 
-    private func segmentID(at time: TimeInterval, in segments: [Transcript.Segment]) -> Int? {
-        segment(at: time, in: segments)?.id
-    }
-
-    private func segment(at time: TimeInterval, in segments: [Transcript.Segment]) -> Transcript.Segment? {
-        segments.last(where: { $0.start <= time && time < $0.end })
-            ?? segments.last(where: { $0.start <= time })
+    private func segmentIndex(at time: TimeInterval, in segments: [Transcript.Segment]) -> Int? {
+        segments.indices.last { segments[$0].start <= time && time < segments[$0].end }
+            ?? segments.indices.first { segments[$0].start >= time }
+            ?? segments.indices.last
     }
 }
 
@@ -856,6 +888,14 @@ struct ReaderView: View {
             .coordinateSpace(name: "readerDrawer")
         }
         .task { model.refreshCloudRecords() }
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
+            while !Task.isCancelled {
+                if !model.waitingForCloudContinuation { await model.synchronizeListeningProgress() }
+                do { try await Task.sleep(for: .seconds(15)) }
+                catch { return }
+            }
+        }
         .onChange(of: model.continuationRecord, initial: true) { _, record in
             if selectedRecord == nil { selectedRecord = record }
         }
@@ -1102,12 +1142,18 @@ private struct TranscriptReaderPage: View {
     @State private var isLoading = true
     @State private var loadError: String?
     @State private var loadAttempt = 0
-    @State private var activeTextSelection: UUID?
+    @State private var activeTextSelection: SelectableTranscriptText.Coordinator?
+    @State private var selectionScroll: SelectableTranscriptText.Coordinator?
+    @State private var segmentAtSelectionEnd: Int?
     @State private var showChapters = false
     @State private var showWorksheet = false
+    @State private var transcriptLaidOut = false
+    @State private var pendingChapter: Transcript.Chapter?
 
     private var followedSegment: Int? {
-        activeTextSelection == nil ? model.currentSegment : nil
+        guard transcriptLaidOut, activeTextSelection == nil, selectionScroll == nil,
+              !showChapters, pendingChapter == nil, model.currentSegment != segmentAtSelectionEnd else { return nil }
+        return model.currentSegment
     }
 
     var body: some View {
@@ -1212,12 +1258,12 @@ private struct TranscriptReaderPage: View {
                             ForEach(transcript.segments.indices, id: \.self) { index in
                                 let segment = transcript.segments[index]
                                 VStack(alignment: .leading, spacing: 6) {
-                                    selectableText(segment.text, in: segment)
+                                    selectableText(segment.text, at: index)
                                     if let translation = segment.translation ?? model.cachedTranslations[index] {
-                                        selectableText(translation, in: segment, isTranslation: true)
+                                        selectableText(translation, at: index, isTranslation: true)
                                     }
                                     Button {
-                                        model.play(segment)
+                                        tapSegment(at: index)
                                     } label: {
                                         HStack {
                                             Text(playbackClock(segment.start))
@@ -1234,31 +1280,43 @@ private struct TranscriptReaderPage: View {
                                 .padding(12)
                                 .background {
                                     RoundedRectangle(cornerRadius: 10)
-                                        .fill(model.currentSegment == segment.id ? Color.blue.opacity(0.14) : Color.clear)
+                                        .fill(model.currentSegment == index ? Color.blue.opacity(0.14) : Color.clear)
                                         .contentShape(Rectangle())
-                                        .onTapGesture { model.play(segment) }
+                                        .onTapGesture { tapSegment(at: index) }
                                         .accessibilityHidden(true)
                                 }
-                                .id(segment.id)
                             }
-                        }.padding(.horizontal, 12)
+                        }
+                        .padding(.horizontal, 12)
                     }
-                    .onChange(of: followedSegment, initial: true) { _, id in
-                        guard let id else { return }
-                        withAnimation(.easeInOut(duration: 0.2)) { proxy.scrollTo(id, anchor: .center) }
+                    .onGeometryChange(for: Bool.self) { geometry in
+                        geometry.size.height > 0
+                    } action: { ready in
+                        transcriptLaidOut = ready
                     }
-                    .sheet(isPresented: $showChapters) {
+                    .onChange(of: model.currentSegment) { _, index in
+                        if index != segmentAtSelectionEnd { segmentAtSelectionEnd = nil }
+                    }
+                    .task(id: followedSegment) {
+                        guard let index = followedSegment else { return }
+                        await Task.yield()
+                        guard !Task.isCancelled else { return }
+                        withAnimation(.easeInOut(duration: 0.2)) { proxy.scrollTo(index, anchor: .center) }
+                    }
+                    .sheet(isPresented: $showChapters, onDismiss: {
+                        guard let chapter = pendingChapter else { return }
+                        pendingChapter = nil
+                        activeTextSelection?.dismissSelection()
+                        if let index = model.jump(to: chapter) {
+                            withAnimation(.easeInOut(duration: 0.2)) { proxy.scrollTo(index, anchor: .center) }
+                        }
+                    }) {
                         NavigationStack {
                             List(chapters.indices, id: \.self) { index in
                                 let chapter = chapters[index]
                                 let selected = chapter == model.currentChapter
                                 Button {
-                                    activeTextSelection = nil
-                                    if let id = model.jump(to: chapter) {
-                                        withAnimation(.easeInOut(duration: 0.2)) {
-                                            proxy.scrollTo(id, anchor: .center)
-                                        }
-                                    }
+                                    pendingChapter = chapter
                                     showChapters = false
                                 } label: {
                                     HStack(spacing: 12) {
@@ -1296,7 +1354,7 @@ private struct TranscriptReaderPage: View {
             isLoading = true
             loadError = nil
             do {
-                try await model.open(record, resumeFrom: model.savedPosition(for: record))
+                try await model.open(record)
             } catch {
                 guard !Task.isCancelled else { return }
                 loadError = error.localizedDescription
@@ -1305,20 +1363,38 @@ private struct TranscriptReaderPage: View {
         }
     }
 
-    private func selectableText(_ text: String, in segment: Transcript.Segment, isTranslation: Bool = false) -> some View {
+    private func selectableText(_ text: String, at index: Int, isTranslation: Bool = false) -> some View {
         SelectableTranscriptText(
             text: text,
             style: isTranslation ? .subheadline : .body,
             color: isTranslation ? .secondaryLabel : .label,
-            play: { model.play(segment) },
-            selectionChanged: { id, isSelected in
+            play: { tapSegment(at: index) },
+            selectionChanged: { coordinator, isSelected in
                 if isSelected {
-                    activeTextSelection = id
-                } else if activeTextSelection == id {
+                    activeTextSelection = coordinator
+                } else if activeTextSelection === coordinator {
+                    segmentAtSelectionEnd = model.currentSegment
                     activeTextSelection = nil
+                }
+            },
+            selectionScrollChanged: { coordinator, scrolling in
+                if scrolling {
+                    selectionScroll = coordinator
+                } else if selectionScroll === coordinator {
+                    segmentAtSelectionEnd = model.currentSegment
+                    selectionScroll = nil
                 }
             }
         )
+    }
+
+    private func tapSegment(at index: Int) {
+        if let activeTextSelection {
+            activeTextSelection.dismissSelection()
+            return
+        }
+        segmentAtSelectionEnd = nil
+        model.playSegment(at: index)
     }
 }
 
@@ -1414,10 +1490,11 @@ private struct SelectableTranscriptText: UIViewRepresentable {
     let style: UIFont.TextStyle
     let color: UIColor
     let play: () -> Void
-    let selectionChanged: (UUID, Bool) -> Void
+    let selectionChanged: (Coordinator, Bool) -> Void
+    let selectionScrollChanged: (Coordinator, Bool) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(play: play, selectionChanged: selectionChanged)
+        Coordinator(play: play, selectionChanged: selectionChanged, selectionScrollChanged: selectionScrollChanged)
     }
 
     func makeUIView(context: Context) -> UITextView {
@@ -1433,6 +1510,7 @@ private struct SelectableTranscriptText: UIViewRepresentable {
         view.textColor = color
         view.text = text
         view.delegate = context.coordinator
+        context.coordinator.textView = view
 
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.playTapped))
         tap.delegate = context.coordinator
@@ -1444,6 +1522,7 @@ private struct SelectableTranscriptText: UIViewRepresentable {
     func updateUIView(_ view: UITextView, context: Context) {
         context.coordinator.play = play
         context.coordinator.selectionChanged = selectionChanged
+        context.coordinator.selectionScrollChanged = selectionScrollChanged
         if view.text != text { view.text = text }
     }
 
@@ -1462,31 +1541,75 @@ private struct SelectableTranscriptText: UIViewRepresentable {
     }
 
     final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate {
-        private let id = UUID()
+        weak var textView: UITextView?
+        private weak var scrollPan: UIPanGestureRecognizer?
+        private var scrolling = false
         private(set) var isSelected = false
         var play: () -> Void
-        var selectionChanged: (UUID, Bool) -> Void
+        var selectionChanged: (Coordinator, Bool) -> Void
+        var selectionScrollChanged: (Coordinator, Bool) -> Void
 
-        init(play: @escaping () -> Void, selectionChanged: @escaping (UUID, Bool) -> Void) {
+        init(play: @escaping () -> Void, selectionChanged: @escaping (Coordinator, Bool) -> Void,
+             selectionScrollChanged: @escaping (Coordinator, Bool) -> Void) {
             self.play = play
             self.selectionChanged = selectionChanged
+            self.selectionScrollChanged = selectionScrollChanged
         }
 
         func textViewDidChangeSelection(_ textView: UITextView) {
             let selected = textView.selectedRange.length > 0
-            guard isSelected != selected else { return }
-            isSelected = selected
-            selectionChanged(id, selected)
+            if !selected {
+                clearSelection()
+            } else if !isSelected {
+                isSelected = true
+                if scrollPan == nil {
+                    var ancestor = textView.superview
+                    while let view = ancestor, !(view is UIScrollView) { ancestor = view.superview }
+                    let pan = (ancestor as? UIScrollView)?.panGestureRecognizer
+                    pan?.addTarget(self, action: #selector(scrollPanned(_:)))
+                    scrollPan = pan
+                }
+                selectionChanged(self, true)
+            }
         }
 
         func textViewDidEndEditing(_ textView: UITextView) {
             clearSelection()
         }
 
+        func dismissSelection() {
+            textView?.selectedTextRange = nil
+            textView?.resignFirstResponder()
+            clearSelection()
+        }
+
         func clearSelection() {
             guard isSelected else { return }
             isSelected = false
-            selectionChanged(id, false)
+            if !scrolling { stopObservingScroll() }
+            selectionChanged(self, false)
+        }
+
+        private func stopObservingScroll() {
+            scrollPan?.removeTarget(self, action: #selector(scrollPanned(_:)))
+            scrollPan = nil
+        }
+
+        @objc private func scrollPanned(_ pan: UIPanGestureRecognizer) {
+            switch pan.state {
+            case .began where isSelected:
+                // Only the transcript's own pan cancels selection. The text handles use UIKit's gestures.
+                scrolling = true
+                selectionScrollChanged(self, true)
+                dismissSelection()
+            case .ended, .cancelled, .failed:
+                guard scrolling else { return }
+                scrolling = false
+                selectionScrollChanged(self, false)
+                if !isSelected { stopObservingScroll() }
+            default:
+                break
+            }
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
