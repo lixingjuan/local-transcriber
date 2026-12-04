@@ -1,7 +1,7 @@
 """BBC Learning English episode discovery and audio import."""
 
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime
+from datetime import date, datetime
 from html.parser import HTMLParser
 from pathlib import Path
 import re
@@ -78,6 +78,15 @@ def catalogue_programme(url: str) -> BBCProgramme | None:
                  if path == f"/learningenglish/features/{programme.slug}"), None)
 
 
+def episode_date(identity: str) -> date | None:
+    if len(identity) != 6 or not identity.isascii() or not identity.isdecimal():
+        return None
+    try:
+        return datetime.strptime(identity, "%y%m%d").date()
+    except ValueError:
+        return None
+
+
 @dataclass(frozen=True)
 class Episode:
     id: str
@@ -90,10 +99,8 @@ class Episode:
 
     @property
     def date_label(self) -> str:
-        try:
-            return datetime.strptime(self.id, "%y%m%d").date().isoformat()
-        except ValueError:
-            return self.id
+        published = episode_date(self.id)
+        return published.isoformat() if published is not None else self.id
 
     @property
     def programme(self) -> BBCProgramme:

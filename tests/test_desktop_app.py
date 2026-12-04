@@ -11,7 +11,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QCoreApplication, QEvent, Qt
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QPushButton
+from PySide6.QtWidgets import QApplication, QFrame, QLabel, QMessageBox, QPushButton, QStyle, QStyleOptionComboBox
 
 from bbc_learning import REAL_EASY_ENGLISH, Episode
 from desktop_app import (
@@ -20,7 +20,7 @@ from desktop_app import (
     BbcCatalogDialog,
     DESKTOP_LANGUAGE,
     ElidedLabel,
-    HistoryDialog,
+    HistoryLibrary,
     INTERNAL_APP_NAME,
     LinkImportDialog,
     MainWindow,
@@ -78,8 +78,6 @@ class DesktopAppTests(unittest.TestCase):
                 patch("desktop_app.CLOUD_RECORDINGS_DIR", cloud / "转写资料"),
             ):
                 worker.run()
-                self.assertEqual(window.reader_title.fullText(), episode.title)
-                self.assertEqual(window.bbc_resource_buttons["worksheet_url"].property("bbcUrl"), worksheet)
                 mobile = cloud / "转写资料" / episode.folder
                 payload = json.loads((mobile / "transcript.json").read_text(encoding="utf-8"))
                 self.assertEqual(payload["metadata"]["bbc_episode"]["worksheet_url"], worksheet)
@@ -88,6 +86,10 @@ class DesktopAppTests(unittest.TestCase):
                 self.assertEqual((mobile / "audio.mp3").read_bytes(), source.read_bytes())
                 window._select_bbc_episode(url + "?from=share")
                 self.assertIs(window.page_stack.currentWidget(), window.reader_page)
+                self.assertEqual(window.reader_title.fullText(), episode.title)
+                self.assertEqual(window.bbc_resource_buttons["worksheet_url"].property("bbcUrl"), worksheet)
+                self.assertTrue(window.bbc_resource_buttons["worksheet_url"].isVisibleTo(window))
+                self.assertTrue(window.bbc_resource_buttons["video_url"].isHidden())
                 self.assertEqual(len(window.history_store.list_records()), 1)
 
     def test_bbc_catalog_keeps_multiple_selections_and_counts_only_new_episodes(self):
@@ -138,7 +140,7 @@ class DesktopAppTests(unittest.TestCase):
             ):
                 inserted[title] = store.upsert(title=title, result_path=root / folder / "transcript.json",
                                                media_path=root / folder / "audio.mp3")
-            dialog = HistoryDialog(store.list_records())
+            dialog = HistoryLibrary(store.list_records())
             self.addCleanup(dialog.close)
             rows = [dialog.record_list.item(i) for i in range(dialog.record_list.count())]
             self.assertEqual([row.text().splitlines()[0] for row in rows], [
@@ -146,10 +148,55 @@ class DesktopAppTests(unittest.TestCase):
                 "Embarrassment", "其他转写", "Interview",
             ])
             self.assertFalse(rows[0].flags() & Qt.ItemFlag.ItemIsSelectable)
+            self.assertTrue(rows[3].text().splitlines()[1].startswith("2026-11-27"))
+            self.assertTrue(rows[4].text().splitlines()[1].startswith("2026-11-20"))
             self.assertEqual(dialog._current_record_id(), inserted["Gen Z"].id)
             dialog.record_list.setCurrentItem(rows[3])
             dialog.set_records(store.list_records())
             self.assertEqual(dialog._current_record_id(), inserted["Tea"].id)
+
+    def test_local_history_order_and_dates_stay_stable_when_reopened(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = HistoryStore(root / "history.json")
+            media = root / "audio.mp3"
+            media.touch()
+            result_paths = [root / "old.json", root / "new.json"]
+            for path in result_paths:
+                path.write_text(json.dumps({
+                    "metadata": {"source": str(media)},
+                    "segments": [{"start": 0, "end": 1, "text": "Hello"}],
+                }), encoding="utf-8")
+            with patch("history_store._now", side_effect=["2026-11-28T10:00:00", "2026-12-02T10:00:00"]):
+                older = store.upsert(title="Older", result_path=result_paths[0], media_path=media)
+                newer = store.upsert(title="Newer", result_path=result_paths[1], media_path=media)
+            window = MainWindow(store)
+            self.addCleanup(window.close)
+
+            def listed_records():
+                titles_and_dates = []
+                for index in range(window.library.record_list.count()):
+                    title, details = window.library.record_list.item(index).text().splitlines()
+                    titles_and_dates.append((title, details.split("  ·  ", 1)[0]))
+                return titles_and_dates
+
+            expected = [("Newer", "2026-12-02"), ("Older", "2026-11-28")]
+            self.assertEqual(listed_records(), expected)
+            with patch("history_store._now", return_value="2026-12-04T10:00:00"):
+                window._open_history_record(older.id)
+            self.assertEqual(store.list_records()[0].id, older.id)
+            self.assertEqual(listed_records(), expected)
+
+            moved = root / "moved.json"
+            result_paths[0].rename(moved)
+            window._open_history_record(newer.id)
+            with (
+                patch("history_store._now", return_value="2026-12-05T10:00:00"),
+                patch("desktop_app.QFileDialog.getOpenFileName", return_value=(str(moved), "")),
+            ):
+                window._open_history_record(older.id)
+            self.assertEqual(store.get(older.id).result_path, str(moved.resolve()))
+            self.assertEqual(listed_records(), expected)
 
     def test_bbc_batch_skips_imported_and_continues_after_episode_failure(self):
         base = "https://www.bbc.co.uk/learningenglish/english/features/6-minute-english_2026/ep-"
@@ -180,20 +227,19 @@ class DesktopAppTests(unittest.TestCase):
                 patch("desktop_app.CLOUD_ROOT", root / "cloud"),
                 patch("desktop_app.CLOUD_RECORDINGS_DIR", root / "cloud" / "转写资料"),
                 patch("desktop_app.RECORDINGS_DIR", root / "output"),
-                patch.object(QMessageBox, "information") as summary,
             ):
                 window._prepare_bbc_selection(episodes)
                 self.assertEqual(window.start_button.text(), "导入 2 期")
                 window.start_transcription()
                 for _ in range(100):
-                    if summary.called:
+                    if window._bbc_batch is None:
                         break
                     QTest.qWait(20)
                 self.assertIsNone(window.thread)
                 self.assertCountEqual([call.args[0] for call in resolve.call_args_list], [e.url for e in episodes[1:]])
                 self.assertEqual([record.title for record in window.history_store.list_records()], ["261112"])
-                self.assertIn("1 / 2", summary.call_args.args[2])
-                self.assertIn("261119：音频暂不可用", summary.call_args.args[2])
+                self.assertIn("1 / 2", window.execution_description.text())
+                self.assertIn("261119：音频暂不可用", window.log_edit.toPlainText())
 
     def test_bbc_batch_overlaps_downloads_with_ordered_transcription_and_reuses_model(self):
         base = "https://www.bbc.co.uk/learningenglish/english/features/6-minute-english_2026/ep-"
@@ -233,19 +279,18 @@ class DesktopAppTests(unittest.TestCase):
                 patch("desktop_app.download_episode_audio", side_effect=download),
                 patch("desktop_app.load_whisper_model", return_value=object()) as load,
                 patch("desktop_app.transcribe", side_effect=transcribe_episode),
-                patch.object(QMessageBox, "information") as summary,
             ):
                 window._prepare_bbc_selection(episodes)
                 window.start_transcription()
                 for _ in range(300):
-                    if summary.called:
+                    if window._bbc_batch is None:
                         break
                     QTest.qWait(20)
                 self.assertIsNone(window.thread)
                 self.assertEqual(transcribed, [episode.id for episode in episodes])
                 load.assert_called_once()
                 self.assertEqual(models, [load.return_value] * len(episodes))
-                self.assertIn("3 / 3", summary.call_args.args[2])
+                self.assertIn("3 / 3", window.execution_description.text())
 
     def test_bbc_programmes_can_import_the_same_date_without_overwriting(self):
         base = "https://www.bbc.co.uk/learningenglish/english/features/"
@@ -292,13 +337,90 @@ class DesktopAppTests(unittest.TestCase):
         with (
             patch.object(window, "_bbc_result", return_value=None),
             patch.object(window, "start_transcription") as start,
-            patch.object(QMessageBox, "information") as summary,
         ):
             window._prepare_bbc_selection(episodes)
             window._finish_bbc_batch_episode("cancelled")
         start.assert_not_called()
         self.assertIsNone(window._bbc_batch)
-        self.assertIn("已停止", summary.call_args.args[1])
+        self.assertIn("已停止", window.execution_title.text())
+
+    def test_bbc_batch_keeps_player_and_library_open_during_download_and_completion(self):
+        base = "https://www.bbc.co.uk/learningenglish/english/features/6-minute-english_2026/ep-"
+        episodes = [Episode(code, code, base + code) for code in ("261126", "261119")]
+        download_started = Event()
+        release_download = Event()
+        self.addCleanup(release_download.set)
+
+        def download(episode, directory, cancelled):
+            download_started.set()
+            release_download.wait(3)
+            return audio
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            audio = root / "import.mp3"
+            audio.touch()
+            store = HistoryStore(root / "history.json")
+            saved = []
+            for name in ("正在听", "先看稿"):
+                media = root / f"{name}.mp3"
+                media.touch()
+                result = root / f"{name}.json"
+                result.write_text(json.dumps({
+                    "metadata": {"source": str(media)},
+                    "segments": [{"start": 0, "end": 3, "text": name}],
+                }), encoding="utf-8")
+                saved.append(store.upsert(title=name, result_path=result, media_path=media))
+            window = MainWindow(store)
+            self.addCleanup(window.close)
+            window.output_edit.setText(str(root / "output"))
+            window._open_history_record(saved[0].id)
+            with (
+                patch.object(window.settings, "setValue"),
+                patch.object(window, "_bbc_result", return_value=None),
+                patch.object(window, "_sync_bbc_record_in_reader"),
+                patch.object(window.media_player, "stop", wraps=window.media_player.stop) as stop,
+                patch.object(window.media_player, "pause", wraps=window.media_player.pause) as pause,
+                patch("desktop_app.resolve_episode", side_effect=lambda url, episode: episode),
+                patch("desktop_app.download_episode_audio", side_effect=download),
+                patch("desktop_app.transcribe", return_value=([TranscriptSegment(0, 1, "Imported")], [], {})),
+            ):
+                window._prepare_bbc_selection(episodes)
+                window.start_button.click()
+                try:
+                    self.assertTrue(download_started.wait(2))
+                    self.assertTrue(window.execution_page.isHidden())
+                    window.library.search.setText(saved[1].title)
+                    window.library.record_list.itemClicked.emit(window.library.record_list.currentItem())
+                    self.assertEqual(window.reader_title.fullText(), saved[1].title)
+                    self.assertEqual(window.media_player.source().toLocalFile(), saved[0].media_path)
+                    window.task_button.click()
+                    self.assertFalse(window.execution_page.isHidden())
+                    window.task_button.click()
+                finally:
+                    release_download.set()
+                    for _ in range(150):
+                        if window.thread is None:
+                            break
+                        QTest.qWait(20)
+                self.assertIsNone(window.thread)
+                self.assertIs(window.page_stack.currentWidget(), window.reader_page)
+                self.assertTrue(window.execution_page.isHidden())
+                self.assertEqual(window.reader_title.fullText(), saved[1].title)
+                self.assertEqual(window.media_player.source().toLocalFile(), saved[0].media_path)
+                self.assertEqual(window._transcript_items[0]["text"], saved[0].title)
+                self.assertEqual(window.source_edit.text(), episodes[1].url)
+                self.assertIn("2/2", window.task_button.text())
+                stop.assert_not_called()
+                pause.assert_not_called()
+                window.library.search.clear()
+                listed = [
+                    window.library.record_list.item(row).text()
+                    for row in range(window.library.record_list.count())
+                ]
+                self.assertTrue(all(any(text.startswith(e.id + "\n") for text in listed) for e in episodes))
+                window.reader_play_button.click()
+                self.assertEqual(window.media_player.source().toLocalFile(), saved[1].media_path)
 
     def test_bbc_batch_stop_cancels_queued_download_and_signals_active_downloads(self):
         base = "https://www.bbc.co.uk/learningenglish/english/features/6-minute-english_2026/ep-"
@@ -375,22 +497,23 @@ class DesktopAppTests(unittest.TestCase):
         self.assertEqual(label.fullText(), title)
         self.assertEqual(label.toolTip(), title)
 
-    def test_initial_state_only_shows_import_page(self):
+    def test_initial_state_shows_library_and_keeps_tasks_closed(self):
         window = MainWindow()
 
-        self.assertIs(window.page_stack.currentWidget(), window.initial_page)
+        self.assertIs(window.page_stack.currentWidget(), window.reader_page)
+        self.assertTrue(window.execution_page.isHidden())
         self.assertFalse(window.workspace_page.isVisibleTo(window))
         self.assertEqual(window.initial_content.width(), 760)
         self.assertEqual(window.drop_area.height(), 244)
-        self.assertEqual(window.history_button.text(), "查看记录")
+        self.assertEqual(window.library_toggle.text(), "收起记录")
         self.assertEqual(window.open_result_button.text(), "导入 JSON")
-        self.assertEqual(window.history_button.objectName(), "homeHistoryButton")
         self.assertEqual(window.open_result_button.objectName(), "linkButton")
         self.assertFalse(window.home_brand_icon.pixmap().isNull())
 
     def test_home_content_stays_readable_in_wide_window_without_animation(self):
         window = MainWindow()
         window.resize(1800, 900)
+        window._show_new_transcription()
         window.show()
         self.app.processEvents()
 
@@ -403,6 +526,7 @@ class DesktopAppTests(unittest.TestCase):
 
     def test_home_import_actions_do_not_overlap(self):
         window = MainWindow()
+        window._show_new_transcription()
         window.show()
         self.app.processEvents()
 
@@ -418,6 +542,7 @@ class DesktopAppTests(unittest.TestCase):
 
     def test_home_privacy_note_stays_compact(self):
         window = MainWindow()
+        window._show_new_transcription()
         window.show()
         self.app.processEvents()
 
@@ -456,8 +581,9 @@ class DesktopAppTests(unittest.TestCase):
             self.assertIs(window.page_stack.currentWidget(), window.reader_page)
             self.assertEqual(window.transcript_list.count(), 1)
             self.assertEqual(window.reader_title.text(), "meeting")
-            self.assertEqual(window.last_output_dir, folder.resolve())
-            self.assertEqual(window.source_edit.text(), str(media_path.resolve()))
+            self.assertEqual(window._reader_output_dir, folder.resolve())
+            self.assertEqual(window.source_edit.text(), "")
+            self.assertEqual(window.media_player.source().toLocalFile(), str(media_path.resolve()))
             records = history_store.list_records()
             self.assertEqual(len(records), 1)
             self.assertEqual(records[0].title, "meeting")
@@ -526,14 +652,12 @@ class DesktopAppTests(unittest.TestCase):
                 segment_count=1,
             )
             window = MainWindow(history_store)
-            dialog = HistoryDialog(history_store.list_records(), window)
-
-            window._open_history_record(record.id, dialog)
+            window.library.record_list.itemClicked.emit(window.library.record_list.currentItem())
 
             self.assertIs(window.page_stack.currentWidget(), window.reader_page)
             self.assertEqual(window.transcript_list.count(), 1)
             self.assertEqual(window.reader_title.text(), "Lesson")
-            self.assertEqual(dialog.result(), dialog.DialogCode.Accepted)
+            self.assertEqual(window.library._current_record_id(), record.id)
 
     def test_dialogue_result_includes_speaker_name(self):
         items, source = MainWindow._parse_transcript_payload(
@@ -628,37 +752,40 @@ class DesktopAppTests(unittest.TestCase):
         self.assertFalse(window.output_name_error.isVisibleTo(window))
         self.assertTrue(window.start_button.isEnabled())
 
-    def test_cancel_configuration_returns_to_import(self):
+    def test_cancel_configuration_returns_to_library(self):
         window = MainWindow()
         window.set_source("/tmp/example.mp3")
 
         window.cancel_setup_button.click()
 
-        self.assertIs(window.page_stack.currentWidget(), window.initial_page)
+        self.assertIs(window.page_stack.currentWidget(), window.reader_page)
         self.assertEqual(window.source_edit.text(), "")
 
-    def test_processing_stage_uses_full_width_execution_page(self):
+    def test_processing_stage_appears_beside_library(self):
         window = MainWindow()
         window.set_source("/tmp/example.mp3")
 
         window._update_execution_summary()
+        window.show_history()
         window._set_details_visible(True)
         window._on_stage("正在识别语音…")
 
-        self.assertIs(window.page_stack.currentWidget(), window.execution_page)
+        self.assertIs(window.page_stack.currentWidget(), window.reader_page)
+        self.assertFalse(window.execution_page.isHidden())
         self.assertEqual(window.execution_title.text(), "正在识别语音")
         self.assertIn("●  识别语音", window.stage_timeline.text())
         self.assertIn("标准（small，推荐）", window.execution_config_summary.text())
 
-    def test_cancelled_task_returns_to_configuration_workspace(self):
+    def test_cancelled_task_keeps_library_visible(self):
         window = MainWindow()
         window.set_source("/tmp/example.mp3")
+        window.show_history()
         window._set_details_visible(True)
         window._task_outcome = "cancelled"
 
         window._on_thread_finished()
 
-        self.assertIs(window.page_stack.currentWidget(), window.workspace_page)
+        self.assertIs(window.page_stack.currentWidget(), window.reader_page)
 
     def test_clearing_source_resets_previous_task_feedback(self):
         window = MainWindow()
@@ -676,7 +803,7 @@ class DesktopAppTests(unittest.TestCase):
         self.assertEqual(window.status_label.text(), "准备转写")
         self.assertIsNone(window.last_output_dir)
         self.assertTrue(window.open_output_button.isHidden())
-        self.assertIs(window.page_stack.currentWidget(), window.initial_page)
+        self.assertIs(window.page_stack.currentWidget(), window.reader_page)
 
     def test_pre_cancelled_worker_emits_cancelled(self):
         worker = TranscriptionWorker(
@@ -712,7 +839,7 @@ class DesktopAppTests(unittest.TestCase):
         self.assertIn("00:00:02", window.transcript_list.item(1).text())
         self.assertIn("Second segment.", window.transcript_list.item(1).text())
 
-    def test_result_reader_back_button_returns_home(self):
+    def test_library_navigation_preserves_reader_and_source(self):
         window = MainWindow()
         window.source_edit.setText("/tmp/example.mp3")
         window._show_transcript_result(
@@ -720,11 +847,99 @@ class DesktopAppTests(unittest.TestCase):
             [{"start": 0.0, "end": 1.0, "text": "First."}],
         )
 
-        window.reader_back_button.click()
+        window.new_transcription_button.click()
+        self.assertTrue(window.library.isVisibleTo(window))
+        window.show_history()
 
-        self.assertIs(window.page_stack.currentWidget(), window.initial_page)
-        self.assertEqual(window.source_edit.text(), "")
-        self.assertEqual(window.reader_back_button.toolTip(), "返回首页")
+        self.assertIs(window.page_stack.currentWidget(), window.reader_page)
+        self.assertEqual(window.source_edit.text(), "/tmp/example.mp3")
+        self.assertEqual(window.transcript_list.count(), 1)
+
+    def test_library_toggle_preserves_search_reader_and_player(self):
+        window = MainWindow()
+        self.addCleanup(window.close)
+        window.show()
+        window._show_transcript_result(
+            "/tmp/example.mp3", [{"start": 0.0, "end": 1.0, "text": "First."}],
+        )
+        window.library.search.setText("tea")
+        self.app.processEvents()
+        initial_width = window.reader_page.width()
+        source = window.media_player.source()
+        window.library_toggle.click()
+        self.app.processEvents()
+        self.assertTrue(window.library.isHidden())
+        self.assertEqual(window.library_toggle.text(), "展开记录")
+        self.assertGreater(window.reader_page.width(), initial_width)
+        self.assertEqual(window.media_player.source(), source)
+        self.assertEqual(window.transcript_list.count(), 1)
+        window.library_toggle.click()
+        self.app.processEvents()
+        self.assertFalse(window.library.isHidden())
+        self.assertEqual(window.library.search.text(), "tea")
+        self.assertEqual(window.library_toggle.text(), "收起记录")
+
+    def test_player_stays_below_reader_with_task_sidebar_open(self):
+        window = MainWindow()
+        self.addCleanup(window.close)
+        window.resize(900, 620)
+        window.show()
+        window._set_details_visible(True)
+        player = window.findChild(QFrame, "playerPanel")
+        for _ in range(2):
+            self.app.processEvents()
+            self.assertIs(player.parentWidget(), window.page_stack.parentWidget())
+            self.assertEqual(player.geometry().left(), window.page_stack.geometry().left())
+            self.assertEqual(player.width(), window.page_stack.width())
+            self.assertGreater(player.geometry().top(), window.page_stack.geometry().bottom())
+            self.assertLess(window.player_slider.geometry().right(), window.duration_label.x())
+            self.assertLess(window.duration_label.geometry().right(), window.play_button.x())
+            self.assertTrue(window.execution_page.isVisibleTo(window))
+            window.library_toggle.click()
+
+    def test_player_option_labels_fit_when_task_sidebar_is_open(self):
+        window = MainWindow()
+        self.addCleanup(window.close)
+        window.resize(900, 620)
+        window.show()
+        window._set_details_visible(True)
+        self.app.processEvents()
+        for combo in (window.speed_combo, window.repeat_combo):
+            option = QStyleOptionComboBox()
+            combo.initStyleOption(option)
+            text_area = combo.style().subControlRect(
+                QStyle.ComplexControl.CC_ComboBox, option, QStyle.SubControl.SC_ComboBoxEditField, combo
+            )
+            required_width = max(
+                combo.fontMetrics().horizontalAdvance(combo.itemText(index))
+                for index in range(combo.count())
+            )
+            self.assertGreaterEqual(text_area.width(), required_width)
+
+    def test_reader_actions_run_horizontally_and_wrap_in_narrow_window(self):
+        window = MainWindow()
+        self.addCleanup(window.close)
+        window.resize(1300, 700)
+        window.show()
+        window._show_transcript_result(
+            "/tmp/example.mp3", [{"start": 0.0, "end": 1.0, "text": "First."}],
+        )
+        window._set_bbc_reader_resources({"bbc_episode": {
+            key: "https://www.bbc.co.uk/learningenglish/" for key in window.bbc_resource_buttons
+        }}, "Episode")
+        self.app.processEvents()
+        buttons = [window.reader_play_button, *window.bbc_resource_buttons.values(), window.reader_output_button]
+        self.assertEqual(len({button.y() for button in buttons}), 1)
+        self.assertEqual([button.x() for button in buttons], sorted(button.x() for button in buttons))
+
+        window.resize(900, 620)
+        window._set_details_visible(True)
+        self.app.processEvents()
+        self.assertGreater(len({button.y() for button in buttons}), 1)
+        for index, button in enumerate(buttons):
+            self.assertLess(button.geometry().right(), window.reader_content.width())
+            self.assertLess(button.geometry().bottom(), window.transcript_list.geometry().top())
+            self.assertFalse(any(button.geometry().intersects(other.geometry()) for other in buttons[:index]))
 
     def test_playback_position_highlights_current_segment(self):
         window = MainWindow()

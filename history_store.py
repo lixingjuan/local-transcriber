@@ -10,7 +10,7 @@ from uuid import uuid4
 
 
 def _now() -> str:
-    return datetime.now().astimezone().isoformat(timespec="seconds")
+    return datetime.now().astimezone().isoformat(timespec="microseconds")
 
 
 @dataclass(frozen=True)
@@ -70,13 +70,14 @@ class HistoryStore:
         segment_count: int = 0,
         language: str = "",
         model: str = "",
+        record_id: str | None = None,
     ) -> TranscriptionRecord:
         records = self._load()
         resolved_result = str(result_path.expanduser().resolve())
         resolved_media = str(media_path.expanduser().resolve())
-        existing = next(
-            (item for item in records if item.result_path == resolved_result), None
-        )
+        existing = next((item for item in records if item.id == record_id), None)
+        if existing is None:
+            existing = next((item for item in records if item.result_path == resolved_result), None)
         now = _now()
         record = TranscriptionRecord(
             id=existing.id if existing else uuid4().hex,
@@ -90,7 +91,7 @@ class HistoryStore:
             language=language,
             model=model,
         )
-        records = [item for item in records if item.id != record.id]
+        records = [item for item in records if item.id != record.id and item.result_path != resolved_result]
         records.append(record)
         self._write(records)
         return record
