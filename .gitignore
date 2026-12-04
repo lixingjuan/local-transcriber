@@ -6,4 +6,5 @@ dialogue-test-output/
 __pycache__/
 *.pyc
 .build/
+dist/声迹.app/Contents/Resources/ShengjiTranslation.app/
 xcuserdata/

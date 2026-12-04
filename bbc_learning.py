@@ -6,15 +6,21 @@ from html.parser import HTMLParser
 from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
+from typing import Callable
 from urllib.parse import urljoin, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 from xml.etree import ElementTree
 
 
 PROGRAMME_URL = "https://www.bbc.co.uk/learningenglish/features/6-minute-english"
 FEED_URL = "https://podcasts.files.bbci.co.uk/p02pc9tn.rss"
 BBC_DOMAINS = ("bbc.co.uk", "bbc.com", "bbci.co.uk")
+BBC_AUDIO_CDN = "bbc.pdn.tritondigital.com"
 AUDIO_EXTENSIONS = {".mp3", ".m4a", ".aac"}
+AUDIO_CONTENT_TYPES = {
+    "audio/mpeg": ".mp3", "audio/mp3": ".mp3", "audio/mp4": ".m4a",
+    "audio/x-m4a": ".m4a", "audio/aac": ".aac", "audio/x-aac": ".aac",
+}
 FEATURES_PATH = r"/learningenglish/(?:english/)?features/"
 
 
@@ -146,10 +152,47 @@ class _Page(HTMLParser):
             self._anchor = None
 
 
-def _open(url: str):
+def _is_bbc_audio_cdn(url: str) -> bool:
+    try:
+        address = urlsplit(url)
+        return (
+            address.hostname == BBC_AUDIO_CDN
+            and address.scheme in {"http", "https"}
+            and address.port in (None, 443 if address.scheme == "https" else 80)
+            and address.username is None and address.password is None
+        )
+    except ValueError:
+        return False
+
+
+def _validate_audio_redirect(url: str) -> None:
+    if not (is_bbc_url(url) or _is_bbc_audio_cdn(url)):
+        try:
+            host = urlsplit(url).hostname or "未知地址"
+        except ValueError:
+            host = "未知地址"
+        raise ValueError(f"BBC 音频跳转到了未允许的域名：{host}。")
+
+
+class _BBCAudioRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _validate_audio_redirect(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open(url: str, *, audio: bool = False):
     if not is_bbc_url(url):
         raise ValueError("资源地址不是 BBC 链接。")
-    response = urlopen(Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=8)
+    request = Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    if audio:
+        response = build_opener(_BBCAudioRedirects()).open(request, timeout=8)
+        try:
+            _validate_audio_redirect(response.geturl())
+        except ValueError:
+            response.close()
+            raise
+        return response
+    response = urlopen(request, timeout=8)
     if not is_bbc_url(response.geturl()):
         response.close()
         raise ValueError("资源链接跳转到了 BBC 之外。")
@@ -246,7 +289,9 @@ def fetch_catalog(programme: BBCProgramme = SIX_MINUTE_ENGLISH) -> list[Episode]
     return sorted(unique.values(), key=lambda item: item.id, reverse=True)[:12]
 
 
-def resolve_episode(url: str, selected: Episode | None = None) -> Episode:
+def resolve_episode(
+    url: str, selected: Episode | None = None, *, report: Callable[[str], None] | None = None,
+) -> Episode:
     key = episode_key(url)
     if not key:
         raise ValueError("请使用受支持的 BBC Learning English 单集链接。")
@@ -254,18 +299,31 @@ def resolve_episode(url: str, selected: Episode | None = None) -> Episode:
     episode = selected if selected and episode_key(selected.url) == key else Episode(
         identity, f"{programme.title} · {identity}", url
     )
+    def note(message: str) -> None:
+        if report is not None:
+            report(message)
+
     try:
-        episode = parse_episode(_read(url), url, episode)
-    except (OSError, ValueError):
-        pass
+        # Distinguish a webpage audio link from a URL inherited from the catalogue.
+        page = parse_episode(_read(url), url, replace(episode, audio_url=""))
+    except (OSError, ValueError) as exc:
+        note(f"单集网页读取失败：{exc}")
+    else:
+        if page.audio_url:
+            return page
+        episode = replace(page, audio_url=episode.audio_url)
+        note("单集网页未找到音频直链")
     if episode.audio_url:
+        note("改用节目列表中的音频链接")
         return episode
     try:
         feed = parse_feed(_read(programme.feed_url), programme)
         match = next((item for item in feed if item.id == identity), None)
-    except (OSError, ValueError, ElementTree.ParseError):
+    except (OSError, ValueError, ElementTree.ParseError) as exc:
+        note(f"BBC 播客 RSS 读取失败：{exc}")
         match = None
     if match and match.audio_url:
+        note("改用 BBC 播客 RSS 音频")
         return replace(episode, audio_url=match.audio_url,
                        title=match.title if episode.title.endswith(f"· {identity}") and match.title else episode.title)
     raise RuntimeError("未找到本期可下载的 BBC 音频。可打开官网获取音频后使用本地文件导入。")
@@ -274,13 +332,15 @@ def resolve_episode(url: str, selected: Episode | None = None) -> Episode:
 def download_episode_audio(episode: Episode, directory: Path, cancelled) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     suffix = Path(urlsplit(episode.audio_url).path).suffix.lower()
-    with _open(episode.audio_url) as response:
+    with _open(episode.audio_url, audio=True) as response:
         content_type = response.headers.get_content_type()
-        suffix = (suffix if suffix in AUDIO_EXTENSIONS else
-                  {"audio/mpeg": ".mp3", "audio/mp4": ".m4a", "audio/aac": ".aac"}.get(content_type))
-        if not suffix or content_type in {"text/html", "application/json", "text/plain"}:
+        if not (audio_suffix := AUDIO_CONTENT_TYPES.get(content_type)):
+            # BBC's own downloads can send a generic binary content type.
+            if content_type == "application/octet-stream" and is_bbc_url(response.geturl()) and suffix in AUDIO_EXTENSIONS:
+                audio_suffix = suffix
+        if not audio_suffix:
             raise RuntimeError("BBC 链接没有返回可播放的音频文件。")
-        target = directory / f"audio{suffix}"
+        target = directory / f"audio{audio_suffix}"
         temporary = None
         try:
             with NamedTemporaryFile(dir=directory, delete=False) as output:

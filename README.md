@@ -91,6 +91,9 @@ Mac 和 iPhone 的「转写记录」都将两档 BBC 节目分开显示，按节
 这个轻量应用会复用项目目录中的 `.venv`，因此移动项目目录后，需要重新运行
 上面的构建命令。也可以把音视频文件拖到应用图标上打开。
 
+想从 Spotlight 找到应用，可运行 `./macos/build_app.sh --install`，安装或更新到
+`/Applications/Shengji.app`。简体中文系统会显示本地化名称「声迹」。
+
 ## iOS 手机 App（本地自用）
 
 iOS 项目位于 `iOSApp/Shengji.xcodeproj`。在 macOS 上安装 Xcode 后，可以从项目根目录构建面向 iPhone 的 Debug App：

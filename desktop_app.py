@@ -16,6 +16,7 @@ import traceback
 from weakref import ref
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Callable
@@ -23,9 +24,12 @@ from urllib.parse import parse_qs, urlparse
 
 from PySide6.QtCore import (
     QEvent,
+    QEasingCurve,
     QObject,
     QPointF,
+    QPropertyAnimation,
     QRect,
+    QRectF,
     QSettings,
     QSize,
     QStandardPaths,
@@ -33,6 +37,7 @@ from PySide6.QtCore import (
     QThread,
     QTimer,
     QUrl,
+    QVariantAnimation,
     Signal,
     Slot,
 )
@@ -41,11 +46,14 @@ from PySide6.QtGui import (
     QDesktopServices,
     QDragEnterEvent,
     QDropEvent,
+    QFont,
+    QFontMetrics,
     QIcon,
     QKeySequence,
     QPainter,
     QPalette,
     QPen,
+    QPixmap,
     QRadialGradient,
     QShortcut,
 )
@@ -79,11 +87,14 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QSplitter,
     QStackedWidget,
+    QStyle,
+    QStyledItemDelegate,
     QVBoxLayout,
     QWidget,
 )
 
 from history_store import HistoryStore, TranscriptionRecord
+from mac_translation import CloudTranslationSync, MacTranslation, TranslationCache, supported as mac_translation_supported
 from bbc_learning import (
     BBC_PROGRAMMES, SIX_MINUTE_ENGLISH, BBCProgramme, Episode, catalogue_programme, download_episode_audio,
     episode_date, episode_id, episode_key, fetch_catalog, is_bbc_url, resolve_episode,
@@ -158,6 +169,7 @@ LIBRARY_DIR = Path(__file__).resolve().parent / "output"
 RECORDINGS_DIR = LIBRARY_DIR / "转写资料"
 CLOUD_ROOT = Path.home() / "Library/Mobile Documents/com~apple~CloudDocs/声迹"
 CLOUD_RECORDINGS_DIR = CLOUD_ROOT / "转写资料"
+SIDEBAR_ANIMATION_MS = 180
 
 
 def relocated_cloud_record_file(path: Path) -> Path:
@@ -182,6 +194,15 @@ class SoftBackground(QWidget):
         glow.setColorAt(1.0, QColor(250, 250, 249, 0))
         painter.fillRect(self.rect(), glow)
         super().paintEvent(event)
+
+
+class WindowHeader(QWidget):
+    def mousePressEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        handle = self.window().windowHandle()
+        if event.button() == Qt.MouseButton.LeftButton and handle and handle.startSystemMove():
+            event.accept()
+            return
+        super().mousePressEvent(event)
 
 
 class SignalWriter(io.TextIOBase):
@@ -363,14 +384,30 @@ class LinkMetadataWorker(QObject):
             self.finished.emit(self.url)
 
 
-def _prepare_bbc_audio(source: str, episode: Episode | None, cancelled: Callable[[], bool]) -> tuple[Episode, Path]:
+PreparedBBCAudio = tuple[Episode, Path, list[str]]
+
+
+class BBCDownloadError(RuntimeError):
+    """An expected download failure with details for the task log."""
+
+
+def _prepare_bbc_audio(source: str, episode: Episode | None, cancelled: Callable[[], bool]) -> PreparedBBCAudio:
     if cancelled():
         raise RuntimeError("操作已取消。")
-    resolved = resolve_episode(source, episode)
-    if cancelled():
-        raise RuntimeError("操作已取消。")
-    path = download_episode_audio(resolved, Path("downloads") / resolved.folder, cancelled)
-    return resolved, path.resolve()
+    notes: list[str] = []
+    try:
+        resolved = resolve_episode(source, episode, report=notes.append)
+        if cancelled():
+            raise RuntimeError("操作已取消。")
+        path = download_episode_audio(resolved, Path("downloads") / resolved.folder, cancelled)
+        return resolved, path.resolve(), notes
+    except (OSError, RuntimeError, ValueError) as exc:
+        if cancelled():
+            raise
+        message = str(exc)
+        if notes:
+            message += f"\n{'；'.join(notes)}"
+        raise BBCDownloadError(message) from exc
 
 
 class TranscriptionWorker(QObject):
@@ -391,7 +428,7 @@ class TranscriptionWorker(QObject):
         speakers: int | None,
         output_name: str | None = None,
         bbc_episode: Episode | None = None,
-        bbc_download: Future[tuple[Episode, Path]] | None = None,
+        bbc_download: Future[PreparedBBCAudio] | None = None,
         model_loader: Callable[[str], WhisperModel] | None = None,
     ) -> None:
         super().__init__()
@@ -439,7 +476,7 @@ class TranscriptionWorker(QObject):
                     raise RuntimeError("没有识别到语音内容。")
 
                 self.stage.emit("正在写入结果…")
-                output_stem = self.output_name or media_path.stem
+                output_stem = self.output_name or _clean_default_output_name(media_path.stem) or "转写"
                 result_dir = self.output_dir / output_stem
                 if self.bbc_episode is not None:
                     output_stem = "transcript"
@@ -485,7 +522,8 @@ class TranscriptionWorker(QObject):
             if self.is_cancelled():
                 self.cancelled.emit()
             else:
-                self.log.emit(traceback.format_exc())
+                if not isinstance(exc, BBCDownloadError):
+                    self.log.emit(traceback.format_exc())
                 self.failed.emit(str(exc))
         finally:
             self.finished.emit()
@@ -494,13 +532,15 @@ class TranscriptionWorker(QObject):
         if episode_id(self.source):
             self.stage.emit("正在下载 BBC 音频…")
             if self.bbc_download is None:
-                self.bbc_episode, path = _prepare_bbc_audio(self.source, self.bbc_episode, self.is_cancelled)
+                self.bbc_episode, path, notes = _prepare_bbc_audio(self.source, self.bbc_episode, self.is_cancelled)
             else:
                 while not self.bbc_download.done():
                     self._ensure_active()
                     wait((self.bbc_download,), timeout=0.1)
                 self._ensure_active()
-                self.bbc_episode, path = self.bbc_download.result()
+                self.bbc_episode, path, notes = self.bbc_download.result()
+            for note in notes:
+                self.log.emit(f"• {note}")
             return path
         if is_url(self.source):
             self.stage.emit("正在下载链接内容…")
@@ -511,6 +551,16 @@ class TranscriptionWorker(QObject):
         if not path.is_file():
             raise RuntimeError(f"找不到文件：{path}")
         return path
+
+
+def _clean_default_output_name(value: str) -> str:
+    cleaned = "".join(
+        "_" if char in "/\\:" or ord(char) < 32 else char
+        for char in value.strip()
+    )
+    if Path(cleaned).suffix.lower() in {".txt", ".srt", ".vtt", ".json", ".md"}:
+        cleaned = str(Path(cleaned).with_suffix(""))
+    return cleaned.strip(" .")
 
 
 class DropArea(QFrame):
@@ -889,26 +939,158 @@ class LinkImportDialog(QDialog):
         self.error_label.setVisible(bool(value) and not valid)
 
 
+def sidebar_icon() -> QIcon:
+    icon = QIcon()
+    for state, color in ((QIcon.State.Off, "#526273"), (QIcon.State.On, "#216da9")):
+        pixmap = QPixmap(36, 36)
+        pixmap.setDevicePixelRatio(2)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(QColor(color), 1.3))
+        painter.drawRoundedRect(QRectF(1.75, 3, 14.5, 12), 2, 2)
+        painter.drawLine(QPointF(6.25, 3.5), QPointF(6.25, 14.5))
+        painter.end()
+        icon.addPixmap(pixmap, QIcon.Mode.Normal, state)
+    return icon
+
+
+class HistoryRowDelegate(QStyledItemDelegate):
+    """Give titles and metadata separate space even when titles are long."""
+
+    metadata_role = Qt.ItemDataRole.UserRole + 1
+    group_role = Qt.ItemDataRole.UserRole + 2
+    expansion_role = Qt.ItemDataRole.UserRole + 3
+
+    @staticmethod
+    def _font(option, role: str) -> QFont:
+        font = QFont(option.font)
+        font.setPixelSize(13 if role == "title" else 11)
+        font.setWeight(QFont.Weight.DemiBold if role in {"title", "heading"} else QFont.Weight.Normal)
+        return font
+
+    def _row_height(self, option, index) -> int:
+        if index.data(Qt.ItemDataRole.UserRole):
+            return sum(QFontMetrics(self._font(option, role)).height() for role in ("title", "detail")) + 16
+        return QFontMetrics(self._font(option, "heading")).height() + 16
+
+    def sizeHint(self, option, index) -> QSize:
+        height = self._row_height(option, index)
+        expansion = index.data(self.expansion_role)
+        return QSize(1, height if expansion is None else round(height * expansion))
+
+    def paint(self, painter, option, index) -> None:
+        if index.data(self.group_role):
+            return  # The section heading is drawn by its disclosure button.
+        painter.save()
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setClipRect(option.rect)
+            row = QRect(option.rect)
+            row.setHeight(self._row_height(option, index))
+            row.adjust(3, 1, -5, -1)
+            body = row.adjusted(10, 0, -10, 0)
+            display = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+            if not index.data(Qt.ItemDataRole.UserRole):
+                centered = index.data(Qt.ItemDataRole.TextAlignmentRole) == Qt.AlignmentFlag.AlignCenter
+                self._draw_text(painter, body, display, self._font(option, "heading"),
+                                "#646f7a", Qt.AlignmentFlag.AlignHCenter if centered else Qt.AlignmentFlag.AlignLeft)
+                return
+
+            selected = bool(option.state & QStyle.StateFlag.State_Selected)
+            hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+            if selected or hovered:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor("#e3eef9" if selected else "#eef3f7"))
+                painter.drawRoundedRect(row, 6, 6)
+            if selected:
+                painter.setBrush(QColor("#267bc5"))
+                painter.drawRoundedRect(QRect(row.x(), row.y() + 8, 2, row.height() - 16), 1, 1)
+
+            title = display.partition("\n")[0]
+            title_font = self._font(option, "title")
+            detail_font = self._font(option, "detail")
+            title_height = QFontMetrics(title_font).height()
+            detail_height = QFontMetrics(detail_font).height()
+            top = row.y() + (row.height() - title_height - detail_height - 2) // 2
+            self._draw_text(painter, QRect(body.x(), top, body.width(), title_height),
+                            title, title_font, "#163f63" if selected else "#202831")
+
+            date_label, duration, note = index.data(self.metadata_role)
+            detail = date_label if not note else f"{date_label} · {note}"
+            detail_y = top + title_height + 2
+            duration_width = QFontMetrics(detail_font).horizontalAdvance(duration) + (4 if duration else 0)
+            available = max(0, body.width() - duration_width - (10 if duration else 0))
+            self._draw_text(painter, QRect(body.x(), detail_y, available, detail_height),
+                            detail, detail_font, "#5c6a77")
+            if duration:
+                duration_rect = QRect(body.right() - duration_width + 1, detail_y, duration_width, detail_height)
+                painter.setFont(detail_font)
+                painter.setPen(QColor("#5c6a77"))
+                painter.drawText(duration_rect, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, duration)
+        finally:
+            painter.restore()
+
+    @staticmethod
+    def _draw_text(painter, rect: QRect, text: str, font: QFont, color: str,
+                   alignment: Qt.AlignmentFlag = Qt.AlignmentFlag.AlignLeft) -> None:
+        if rect.width() < 1:
+            return
+        painter.setFont(font)
+        painter.setPen(QColor(color))
+        visible = QFontMetrics(font).elidedText(text, Qt.TextElideMode.ElideRight, rect.width())
+        painter.drawText(rect, alignment | Qt.AlignmentFlag.AlignVCenter, visible)
+
+
 class HistoryLibrary(QWidget):
     open_requested = Signal(str)
+    rename_requested = Signal(str)
     remove_requested = Signal(str)
+    collapsed_groups_changed = Signal(list)
 
     def __init__(
-        self, records: list[TranscriptionRecord], parent: QWidget | None = None
+        self, records: list[TranscriptionRecord], parent: QWidget | None = None, *,
+        collapsed_groups: list[str] | None = None,
     ) -> None:
         super().__init__(parent)
+        self._collapsed_groups = set(collapsed_groups or ())
+        self._search_collapsed_groups: set[str] = set()
+        self._group_animations: list[QVariantAnimation] = []
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 14, 12, 14)
+        layout.setContentsMargins(10, 12, 8, 6)
+        layout.setSpacing(7)
         title = QLabel("转写记录")
-        title.setObjectName("dialogTitle")
-        layout.addWidget(title)
+        title.setObjectName("historyHeading")
+        self.new_transcription_button = PointerButton("新建转写")
+        self.new_transcription_button.setObjectName("historyNewButton")
+        icon = QPixmap(28, 28)
+        icon.setDevicePixelRatio(2)
+        icon.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(icon)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(QColor("#526273"), 1.4)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        painter.drawLine(3, 7, 11, 7)
+        painter.drawLine(7, 3, 7, 11)
+        painter.end()
+        self.new_transcription_button.setIcon(QIcon(icon))
+        self.new_transcription_button.setIconSize(QSize(14, 14))
+        heading = QHBoxLayout()
+        heading.addWidget(title)
+        heading.addStretch()
+        heading.addWidget(self.new_transcription_button)
+        layout.addLayout(heading)
         self._records: list[TranscriptionRecord] = []
         self.search = QLineEdit()
+        self.search.setObjectName("historySearch")
+        self.search.setClearButtonEnabled(True)
         self.search.setPlaceholderText("搜索节目或文件")
         self.search.setAccessibleName("搜索转写记录")
-        self.search.textChanged.connect(self._filter_records)
+        self.search.textChanged.connect(self._search_changed)
         layout.addWidget(self.search)
         self.source_filter = CleanComboBox()
+        self.source_filter.setObjectName("historyFilter")
         self.source_filter.setAccessibleName("按节目筛选")
         self.source_filter.addItem("全部记录", None)
         for programme in BBC_PROGRAMMES:
@@ -920,7 +1102,9 @@ class HistoryLibrary(QWidget):
         self.record_list = QListWidget()
         self.record_list.setObjectName("historyList")
         self.record_list.setAlternatingRowColors(False)
-        self.record_list.setWordWrap(True)
+        self.record_list.setMouseTracking(True)
+        self.record_list.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
+        self.record_list.setItemDelegate(HistoryRowDelegate(self.record_list))
         self.record_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.record_list.itemClicked.connect(self._open_item)
         self.record_list.itemActivated.connect(self._open_item)
@@ -957,12 +1141,22 @@ class HistoryLibrary(QWidget):
         self._filter_records()
 
     @Slot()
+    def _search_changed(self) -> None:
+        # Searching opens matching groups without changing the normal browsing layout.
+        self._search_collapsed_groups.clear()
+        self._filter_records()
+
+    @Slot()
     def _filter_records(self) -> None:
         query = self.search.text().strip().casefold()
         records = [record for record in self._records if query in record.title.casefold()]
+        collapsed = self._search_collapsed_groups if query else self._collapsed_groups
         source = self.source_filter.currentData()
         current_id = self._current_record_id()
         offset = self.record_list.verticalScrollBar().value()
+        for animation in self._group_animations:
+            animation.stop()
+        self._group_animations.clear()
         self.record_list.clear()
         grouped: dict[str, list[tuple[TranscriptionRecord, date | None]]] = {
             programme.slug: [] for programme in BBC_PROGRAMMES
@@ -981,25 +1175,78 @@ class HistoryLibrary(QWidget):
 
         first_item = selected_item = None
 
-        def add_records(title: str | None, section: list[tuple[TranscriptionRecord, date | None]]) -> None:
+        def add_records(group: str, title: str, section: list[tuple[TranscriptionRecord, date | None]]) -> None:
             nonlocal first_item, selected_item
             if not section:
                 return
-            if title:
-                heading = QListWidgetItem(title)
-                heading.setFlags(Qt.ItemFlag.NoItemFlags)
-                font = heading.font()
-                font.setBold(True)
-                heading.setFont(font)
-                heading.setForeground(QColor("#62676c"))
-                self.record_list.addItem(heading)
+            heading = QListWidgetItem(title)
+            heading.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            heading.setData(HistoryRowDelegate.group_role, group)
+            self.record_list.addItem(heading)
+            toggle = PointerButton()
+            toggle.setObjectName("historyDisclosure")
+            toggle.setAccessibleName(title)
+            toggle.setCheckable(True)
+            self.record_list.setItemWidget(heading, toggle)
+            entries: list[QListWidgetItem] = []
             for record, published in section:
                 item = self._record_item(record, published)
                 self.record_list.addItem(item)
-                if first_item is None:
+                entries.append(item)
+                if first_item is None and group not in collapsed:
                     first_item = item
-                if record.id == current_id:
+                if record.id == current_id and group not in collapsed:
                     selected_item = item
+
+            def update_heading(expanded: bool) -> None:
+                toggle.setText(f"{'▾' if expanded else '▸'}  {title}")
+                toggle.setToolTip("收起栏目" if expanded else "展开栏目")
+
+            animation = QVariantAnimation(toggle)
+            animation.setDuration(SIDEBAR_ANIMATION_MS)
+            animation.setEasingCurve(QEasingCurve.Type.InOutCubic)
+            animation.setStartValue(0.0)
+            animation.setEndValue(1.0)
+            self._group_animations.append(animation)
+
+            def resize_rows(fraction: float) -> None:
+                for item in entries:
+                    item.setData(HistoryRowDelegate.expansion_role, fraction)
+                self.record_list.doItemsLayout()
+
+            def finish_expansion() -> None:
+                if not toggle.isChecked():
+                    for item in entries:
+                        item.setHidden(True)
+
+            animation.valueChanged.connect(resize_rows)
+            animation.finished.connect(finish_expansion)
+
+            def toggle_group(expanded: bool) -> None:
+                if expanded:
+                    collapsed.discard(group)
+                else:
+                    collapsed.add(group)
+                update_heading(expanded)
+                was_running = animation.state() == QVariantAnimation.State.Running
+                if expanded and not was_running:
+                    for item in entries:
+                        item.setData(HistoryRowDelegate.expansion_role, 0.0)
+                        item.setHidden(False)
+                animation.setDirection(
+                    QVariantAnimation.Direction.Forward if expanded else QVariantAnimation.Direction.Backward
+                )
+                if not was_running:
+                    animation.start()
+                if not query:
+                    self.collapsed_groups_changed.emit(sorted(self._collapsed_groups))
+
+            expanded = group not in collapsed
+            toggle.setChecked(expanded)
+            update_heading(expanded)
+            for item in entries:
+                item.setHidden(not expanded)
+            toggle.toggled.connect(toggle_group)
 
         for programme in BBC_PROGRAMMES:
             if source is None or source == programme.slug:
@@ -1008,13 +1255,13 @@ class HistoryLibrary(QWidget):
                     key=lambda entry: (entry[1] or date.min, self._added_order(entry[0])),
                     reverse=True,
                 )
-                add_records(f"BBC · {programme.title}", episodes)
+                add_records(programme.slug, f"BBC · {programme.title}", episodes)
         if source is None or source == "other":
             added = sorted(other, key=self._added_order, reverse=True)
-            add_records("其他转写" if source is None and any(grouped.values()) else None, [(record, None) for record in added])
+            add_records("other", "其他转写", [(record, None) for record in added])
         if item := selected_item or first_item:
             self.record_list.setCurrentItem(item)
-        else:
+        elif self.record_list.count() == 0:
             message = "没有匹配的记录" if query or source else "暂无转写记录"
             empty_item = QListWidgetItem(message)
             empty_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1024,16 +1271,18 @@ class HistoryLibrary(QWidget):
             self.record_list.verticalScrollBar().setValue(offset)
 
     def _record_item(self, record: TranscriptionRecord, published: date | None) -> QListWidgetItem:
-        details = [published.isoformat() if published else self._format_date(record.created_at)]
-        if record.duration_seconds:
-            details.append(self._format_duration(record.duration_seconds))
+        date_label = published.isoformat() if published else self._format_date(record.created_at)
+        duration = self._format_duration(record.duration_seconds) if record.duration_seconds else ""
+        note = ""
         if not Path(record.result_path).is_file():
-            details.append("结果文件已移动")
+            note = "结果文件已移动"
         elif not Path(record.media_path).is_file():
-            details.append("源媒体已移动")
+            note = "源媒体已移动"
+        details = [value for value in (date_label, duration, note) if value]
         item = QListWidgetItem(f"{record.title}\n{'  ·  '.join(details)}")
         item.setData(Qt.ItemDataRole.UserRole, record.id)
-        item.setToolTip(f"{record.title}\n{record.result_path}")
+        item.setData(HistoryRowDelegate.metadata_role, (date_label, duration, note))
+        item.setToolTip(f"{record.title}\n{' · '.join(details)}\n{record.result_path}")
         return item
 
     def _current_record_id(self) -> str | None:
@@ -1054,8 +1303,13 @@ class HistoryLibrary(QWidget):
         if record_id is None:
             return
         menu = QMenu(self)
+        rename = menu.addAction("修改标题…")
+        menu.addSeparator()
         remove = menu.addAction("移除记录…")
-        if menu.exec(self.record_list.viewport().mapToGlobal(position)) == remove:
+        action = menu.exec(self.record_list.viewport().mapToGlobal(position))
+        if action == rename:
+            self.rename_requested.emit(str(record_id))
+        elif action == remove:
             self.remove_requested.emit(str(record_id))
 
 
@@ -1070,10 +1324,10 @@ class BbcBatch:
         default_factory=lambda: lru_cache(maxsize=1)(load_whisper_model), init=False, repr=False
     )
     _download_pool: ThreadPoolExecutor | None = field(default=None, init=False)
-    _downloads: dict[str, Future[tuple[Episode, Path]]] = field(default_factory=dict, init=False)
+    _downloads: dict[str, Future[PreparedBBCAudio]] = field(default_factory=dict, init=False)
     _cancel_downloads: threading.Event = field(default_factory=threading.Event, init=False)
 
-    def prepare_download(self, current: Episode) -> Future[tuple[Episode, Path]]:
+    def prepare_download(self, current: Episode) -> Future[PreparedBBCAudio]:
         if self._download_pool is None:
             self._download_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bbc-audio")
         episodes = [current, *self.remaining[:2]]
@@ -1117,6 +1371,21 @@ class MainWindow(QMainWindow):
         self._preview_key: str | None = None
         self._playing_key: str | None = None
         self._library_width = 265
+        self._library_expanded = True
+        self._library_animation: QPropertyAnimation | None = None
+        self._preview_translation_path: Path | None = None
+        self._preview_inline_translations: set[int] = set()
+        self._preview_cloud_record: Path | None = None
+        self._preview_source_language: str | None = None
+        self._translation_path: Path | None = None
+        self._translation_cloud_record: Path | None = None
+        self._translation_pending: set[str] = set()
+        self._translation_total = 0
+        self._translation_feedback = ""
+        self._translation_feedback_path: Path | None = None
+        self._translation_cache_failed = False
+        self._cloud_translation_running: set[tuple[Path, Path]] = set()
+        self._cloud_translation_repeat: set[tuple[Path, Path]] = set()
         self._close_after_cancel = False
         self._task_outcome: str | None = None
         self._bbc_batch: BbcBatch | None = None
@@ -1132,6 +1401,7 @@ class MainWindow(QMainWindow):
         self._active_transcript_row = -1
         self._player_duration = 0
         self._pending_seek_position: int | None = None
+        self._play_after_pending_seek = False
         self._repeat_segment_row = -1
         self._repeat_iteration = 1
         self._repeat_seek_in_progress = False
@@ -1145,13 +1415,31 @@ class MainWindow(QMainWindow):
         self.history_store = history_store or HistoryStore(
             history_root / "transcription_history.json"
         )
+        self.translation_cache = TranslationCache(self.history_store.path.parent / "Translations")
+        self.cloud_translation = CloudTranslationSync()
+        self.cloud_translation.finished.connect(self._finish_cloud_translation_sync)
+        self.cloud_translation_timer = QTimer(self)
+        self.cloud_translation_timer.setInterval(15000)
+        self.cloud_translation_timer.timeout.connect(self._sync_preview_translations)
+        self.mac_translation = MacTranslation(self)
+        self.mac_translation.status_changed.connect(self._set_translation_status)
+        self.mac_translation.batch_ready.connect(self._receive_translation_batch)
+        self.mac_translation.finished.connect(self._finish_translation)
 
         self.audio_output = QAudioOutput(self)
         self.audio_output.setVolume(1.0)
         self.media_player = QMediaPlayer(self)
         self.media_player.setAudioOutput(self.audio_output)
 
-        self.setWindowTitle(APP_DISPLAY_NAME)
+        # macOS already presents the app through its native chrome and menu bar;
+        # keeping this empty matches modern Mac apps without changing the app's
+        # display name in Finder, the Dock, or menus.
+        self.setWindowTitle("" if sys.platform == "darwin" else APP_DISPLAY_NAME)
+        expanded_area = getattr(Qt.WindowType, "ExpandedClientAreaHint", None)
+        self._integrated_header = sys.platform == "darwin" and expanded_area is not None
+        if self._integrated_header:
+            self.setWindowFlags(self.windowFlags() | expanded_area | Qt.WindowType.NoTitleBarBackgroundHint)
+            self.setAttribute(Qt.WidgetAttribute.WA_ContentsMarginsRespectsSafeArea, False)
         icon_path = (
             Path(__file__).resolve().parent / "macos" / "assets" / "AppIcon.png"
         )
@@ -1163,49 +1451,82 @@ class MainWindow(QMainWindow):
         self.media_player.positionChanged.connect(self._on_player_position_changed)
         self.media_player.durationChanged.connect(self._on_player_duration_changed)
         self.media_player.playbackStateChanged.connect(self._on_playback_state_changed)
-        self.media_player.mediaStatusChanged.connect(self._on_media_status_changed)
+        self.media_player.mediaStatusChanged.connect(self._apply_pending_seek, Qt.ConnectionType.QueuedConnection)
+        self.media_player.seekableChanged.connect(self._apply_pending_seek)
         self.media_player.errorOccurred.connect(self._on_player_error)
         self._restore_settings()
 
     def _build_ui(self) -> None:
+        file_menu = self.menuBar().addMenu("文件")
+        self.open_result_action = file_menu.addAction("打开已有转写…", self.open_existing_result)
+        self.open_result_action.setShortcut(QKeySequence.StandardKey.Open)
+
         central = SoftBackground()
+        if self._integrated_header:
+            central.setAttribute(Qt.WidgetAttribute.WA_ContentsMarginsRespectsSafeArea, False)
         self.setCentralWidget(central)
         outer = QVBoxLayout(central)
-        outer.setContentsMargins(16, 14, 16, 14)
+        outer.setContentsMargins(16, 0 if self._integrated_header else 14, 16, 14)
 
         self.library_splitter = QSplitter(Qt.Orientation.Horizontal)
         self.library_splitter.setChildrenCollapsible(False)
-        self.library = HistoryLibrary(self.history_store.list_records())
-        self.library.open_requested.connect(self._open_history_record)
+        self.library = HistoryLibrary(
+            self.history_store.list_records(),
+            collapsed_groups=self.settings.value("historyCollapsedGroups", [], type=list),
+        )
+        self.library.collapsed_groups_changed.connect(
+            lambda groups: self.settings.setValue("historyCollapsedGroups", groups)
+        )
+        self.library.open_requested.connect(self._play_history_record)
+        self.library.rename_requested.connect(self._rename_history_record)
         self.library.remove_requested.connect(self._remove_history_record)
         self.library_splitter.addWidget(self.library)
-        main_area = QWidget()
-        main_layout = QVBoxLayout(main_area)
+        self.main_area = QWidget()
+        main_layout = QVBoxLayout(self.main_area)
         main_layout.setContentsMargins(0, 0, 0, 0)
-        self.library_splitter.addWidget(main_area)
+        self.library_splitter.addWidget(self.main_area)
         self.library_splitter.setStretchFactor(1, 1)
         self.library_splitter.setSizes([self._library_width, 850])
         outer.addWidget(self.library_splitter, 1)
 
         navigation = QHBoxLayout()
-        self.library_toggle = PointerButton("收起记录")
-        self.library_toggle.setObjectName("softButton")
+        self.library_toggle = PointerButton()
+        self.library_toggle.setObjectName("sidebarToggle")
+        self.library_toggle.setIcon(sidebar_icon())
+        self.library_toggle.setIconSize(QSize(18, 18))
+        self.library_toggle.setFixedSize(34, 32)
+        self.library_toggle.setCheckable(True)
+        self._update_library_toggle()
         self.library_toggle.clicked.connect(self._toggle_library)
-        self.new_transcription_button = PointerButton("新建转写")
-        self.new_transcription_button.setObjectName("softButton")
+        self.new_transcription_button = self.library.new_transcription_button
         self.new_transcription_button.clicked.connect(self._show_new_transcription)
-        self.open_result_button = PointerButton("导入 JSON")
-        self.open_result_button.setObjectName("linkButton")
-        self.open_result_button.clicked.connect(self.open_existing_result)
         self.task_button = PointerButton("转写任务")
         self.task_button.setObjectName("softButton")
         self.task_button.setEnabled(False)
         self.task_button.setCheckable(True)
         self.task_button.clicked.connect(self._set_details_visible)
-        navigation.addWidget(self.library_toggle)
-        navigation.addWidget(self.new_transcription_button)
-        navigation.addWidget(self.open_result_button)
-        navigation.addStretch()
+        self.header_title = ElidedLabel()
+        self.header_title.setObjectName("sourceName")
+        self.header_title.setTextFormat(Qt.TextFormat.PlainText)
+        if self._integrated_header:
+            header = WindowHeader()
+            header.setFixedHeight(36)
+            header_layout = QHBoxLayout(header)
+            # Reserve space for the native traffic lights, in Qt logical pixels.
+            header_layout.setContentsMargins(60, 0, 0, 0)
+            header_layout.setSpacing(0)
+            header_layout.addWidget(self.library_toggle)
+            self._header_title_inset = QWidget()
+            header_layout.addWidget(self._header_title_inset)
+            header_layout.addWidget(self.header_title, 1)
+            outer.insertWidget(0, header)
+            self.main_area.installEventFilter(self)
+            self._align_header_title()
+        else:
+            navigation.addWidget(self.library_toggle)
+            navigation.addWidget(self.header_title, 1)
+        if self._integrated_header:
+            navigation.addStretch()
         navigation.addWidget(self.task_button)
         main_layout.addLayout(navigation)
 
@@ -1590,6 +1911,11 @@ class MainWindow(QMainWindow):
         self.reader_play_button.clicked.connect(self._play_preview)
         reader_actions = WrappingActions()
         reader_actions.addWidget(self.reader_play_button)
+        self.translation_button = PointerButton("翻译本篇")
+        self.translation_button.setObjectName("softButton")
+        self.translation_button.clicked.connect(self._translate_preview)
+        self.translation_button.hide()
+        reader_actions.addWidget(self.translation_button)
         self.bbc_resource_buttons = {}
         for key, label in (
             ("worksheet_url", "BBC 练习题"), ("transcript_url", "英文原稿"),
@@ -1608,6 +1934,11 @@ class MainWindow(QMainWindow):
         self.reader_output_button.clicked.connect(self._open_reader_output_dir)
         reader_actions.addWidget(self.reader_output_button)
         reader_layout.addLayout(reader_actions)
+        self.translation_status = QLabel()
+        self.translation_status.setObjectName("secondaryText")
+        self.translation_status.setWordWrap(True)
+        self.translation_status.hide()
+        reader_layout.addWidget(self.translation_status)
 
         self.transcript_list = QListWidget()
         self.transcript_list.setObjectName("transcriptList")
@@ -1751,16 +2082,31 @@ class MainWindow(QMainWindow):
             QListWidget#transcriptList::item:selected {
                 color: #155d9c; background: #e3f1fc;
             }
-            QListWidget#historyList {
-                color: #25272a; background: #fbfcfd; border: 1px solid #e3e9ee;
-                border-radius: 10px; padding: 5px; outline: none;
+            QLabel#historyHeading { color: #202831; font-size: 17px; font-weight: 600; padding: 0 3px 3px; }
+            QPushButton#historyNewButton {
+                color: #526273; background: transparent; border: none;
+                border-radius: 6px; padding: 4px 7px; font-size: 12px;
             }
-            QListWidget#historyList::item {
-                border-radius: 8px; padding: 11px 12px; margin: 2px;
+            QPushButton#historyNewButton:hover, QPushButton#historyNewButton:focus { background: #eaf0f5; }
+            QPushButton#historyNewButton:pressed { background: #dceaf5; }
+            QPushButton#historyNewButton:disabled { color: #8a949e; background: transparent; }
+            QPushButton#historyDisclosure {
+                text-align: left; color: #566373; background: transparent;
+                border: 1px solid transparent; border-radius: 6px; padding: 1px 8px;
+                font-size: 11px; font-weight: 600;
             }
-            QListWidget#historyList::item:selected {
-                color: #155d9c; background: #e3f1fc;
+            QPushButton#historyDisclosure:hover { background: #eaf0f5; }
+            QPushButton#historyDisclosure:focus { border-color: #7daed6; }
+            QLineEdit#historySearch, QComboBox#historyFilter { font-size: 12px; padding-top: 5px; padding-bottom: 5px; }
+            QListWidget#historyList { background: transparent; border: none; outline: none; }
+            QListWidget#historyList QScrollBar:vertical { width: 8px; background: transparent; margin: 2px 0; }
+            QListWidget#historyList QScrollBar::handle:vertical {
+                background: #a6b2be; min-height: 24px; margin: 0 1px; border-radius: 3px;
             }
+            QListWidget#historyList QScrollBar::add-line:vertical,
+            QListWidget#historyList QScrollBar::sub-line:vertical { height: 0; }
+            QListWidget#historyList QScrollBar::add-page:vertical,
+            QListWidget#historyList QScrollBar::sub-page:vertical { background: transparent; }
             QLabel#playerTime { color: #666a70; font-size: 12px; }
             QLabel#repeatStatus {
                 color: #176fbd; background: #e8f3fc; border-radius: 8px;
@@ -1812,6 +2158,12 @@ class MainWindow(QMainWindow):
                 border-radius: 8px; padding: 7px 15px; font-weight: 500;
             }
             QPushButton#softButton:hover { background: #e8f4fd; }
+            QPushButton#sidebarToggle {
+                background: transparent; border: 1px solid transparent; border-radius: 7px;
+            }
+            QPushButton#sidebarToggle:checked { background: #e6f0f8; }
+            QPushButton#sidebarToggle:hover { background: #dceaf5; }
+            QPushButton#sidebarToggle:focus { border-color: #7daed6; }
             QPushButton#homePrimaryButton {
                 color: white; background: #2787e3; border: none;
                 border-radius: 9px; padding: 8px 18px; font-weight: 600;
@@ -1885,18 +2237,63 @@ class MainWindow(QMainWindow):
             self.initial_content.setFixedWidth(width)
             self.control_panel.setFixedWidth(width)
 
+    def eventFilter(self, watched, event) -> bool:
+        if watched is getattr(self, "main_area", None) and event.type() == QEvent.Type.Move:
+            self._align_header_title()
+        return super().eventFilter(watched, event)
+
+    def _align_header_title(self) -> None:
+        layout = self.library_toggle.parentWidget().layout()
+        edge = layout.contentsMargins().left() + self.library_toggle.width()
+        self._header_title_inset.setFixedWidth(max(8, self.main_area.x() - edge))
+
     @Slot()
     def _toggle_library(self) -> None:
-        if self.library.isHidden():
+        self._library_expanded = not self._library_expanded
+        self._animate_library(self._library_expanded)
+        self._update_library_toggle()
+
+    def _animate_library(self, expanded: bool) -> None:
+        previous = self._library_animation
+        if previous is not None:
+            previous.stop()
+        elif not expanded:
+            self._library_width = max(1, self.library.width())
+
+        if expanded:
             self.library.show()
-            remaining = max(1, self.library_splitter.width() - self._library_width)
-            self.library_splitter.setSizes([self._library_width, remaining])
-            self.library_toggle.setText("收起记录")
+            start_width = self.library.width() if previous is not None else 0
+            if previous is None:
+                self.library.setMaximumWidth(0)
         else:
-            self._library_width = self.library.width()
-            self.library.hide()
-            self.library_toggle.setText("展开记录")
-        self._update_home_layout()
+            start_width = self.library.width()
+
+        animation = QPropertyAnimation(self.library, b"maximumWidth", self)
+        self._library_animation = animation
+        animation.setDuration(SIDEBAR_ANIMATION_MS)
+        animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        animation.setStartValue(start_width)
+        animation.setEndValue(self._library_width if expanded else 0)
+
+        def finish() -> None:
+            if self._library_animation is not animation:
+                return
+            if not self._library_expanded:
+                self.library.hide()
+            self.library.setMaximumWidth(16777215)
+            self._library_animation = None
+            self._update_home_layout()
+
+        animation.finished.connect(finish)
+        animation.valueChanged.connect(lambda _value: self._update_home_layout())
+        animation.start()
+
+    def _update_library_toggle(self) -> None:
+        expanded = self._library_expanded
+        label = "收起转写记录" if expanded else "展开转写记录"
+        self.library_toggle.setChecked(expanded)
+        self.library_toggle.setAccessibleName(label)
+        self.library_toggle.setToolTip(label)
 
     @Slot(str)
     def set_source(
@@ -1962,7 +2359,7 @@ class MainWindow(QMainWindow):
             self.workspace_source_detail.setText(f"{kind}文件 · {size_text}")
             self.execution_source_name.setText(path.name)
             self.execution_source_name.setToolTip(str(path))
-            self.output_name_edit.setText(path.stem)
+            self.output_name_edit.setText(_clean_default_output_name(path.stem) or "转写")
             self.output_name_hint.setText("已使用原文件名作为默认名称，可直接修改。")
         if navigate:
             self.page_stack.setCurrentWidget(self.workspace_page)
@@ -1977,17 +2374,7 @@ class MainWindow(QMainWindow):
             candidate = path_parts[-1] if path_parts else parsed.netloc
         if candidate.lower() in {"watch", "video", "videos"}:
             candidate = parsed.netloc.removeprefix("www.") or "视频转写"
-        return self._clean_default_output_name(candidate) or "视频转写"
-
-    @staticmethod
-    def _clean_default_output_name(value: str) -> str:
-        cleaned = "".join(
-            "_" if char in "/\\:" or ord(char) < 32 else char
-            for char in value.strip()
-        )
-        if Path(cleaned).suffix.lower() in {".txt", ".srt", ".vtt", ".json", ".md"}:
-            cleaned = str(Path(cleaned).with_suffix(""))
-        return cleaned.strip(" .")
+        return _clean_default_output_name(candidate) or "视频转写"
 
     def _load_link_title(self, url: str) -> None:
         if url in self._metadata_workers:
@@ -2005,7 +2392,7 @@ class MainWindow(QMainWindow):
     def _apply_link_title(self, url: str, title: str) -> None:
         if self.source_edit.text().strip() != url:
             return
-        cleaned = self._clean_default_output_name(title)
+        cleaned = _clean_default_output_name(title)
         if not cleaned:
             self._on_link_title_failed(url)
             return
@@ -2171,7 +2558,12 @@ class MainWindow(QMainWindow):
         self.page_stack.setCurrentWidget(self.reader_page)
 
     @Slot(str)
-    def _open_history_record(self, record_id: str) -> None:
+    def _play_history_record(self, record_id: str) -> None:
+        self._open_history_record(record_id, autoplay=True)
+
+    @Slot(str)
+    def _open_history_record(self, record_id: str, *, autoplay: bool = False) -> None:
+        previously_loaded = self._playing_key
         record = self.history_store.get(record_id)
         if record is None:
             self._refresh_library()
@@ -2180,6 +2572,9 @@ class MainWindow(QMainWindow):
         result_path = relocated_cloud_record_file(Path(record.result_path))
         if str(result_path.resolve()) == self._preview_key:
             self.show_history()
+            self._sync_preview_translations()
+            if autoplay and self._preview_key != previously_loaded:
+                self._play_preview()
             return
         if not result_path.is_file():
             replacement, _ = QFileDialog.getOpenFileName(
@@ -2192,12 +2587,62 @@ class MainWindow(QMainWindow):
                 return
             result_path = Path(replacement)
         try:
-            self._open_existing_result_path(
+            opened = self._open_existing_result_path(
                 result_path, fallback_media=Path(record.media_path), title=record.title, record_id=record.id
             )
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             QMessageBox.critical(self, "无法打开转写记录", str(exc))
             return
+        if opened and autoplay and self._preview_key != previously_loaded:
+            self._play_preview()
+
+    @Slot(str)
+    def _rename_history_record(self, record_id: str) -> None:
+        record = self.history_store.get(record_id)
+        if record is None:
+            self._refresh_library()
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("修改标题")
+        layout = QVBoxLayout(dialog)
+        title_edit = QLineEdit(record.title)
+        title_edit.setAccessibleName("记录标题")
+        layout.addWidget(title_edit)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        save_button = buttons.button(QDialogButtonBox.StandardButton.Save)
+        save_button.setText("保存")
+        save_button.setEnabled(bool(title_edit.text().strip()))
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        title_edit.textChanged.connect(lambda text: save_button.setEnabled(bool(text.strip())))
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        title_edit.setFocus()
+        title_edit.selectAll()
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            dialog.deleteLater()
+            return
+        title = title_edit.text().strip()
+        dialog.deleteLater()
+        if not title or title == record.title:
+            return
+
+        try:
+            updated = self.history_store.rename_title(record_id, title)
+        except OSError as exc:
+            QMessageBox.critical(self, "无法修改标题", str(exc))
+            return
+        self._refresh_library()
+        if updated is not None:
+            result = relocated_cloud_record_file(Path(updated.result_path)).resolve()
+            self._update_record_title(result, updated.title)
+
+    def _update_record_title(self, result: Path, title: str) -> None:
+        if str(result) == self._preview_key:
+            self.reader_title.setText(title)
+        if str(result) == self._playing_key:
+            self._set_playing_title(title)
 
     @Slot(str)
     def _remove_history_record(self, record_id: str) -> None:
@@ -2229,7 +2674,7 @@ class MainWindow(QMainWindow):
         *,
         title: str | None = None,
         record_id: str | None = None,
-    ) -> None:
+    ) -> TranscriptionRecord | None:
         metadata = metadata or {}
         duration = metadata.get("duration_seconds", 0.0)
         try:
@@ -2244,7 +2689,7 @@ class MainWindow(QMainWindow):
         if not isinstance(title, str) or not title.strip():
             title = self._result_title(result_path)
         try:
-            self.history_store.upsert(
+            record = self.history_store.upsert(
                 title=title,
                 result_path=result_path,
                 media_path=media_path,
@@ -2255,8 +2700,10 @@ class MainWindow(QMainWindow):
                 record_id=record_id,
             )
             self._refresh_library()
+            return record
         except OSError as exc:
             self.log_edit.appendPlainText(f"无法保存转写记录：{exc}")
+            return None
 
     @staticmethod
     def _result_title(result_path: Path) -> str:
@@ -2381,8 +2828,7 @@ class MainWindow(QMainWindow):
                 return False
             media_path = Path(selected_media).expanduser().resolve()
 
-        self._show_record_preview(result_path, str(media_path), transcript_items, history_metadata, title=title)
-        self._register_history_record(
+        record = self._register_history_record(
             result_path,
             media_path,
             transcript_items,
@@ -2390,6 +2836,9 @@ class MainWindow(QMainWindow):
             title=title,
             record_id=record_id,
         )
+        if record is not None and record.title_is_custom:
+            title = record.title
+        self._show_record_preview(result_path, str(media_path), transcript_items, history_metadata, title=title)
         return True
 
     @Slot()
@@ -2735,24 +3184,32 @@ class MainWindow(QMainWindow):
         self._set_bbc_reader_resources(metadata, self._result_title(result))
         if title is not None:
             self.reader_title.setText(title)
-        self._show_transcript_result(media, items, record_key=str(result))
+        self._show_transcript_result(
+            media, items, record_key=str(result), source_language="en" if metadata.get("bbc_episode") else None,
+            cloud_record=result,
+        )
 
     def _show_transcript_result(
-        self, media_path: str, transcript_items: list[dict[str, object]], *, record_key: str | None = None
+        self, media_path: str, transcript_items: list[dict[str, object]], *,
+        record_key: str | None = None, source_language: str | None = None, cloud_record: Path | None = None,
     ) -> None:
         self._preview_media = media_path
         self._preview_items = transcript_items
         self._preview_key = record_key or media_path
+        self._preview_source_language = source_language
+        self._preview_cloud_record = cloud_record
+        self._preview_inline_translations = {index for index, item in enumerate(transcript_items) if item.get("translation")}
+        self._preview_translation_path = self.translation_cache.path_for(transcript_items) if record_key else None
+        if self._preview_translation_path is not None:
+            cached = self.translation_cache.read(self._preview_translation_path)
+            for index, item in enumerate(transcript_items):
+                if not item.get("translation") and (text := cached.get(str(index))):
+                    item["translation"] = text
         self._active_transcript_row = -1
         self.transcript_list.clear()
         for item_data in transcript_items:
             start = float(item_data["start"])
-            text = str(item_data["text"]).strip()
-            translation = str(item_data.get("translation", "")).strip()
-            display_text = f"{format_clock(start)}    {text}"
-            if translation:
-                display_text += f"\n{translation}"
-            item = QListWidgetItem(display_text)
+            item = QListWidgetItem(self._transcript_row_text(item_data))
             item.setData(Qt.ItemDataRole.UserRole, round(start * 1000))
             item.setToolTip("点击从此处播放")
             self.transcript_list.addItem(item)
@@ -2761,38 +3218,217 @@ class MainWindow(QMainWindow):
             f"共 {len(transcript_items)} 个段落；点击任意段落，即可从对应位置播放原声。"
         )
         self.reader_stack.setCurrentWidget(self.reader_content)
+        self._update_translation_controls()
         if self._playing_key is None:
             self._load_preview_audio()
         elif self._playing_key == self._preview_key:
             self._highlight_transcript_row(self._segment_row_at_position(self.media_player.position()))
         self.show_history()
+        if cloud_record is not None:
+            self._sync_preview_translations()
+            self.cloud_translation_timer.start()
+        else:
+            self.cloud_translation_timer.stop()
+
+    @staticmethod
+    def _transcript_row_text(item: dict[str, object]) -> str:
+        start = float(item["start"])
+        original = f'{format_clock(start)}    {str(item["text"]).strip()}'
+        translation = str(item.get("translation", "")).strip()
+        return f"{original}\n{translation}" if translation else original
+
+    @Slot()
+    def _translate_preview(self) -> None:
+        path = self._preview_translation_path
+        if self._translation_path is not None:
+            if self._translation_path == path:
+                self.mac_translation.cancel()
+            return
+        if path is None or not mac_translation_supported():
+            return
+        pending = [
+            {"index": index, "text": str(item["text"])}
+            for index, item in enumerate(self._preview_items)
+            if not item.get("translation")
+        ]
+        if not pending:
+            return
+        self._translation_path = path
+        self._translation_cloud_record = self._preview_cloud_record
+        self._translation_pending = {str(item["index"]) for item in pending}
+        self._translation_total = len(pending)
+        self._translation_cache_failed = False
+        self._set_translation_status("正在准备系统翻译…")
+        self.mac_translation.start({
+            "sourceLanguage": self._preview_source_language,
+            "sample": " ".join(str(item["text"]) for item in self._preview_items[:24]),
+            "segments": pending,
+        })
+
+    @Slot(str)
+    def _set_translation_status(self, text: str) -> None:
+        self._translation_feedback_path = self._translation_path
+        self._translation_feedback = text
+        self._update_translation_controls()
+
+    @Slot(dict)
+    def _receive_translation_batch(self, translations: dict[str, str]) -> None:
+        path = self._translation_path
+        if path is None:
+            return
+        received = {
+            key: text.strip() for key, text in translations.items()
+            if key in self._translation_pending and isinstance(text, str) and text.strip()
+        }
+        if not received:
+            return
+        cached = self.translation_cache.read(path)
+        new_entries = {key: text for key, text in received.items() if key not in cached}
+        try:
+            # A reply can arrive after the same segment has synced from another device.
+            if new_entries:
+                self.translation_cache.write(path, new_entries)
+        except OSError:
+            self._translation_cache_failed = True
+        if path == self._preview_translation_path:
+            self._display_synced_translations({key: cached.get(key, text) for key, text in received.items()})
+        self._translation_pending.difference_update(received)
+        if new_entries and self._translation_cloud_record is not None:
+            self._sync_cloud_translations(self._translation_cloud_record, path, repeat_if_running=True)
+        completed = self._translation_total - len(self._translation_pending)
+        self._set_translation_status(f"正在翻译 {completed} / {self._translation_total} 段…")
+
+    @Slot(str)
+    def _finish_translation(self, error: str) -> None:
+        message = error or ("部分段落未返回译文，可以补译。" if self._translation_pending else "已翻译为简体中文。")
+        if self._translation_cache_failed:
+            message += " 部分译文未能保存到本地。"
+        self._translation_feedback_path = self._translation_path
+        self._translation_feedback = message
+        self._translation_path = None
+        self._translation_cloud_record = None
+        self._translation_pending.clear()
+        self._update_translation_controls()
+
+    def _display_synced_translations(self, translations: dict[str, str]) -> None:
+        for key, text in translations.items():
+            index = int(key)
+            if index in self._preview_inline_translations or not 0 <= index < len(self._preview_items):
+                continue
+            item = self._preview_items[index]
+            if item.get("translation") != text:
+                item["translation"] = text
+                self.transcript_list.item(index).setText(self._transcript_row_text(item))
+
+    @Slot()
+    def _sync_preview_translations(self) -> None:
+        if self._preview_cloud_record is not None and self._preview_translation_path is not None:
+            self._sync_cloud_translations(self._preview_cloud_record, self._preview_translation_path)
+
+    def _sync_cloud_translations(self, record: Path, path: Path, *, repeat_if_running: bool = False) -> None:
+        job = (record, path)
+        if job in self._cloud_translation_running:
+            if repeat_if_running:
+                self._cloud_translation_repeat.add(job)
+            return
+        self._cloud_translation_running.add(job)
+        self.cloud_translation.sync(
+            record, path, self.translation_cache, CLOUD_ROOT, CLOUD_RECORDINGS_DIR, self._parse_transcript_payload
+        )
+
+    @Slot(object, object, dict)
+    def _finish_cloud_translation_sync(self, record: Path, path: Path, incoming: dict[str, str]) -> None:
+        job = (record, path)
+        self._cloud_translation_running.discard(job)
+        if incoming:
+            cached = self.translation_cache.read(path)
+            changed = {key: text for key, text in incoming.items() if cached.get(key) != text}
+            try:
+                if changed:
+                    self.translation_cache.write(path, changed)
+            except OSError:
+                pass
+            if path == self._preview_translation_path:
+                self._display_synced_translations(incoming)
+                self._update_translation_controls()
+            if path == self._translation_path:
+                self._translation_pending.difference_update(incoming)
+        if job in self._cloud_translation_repeat:
+            self._cloud_translation_repeat.discard(job)
+            self._sync_cloud_translations(record, path)
+
+    def _update_translation_controls(self) -> None:
+        path = self._preview_translation_path
+        matching_job = path is not None and path == self._translation_path
+        missing = path is not None and any(not item.get("translation") for item in self._preview_items)
+        self.translation_button.setVisible(mac_translation_supported() and (missing or matching_job))
+        self.translation_button.setEnabled(self._translation_path is None or matching_job)
+        self.translation_button.setText("取消翻译" if matching_job else "翻译本篇")
+        if path is not None and path == self._translation_feedback_path:
+            status = self._translation_feedback
+        elif missing and self._translation_path is not None:
+            status = "正在翻译另一篇逐字稿…"
+        else:
+            status = ""
+        self.translation_status.setText(status)
+        self.translation_status.setVisible(bool(status))
+
+    def _set_playing_title(self, title: str) -> None:
+        self.playing_title.setText(title)
+        self.header_title.setText(title)
+
+    @staticmethod
+    def _playback_position_setting(record_key: str) -> str:
+        return f"playbackPositions/{sha256(record_key.encode()).hexdigest()}"
+
+    def _save_playback_position(self) -> None:
+        if self._playing_key is None:
+            return
+        position = self._pending_seek_position
+        if position is None:
+            if not self.media_player.isSeekable():
+                return
+            position = self.media_player.position()
+        if self._player_duration and position >= self._player_duration:
+            position = 0
+        self.settings.setValue(self._playback_position_setting(self._playing_key), position)
 
     def _load_preview_audio(self) -> None:
         if self._preview_media is None or self._playing_key == self._preview_key:
             return
+        self._save_playback_position()
         self.media_player.stop()
         self._playing_key = self._preview_key
-        self.playing_title.setText(self.reader_title.fullText())
+        self._set_playing_title(self.reader_title.fullText())
         self._transcript_items = self._preview_items
         self._transcript_starts = [round(float(item["start"]) * 1000) for item in self._transcript_items]
         self._transcript_ends = [round(float(item["end"]) * 1000) for item in self._transcript_items]
         self._active_transcript_row = -1
         self._pending_seek_position = None
+        self._play_after_pending_seek = False
         self._user_seeking = False
         self._reset_repeat_progress()
         self._on_player_duration_changed(0)
         self.current_time_label.setText("00:00")
+        position = self.settings.value(self._playback_position_setting(self._playing_key), 0, type=int)
         source = QUrl.fromLocalFile(self._preview_media)
         if self.media_player.source() == source:
             self.media_player.setPosition(0)
             self._on_player_duration_changed(self.media_player.duration())
         else:
             self.media_player.setSource(source)
+        if position > 0:
+            self._pending_seek_position = position
+            self._apply_pending_seek()
 
     @Slot()
     def _play_preview(self) -> None:
         self._load_preview_audio()
         if self._playing_key is not None:
+            if self._pending_seek_position is not None:
+                self._play_after_pending_seek = True
+                self._apply_pending_seek()
+                return
             if self.media_player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
                 self._toggle_playback()
 
@@ -2802,12 +3438,16 @@ class MainWindow(QMainWindow):
         self._load_preview_audio()
         self._reset_repeat_progress(self.transcript_list.row(item))
         self._pending_seek_position = position
-        self.media_player.setPosition(position)
-        self.media_player.play()
+        self._play_after_pending_seek = True
+        self._apply_pending_seek()
 
     @Slot()
     def _toggle_playback(self) -> None:
         if self._playing_key is None:
+            return
+        if self._pending_seek_position is not None:
+            self._play_after_pending_seek = not self._play_after_pending_seek
+            self._apply_pending_seek()
             return
         if (
             self.media_player.playbackState()
@@ -2865,25 +3505,33 @@ class MainWindow(QMainWindow):
         self.play_button.setText("❚❚" if playing else "▶")
         self.play_button.setAccessibleName("暂停" if playing else "播放")
 
-    @Slot(QMediaPlayer.MediaStatus)
-    def _on_media_status_changed(self, status: QMediaPlayer.MediaStatus) -> None:
-        if status not in {
-            QMediaPlayer.MediaStatus.LoadedMedia,
-            QMediaPlayer.MediaStatus.BufferedMedia,
-        }:
-            return
+    @Slot()
+    def _apply_pending_seek(self) -> None:
         if self._pending_seek_position is None:
+            return
+        if self.media_player.mediaStatus() not in (
+            QMediaPlayer.MediaStatus.LoadedMedia,
+            QMediaPlayer.MediaStatus.BufferingMedia,
+            QMediaPlayer.MediaStatus.BufferedMedia,
+            QMediaPlayer.MediaStatus.EndOfMedia,
+        ):
             return
         position = self._pending_seek_position
         self._pending_seek_position = None
-        self.media_player.setPosition(position)
-        self.media_player.play()
+        duration = self.media_player.duration()
+        if self.media_player.isSeekable():
+            self.media_player.setPosition(0 if duration and position >= duration else position)
+        if self._play_after_pending_seek:
+            self._play_after_pending_seek = False
+            self.media_player.play()
 
     def _on_player_error(
         self, error: QMediaPlayer.Error, message: str
     ) -> None:
         if error == QMediaPlayer.Error.NoError:
             return
+        self._pending_seek_position = None
+        self._play_after_pending_seek = False
         error_text = f"无法播放源文件：{message or '未知错误'}"
         self.statusBar().showMessage(error_text, 8000)
         if self._playing_key == self._preview_key:
@@ -2942,18 +3590,24 @@ class MainWindow(QMainWindow):
                 self._sync_bbc_record_in_reader(result_path, mobile_media_path)
             else:
                 try:
-                    mobile_media_path = self._sync_mobile_record(result_path, mobile_media_path)
+                    mobile_media_path = self._sync_mobile_record(
+                        result_path,
+                        mobile_media_path,
+                        move_media=is_url(self.source_edit.text().strip()),
+                    )
                     self.log_edit.appendPlainText(
                         f"• 手机听读文件已同步到 iCloud Drive/声迹/转写资料/{mobile_media_path.parent.name}"
                     )
                 except OSError as exc:
                     self.log_edit.appendPlainText(f"• iCloud 手机听读副本创建失败：{exc}")
-            self._register_history_record(
+            record = self._register_history_record(
                 result_path,
                 mobile_media_path,
                 transcript_items,
                 metadata,
             )
+            if record is not None and record.title_is_custom:
+                self._update_record_title(result_path, record.title)
 
     def _sync_bbc_record_in_reader(self, result_path: Path, media_path: Path) -> None:
         viewing_result = self._preview_key == str(result_path)
@@ -2994,7 +3648,9 @@ class MainWindow(QMainWindow):
                 temporary.unlink(missing_ok=True)
 
     @staticmethod
-    def _sync_mobile_record(result_path: Path, media_path: Path) -> Path:
+    def _sync_mobile_record(
+        result_path: Path, media_path: Path, *, move_media: bool
+    ) -> Path:
         """Create a compact iCloud folder containing only JSON and source audio."""
         if not CLOUD_ROOT.parent.is_dir():
             raise OSError("未找到已启用的 iCloud Drive 文件夹")
@@ -3003,8 +3659,17 @@ class MainWindow(QMainWindow):
         source = media_path.expanduser().resolve()
         audio_target = result_dir / source.name
         json_target = result_dir / "transcript.json"
-        if not audio_target.exists() or source != audio_target.resolve():
-            shutil.move(source, audio_target)
+        if source != audio_target.resolve():
+            if move_media:
+                shutil.move(source, audio_target)
+            else:
+                with NamedTemporaryFile(dir=result_dir, prefix=".", delete=False) as staging:
+                    temporary = Path(staging.name)
+                try:
+                    shutil.copy2(source, temporary)
+                    temporary.replace(audio_target)
+                finally:
+                    temporary.unlink(missing_ok=True)
         if result_path.resolve() != json_target.resolve():
             shutil.copy2(result_path, json_target)
         try:
@@ -3154,6 +3819,10 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         self._clear_bbc_batch()
+        self.cloud_translation_timer.stop()
+        self._cloud_translation_repeat.clear()
+        self.mac_translation.close()
+        self._save_playback_position()
         self.media_player.stop()
         event.accept()
 

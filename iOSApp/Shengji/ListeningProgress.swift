@@ -74,12 +74,14 @@ struct SavedRecord: Codable, Identifiable, Hashable {
         return formatter.date(from: "20" + code)
     }
 
-    static func newestEpisodeFirst(_ lhs: Self, _ rhs: Self) -> Bool {
-        let lhsDate = lhs.publishedDate ?? lhs.addedAt
-        let rhsDate = rhs.publishedDate ?? rhs.addedAt
-        if lhsDate != rhsDate { return lhsDate > rhsDate }
-        if lhs.addedAt != rhs.addedAt { return lhs.addedAt > rhs.addedAt }
-        return lhs.storageKey < rhs.storageKey
+    static func newestEpisodesFirst(_ records: [Self]) -> [Self] {
+        records.map { record in
+            (record: record, date: record.publishedDate ?? record.addedAt, key: record.storageKey)
+        }.sorted { lhs, rhs in
+            if lhs.date != rhs.date { return lhs.date > rhs.date }
+            if lhs.record.addedAt != rhs.record.addedAt { return lhs.record.addedAt > rhs.record.addedAt }
+            return lhs.key < rhs.key
+        }.map(\.record)
     }
 }
 

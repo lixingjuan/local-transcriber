@@ -26,7 +26,7 @@ struct ListeningProgressCheck {
         precondition(old.bbcProgramme == .sixMinuteEnglish && realEasy.bbcProgramme == .realEasyEnglish)
         precondition(realEasy.publishedDate == old.publishedDate)
         precondition(!old.isSameRecording(as: realEasy) && library.entry(for: realEasy) == nil)
-        precondition([old, next].sorted(by: SavedRecord.newestEpisodeFirst).map(\.title) == ["B", "A"])
+        precondition(SavedRecord.newestEpisodesFirst([old, next]).map(\.title) == ["B", "A"])
 
         library.save(for: refreshed, position: 86)
         library.save(for: next, position: 43)

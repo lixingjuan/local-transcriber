@@ -1,17 +1,23 @@
 import json
 import os
+import sys
 import tempfile
 import unittest
+import wave
+from hashlib import sha256
 from pathlib import Path
 from threading import Event
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QCoreApplication, QEvent, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QSettings, Qt, QVariantAnimation
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFrame, QLabel, QMessageBox, QPushButton, QStyle, QStyleOptionComboBox
+from PySide6.QtWidgets import (
+    QApplication, QDialog, QDialogButtonBox, QFrame, QLabel, QLineEdit, QMenu,
+    QMessageBox, QPushButton, QStyle, QStyleOptionComboBox,
+)
 
 from bbc_learning import REAL_EASY_ENGLISH, Episode
 from desktop_app import (
@@ -176,7 +182,10 @@ class DesktopAppTests(unittest.TestCase):
             def listed_records():
                 titles_and_dates = []
                 for index in range(window.library.record_list.count()):
-                    title, details = window.library.record_list.item(index).text().splitlines()
+                    item = window.library.record_list.item(index)
+                    if not item.data(Qt.ItemDataRole.UserRole):
+                        continue
+                    title, details = item.text().splitlines()
                     titles_and_dates.append((title, details.split("  ·  ", 1)[0]))
                 return titles_and_dates
 
@@ -198,6 +207,65 @@ class DesktopAppTests(unittest.TestCase):
             self.assertEqual(store.get(older.id).result_path, str(moved.resolve()))
             self.assertEqual(listed_records(), expected)
 
+    def test_history_disclosure_is_independent_and_search_temporarily_expands_groups(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = HistoryStore(root / "history.json")
+            for folder, title in (("BBC-6ME-261126", "Long episode"), ("BBC-REE-261120", "Tea"), ("local", "Interview")):
+                store.upsert(title=title, result_path=root / folder / "transcript.json", media_path=root / "audio.mp3")
+            library = HistoryLibrary(store.list_records())
+            self.addCleanup(library.close)
+            library.show()
+            self.app.processEvents()
+            saved = []
+            opened = []
+            library.collapsed_groups_changed.connect(saved.append)
+            library.open_requested.connect(opened.append)
+
+            def row(prefix):
+                return next(library.record_list.item(i) for i in range(library.record_list.count())
+                            if library.record_list.item(i).text().startswith(prefix))
+
+            heading = row("BBC · 6 Minute English")
+            button = library.record_list.itemWidget(heading)
+            animation = button.findChild(QVariantAnimation)
+            episode = row("Long episode")
+            full_height = library.record_list.visualItemRect(episode).height()
+            QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+            animation.setCurrentTime(animation.duration() // 2)
+            self.assertFalse(episode.isHidden())
+            self.assertGreater(library.record_list.visualItemRect(episode).height(), 0)
+            self.assertLess(library.record_list.visualItemRect(episode).height(), full_height)
+            animation.setCurrentTime(0)
+            self.assertTrue(episode.isHidden())
+            self.assertFalse(row("Tea").isHidden())
+            self.assertFalse(row("Interview").isHidden())
+            self.assertEqual(saved, [["6-minute-english"]])
+            self.assertEqual(opened, [])
+
+            library.set_records(store.list_records())
+            self.assertTrue(row("Long episode").isHidden())
+            library.search.setText("Long")
+            self.assertFalse(row("Long episode").isHidden())
+            library.search.clear()
+            self.assertTrue(row("Long episode").isHidden())
+            button = library.record_list.itemWidget(row("BBC · 6 Minute English"))
+            animation = button.findChild(QVariantAnimation)
+            button.click()
+            animation.setCurrentTime(animation.duration() // 2)
+            episode = row("Long episode")
+            partial_height = library.record_list.visualItemRect(episode).height()
+            self.assertGreater(partial_height, 0)
+            self.assertLess(partial_height, full_height)
+            button.click()
+            self.assertEqual(library.record_list.visualItemRect(episode).height(), partial_height)
+            animation.setCurrentTime(0)
+            self.assertTrue(episode.isHidden())
+            button.click()
+            self.assertEqual(saved[-1], [])
+            library.set_records(store.list_records())
+            self.assertFalse(row("Long episode").isHidden())
+
     def test_bbc_batch_skips_imported_and_continues_after_episode_failure(self):
         base = "https://www.bbc.co.uk/learningenglish/english/features/6-minute-english_2026/ep-"
         episodes = [Episode(identity, identity, base + identity) for identity in ("261126", "261119", "261112")]
@@ -210,7 +278,7 @@ class DesktopAppTests(unittest.TestCase):
             window.output_edit.setText(str(root / "output"))
             original_lookup = window._bbc_result
 
-            def resolve_episode_by_url(url, selected):
+            def resolve_episode_by_url(url, selected, *, report=None):
                 if url == episodes[1].url:
                     raise RuntimeError("音频暂不可用")
                 return selected
@@ -275,7 +343,7 @@ class DesktopAppTests(unittest.TestCase):
                 patch.object(window, "_bbc_result", return_value=None),
                 patch.object(window, "_sync_bbc_record_in_reader"),
                 patch.object(window, "_show_transcript_result"),
-                patch("desktop_app.resolve_episode", side_effect=lambda url, episode: episode),
+                patch("desktop_app.resolve_episode", side_effect=lambda url, episode, **_: episode),
                 patch("desktop_app.download_episode_audio", side_effect=download),
                 patch("desktop_app.load_whisper_model", return_value=object()) as load,
                 patch("desktop_app.transcribe", side_effect=transcribe_episode),
@@ -381,7 +449,7 @@ class DesktopAppTests(unittest.TestCase):
                 patch.object(window, "_sync_bbc_record_in_reader"),
                 patch.object(window.media_player, "stop", wraps=window.media_player.stop) as stop,
                 patch.object(window.media_player, "pause", wraps=window.media_player.pause) as pause,
-                patch("desktop_app.resolve_episode", side_effect=lambda url, episode: episode),
+                patch("desktop_app.resolve_episode", side_effect=lambda url, episode, **_: episode),
                 patch("desktop_app.download_episode_audio", side_effect=download),
                 patch("desktop_app.transcribe", return_value=([TranscriptSegment(0, 1, "Imported")], [], {})),
             ):
@@ -393,7 +461,8 @@ class DesktopAppTests(unittest.TestCase):
                     window.library.search.setText(saved[1].title)
                     window.library.record_list.itemClicked.emit(window.library.record_list.currentItem())
                     self.assertEqual(window.reader_title.fullText(), saved[1].title)
-                    self.assertEqual(window.media_player.source().toLocalFile(), saved[0].media_path)
+                    self.assertEqual(window.media_player.source().toLocalFile(), saved[1].media_path)
+                    stop.reset_mock()
                     window.task_button.click()
                     self.assertFalse(window.execution_page.isHidden())
                     window.task_button.click()
@@ -407,8 +476,8 @@ class DesktopAppTests(unittest.TestCase):
                 self.assertIs(window.page_stack.currentWidget(), window.reader_page)
                 self.assertTrue(window.execution_page.isHidden())
                 self.assertEqual(window.reader_title.fullText(), saved[1].title)
-                self.assertEqual(window.media_player.source().toLocalFile(), saved[0].media_path)
-                self.assertEqual(window._transcript_items[0]["text"], saved[0].title)
+                self.assertEqual(window.media_player.source().toLocalFile(), saved[1].media_path)
+                self.assertEqual(window._transcript_items[0]["text"], saved[1].title)
                 self.assertEqual(window.source_edit.text(), episodes[1].url)
                 self.assertIn("2/2", window.task_button.text())
                 stop.assert_not_called()
@@ -477,9 +546,31 @@ class DesktopAppTests(unittest.TestCase):
         window = MainWindow()
 
         self.assertEqual(APP_DISPLAY_NAME, "声迹")
-        self.assertEqual(window.windowTitle(), "声迹")
+        self.assertEqual(window.windowTitle(), "" if sys.platform == "darwin" else "声迹")
         self.assertEqual(INTERNAL_APP_NAME, "本地音视频转文字")
         self.assertFalse(window.windowIcon().isNull())
+
+    @unittest.skipUnless(sys.platform == "darwin" and hasattr(Qt.WindowType, "ExpandedClientAreaHint"),
+                         "requires expanded macOS window chrome")
+    def test_mac_header_keeps_toggle_fixed_and_title_aligned(self):
+        window = MainWindow()
+        self.addCleanup(window.close)
+        window.show()
+        self.app.processEvents()
+        background = window.centralWidget()
+        toggle = window.library_toggle.mapTo(background, window.library_toggle.rect().topLeft())
+        if self.app.platformName() == "cocoa":
+            self.assertEqual(background.y(), 0)
+        self.assertTrue(window.windowFlags() & Qt.WindowType.NoTitleBarBackgroundHint)
+        self.assertEqual(window.header_title.mapTo(background, window.header_title.rect().topLeft()).x(),
+                         window.main_area.mapTo(background, window.main_area.rect().topLeft()).x())
+
+        window.library_toggle.click()
+        QTest.qWait(260)
+        self.assertTrue(window.library.isHidden())
+        self.assertEqual(window.library_toggle.mapTo(background, window.library_toggle.rect().topLeft()), toggle)
+        self.assertGreater(window.header_title.mapTo(background, window.header_title.rect().topLeft()).x(),
+                           toggle.x() + window.library_toggle.width())
 
     def test_elided_title_adapts_to_available_width(self):
         title = "A very long transcription title that should adapt to the window"
@@ -505,9 +596,15 @@ class DesktopAppTests(unittest.TestCase):
         self.assertFalse(window.workspace_page.isVisibleTo(window))
         self.assertEqual(window.initial_content.width(), 760)
         self.assertEqual(window.drop_area.height(), 244)
-        self.assertEqual(window.library_toggle.text(), "收起记录")
-        self.assertEqual(window.open_result_button.text(), "导入 JSON")
-        self.assertEqual(window.open_result_button.objectName(), "linkButton")
+        self.assertEqual(window.library_toggle.text(), "")
+        self.assertFalse(window.library_toggle.icon().isNull())
+        self.assertEqual(window.library_toggle.accessibleName(), "收起转写记录")
+        self.assertIs(window.new_transcription_button.parentWidget(), window.library)
+        self.assertEqual(window.new_transcription_button.text(), "新建转写")
+        self.assertFalse(window.new_transcription_button.icon().isNull())
+        file_menu = window.menuBar().actions()[0].menu()
+        self.assertIn(window.open_result_action, file_menu.actions())
+        self.assertEqual(window.open_result_action.text(), "打开已有转写…")
         self.assertFalse(window.home_brand_icon.pixmap().isNull())
 
     def test_home_content_stays_readable_in_wide_window_without_animation(self):
@@ -588,6 +685,141 @@ class DesktopAppTests(unittest.TestCase):
             self.assertEqual(len(records), 1)
             self.assertEqual(records[0].title, "meeting")
 
+    def test_history_menu_renames_record_and_preserves_title_on_reimport(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            store = HistoryStore(folder / "history.json")
+            window = MainWindow(store)
+            self.addCleanup(window.close)
+            media = folder / "meeting.mp3"
+            media.touch()
+            result = folder / "meeting.json"
+            result.write_text(json.dumps({
+                "metadata": {"source": str(media)},
+                "segments": [{"start": 0, "end": 1, "text": "Hello"}],
+            }), encoding="utf-8")
+            self.assertTrue(window._open_existing_result_path(result))
+            original, = store.list_records()
+
+            class RenameMenu(QMenu):
+                def exec(self, _position):
+                    return next(action for action in self.actions() if action.text() == "修改标题…")
+
+            def enter_title(dialog):
+                edit = dialog.findChild(QLineEdit)
+                save = dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Save)
+                self.assertEqual(edit.text(), original.title)
+                edit.setText("  ")
+                self.assertFalse(save.isEnabled())
+                edit.setText("  项目复盘  ")
+                save.click()
+                return dialog.result()
+
+            class RenameDialog(QDialog):
+                def exec(self):
+                    return enter_title(self)
+
+            records = window.library.record_list
+            position = records.visualItemRect(records.currentItem()).center()
+            with patch("desktop_app.QMenu", RenameMenu), patch("desktop_app.QDialog", RenameDialog):
+                records.customContextMenuRequested.emit(position)
+
+            renamed = HistoryStore(store.path).get(original.id)
+            self.assertEqual(renamed.title, "项目复盘")
+            self.assertEqual(renamed.created_at, original.created_at)
+            self.assertEqual(renamed.last_opened_at, original.last_opened_at)
+            self.assertEqual(renamed.result_path, original.result_path)
+            self.assertEqual(renamed.media_path, original.media_path)
+            self.assertEqual(records.currentItem().text().splitlines()[0], renamed.title)
+            self.assertEqual(window.reader_title.fullText(), renamed.title)
+            self.assertEqual(window.playing_title.fullText(), renamed.title)
+
+            self.assertTrue(window._open_existing_result_path(result))
+            self.assertEqual(store.get(original.id).title, renamed.title)
+            self.assertEqual(window.reader_title.fullText(), renamed.title)
+            self.assertEqual(len(store.list_records()), 1)
+
+    def test_history_click_switches_and_plays_only_when_record_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            store = HistoryStore(folder / "history.json")
+            saved = []
+            for title in ("First", "Second"):
+                media = folder / f"{title}.mp3"
+                media.touch()
+                result = folder / f"{title}.json"
+                result.write_text(json.dumps({
+                    "metadata": {"source": str(media)},
+                    "segments": [{"start": 0, "end": 1, "text": title}],
+                }), encoding="utf-8")
+                saved.append(store.upsert(title=title, result_path=result, media_path=media))
+            window = MainWindow(store)
+            self.assertEqual(window.header_title.fullText(), "")
+            self.addCleanup(window.close)
+            window._open_history_record(saved[0].id)
+            window.library.search.setText(saved[1].title)
+            window.show()
+            self.app.processEvents()
+
+            records = window.library.record_list
+            position = records.visualItemRect(records.currentItem()).center()
+            with patch.object(window.media_player, "play") as play:
+                QTest.mouseClick(records.viewport(), Qt.MouseButton.LeftButton, pos=position)
+                self.assertEqual(window.reader_title.fullText(), saved[1].title)
+                self.assertEqual(window.media_player.source().toLocalFile(), saved[1].media_path)
+                self.assertEqual(window.playing_title.fullText(), saved[1].title)
+                self.assertEqual(window.header_title.fullText(), saved[1].title)
+                play.assert_called_once_with()
+
+                position = records.visualItemRect(records.currentItem()).center()
+                QTest.mouseClick(records.viewport(), Qt.MouseButton.LeftButton, pos=position)
+                play.assert_called_once_with()
+
+    def test_history_playback_resumes_position_after_switching_records(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = HistoryStore(root / "history.json")
+            records = []
+            for title in ("First", "Second"):
+                media = root / f"{title}.wav"
+                with wave.open(str(media), "wb") as samples:
+                    samples.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+                    samples.writeframes(bytes(8 * 8000 * 2))
+                result = root / f"{title}.json"
+                result.write_text(json.dumps({
+                    "metadata": {"source": str(media)},
+                    "segments": [{"start": 0, "end": 8, "text": title}],
+                }), encoding="utf-8")
+                records.append(store.upsert(title=title, result_path=result, media_path=media))
+            window = MainWindow(store)
+            self.addCleanup(window.close)
+            window.settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
+            window.audio_output.setMuted(True)
+
+            def wait_until(predicate):
+                for _ in range(100):
+                    if predicate():
+                        return
+                    QTest.qWait(20)
+                self.assertTrue(predicate())
+
+            window.library.open_requested.emit(records[0].id)
+            wait_until(window.media_player.isSeekable)
+            window.media_player.pause()
+            window.media_player.setPosition(3200)
+            wait_until(lambda: window.media_player.position() == 3200)
+            window.library.open_requested.emit(records[0].id)
+            self.assertEqual(window.media_player.playbackState(), QMediaPlayer.PlaybackState.PausedState)
+            self.assertEqual(window.media_player.position(), 3200)
+
+            window.library.open_requested.emit(records[1].id)
+            self.assertEqual(window.media_player.source().toLocalFile(), records[1].media_path)
+            window.library.open_requested.emit(records[0].id)
+            wait_until(lambda: window.media_player.isSeekable() and window.media_player.position() >= 3200)
+            self.assertEqual(window.header_title.fullText(), records[0].title)
+            self.assertEqual(window.media_player.playbackState(), QMediaPlayer.PlaybackState.PlayingState)
+            window.close()
+
     def test_completed_transcription_is_added_to_history(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
@@ -652,6 +884,7 @@ class DesktopAppTests(unittest.TestCase):
                 segment_count=1,
             )
             window = MainWindow(history_store)
+            window.library.search.setText(record.title)
             window.library.record_list.itemClicked.emit(window.library.record_list.currentItem())
 
             self.assertIs(window.page_stack.currentWidget(), window.reader_page)
@@ -739,6 +972,54 @@ class DesktopAppTests(unittest.TestCase):
         window.output_name_edit.setText("My Custom Name")
         window._apply_link_title(url, "A New Remote Title")
         self.assertEqual(window.output_name_edit.text(), "My Custom Name")
+
+    def test_local_and_link_transcriptions_use_the_same_output_layout(self):
+        window = MainWindow()
+        self.addCleanup(window.close)
+        url = "https://example.com/video"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            window.history_store = HistoryStore(root / "history.json")
+            for remote in (False, True):
+                with self.subTest(remote=remote):
+                    task = root / ("remote" if remote else "local")
+                    task.mkdir()
+                    media = task / "Talk: Part 1.mp3"
+                    media.write_bytes(b"sample audio")
+                    output = task / "output"
+                    cloud = task / "cloud"
+                    cloud_recordings = cloud / "转写资料"
+                    source = url if remote else str(media)
+                    with patch.object(window, "_load_link_title"):
+                        window.set_source(source)
+                    if remote:
+                        window._apply_link_title(url, media.stem)
+                    self.assertEqual(window.output_name_edit.text(), "Talk_ Part 1")
+                    worker = TranscriptionWorker(
+                        source, "small", "en", output, False, None,
+                        output_name=window.output_name_edit.text(),
+                    )
+                    worker.completed.connect(window._on_completed)
+                    with (
+                        patch("desktop_app.download_audio", return_value=media),
+                        patch("desktop_app.transcribe", return_value=(
+                            [TranscriptSegment(0.0, 1.0, "Hello!")], [],
+                            {"source": str(media)},
+                        )),
+                        patch("desktop_app.CLOUD_ROOT", cloud),
+                        patch("desktop_app.CLOUD_RECORDINGS_DIR", cloud_recordings),
+                    ):
+                        worker.run()
+
+                    result = output / "Talk_ Part 1"
+                    self.assertEqual(window.last_output_dir, result)
+                    self.assertTrue((result / "Talk_ Part 1.json").is_file())
+                    mobile = cloud_recordings / result.name
+                    mobile_media = mobile / media.name
+                    self.assertEqual(mobile_media.read_bytes(), b"sample audio")
+                    payload = json.loads((mobile / "transcript.json").read_text())
+                    self.assertEqual(payload["metadata"]["source"], str(mobile_media))
+                    self.assertEqual(media.exists(), not remote)
 
     def test_output_name_validation_controls_start_action(self):
         window = MainWindow()
@@ -865,19 +1146,25 @@ class DesktopAppTests(unittest.TestCase):
         window.library.search.setText("tea")
         self.app.processEvents()
         initial_width = window.reader_page.width()
+        initial_library_width = window.library.width()
         source = window.media_player.source()
         window.library_toggle.click()
-        self.app.processEvents()
+        self.assertFalse(window.library.isHidden())
+        QTest.qWait(60)
+        self.assertLess(window.library.width(), initial_library_width)
+        QTest.qWait(180)
         self.assertTrue(window.library.isHidden())
-        self.assertEqual(window.library_toggle.text(), "展开记录")
+        self.assertEqual(window.library_toggle.toolTip(), "展开转写记录")
+        self.assertFalse(window.library_toggle.isChecked())
         self.assertGreater(window.reader_page.width(), initial_width)
         self.assertEqual(window.media_player.source(), source)
         self.assertEqual(window.transcript_list.count(), 1)
         window.library_toggle.click()
-        self.app.processEvents()
+        QTest.qWait(240)
         self.assertFalse(window.library.isHidden())
         self.assertEqual(window.library.search.text(), "tea")
-        self.assertEqual(window.library_toggle.text(), "收起记录")
+        self.assertEqual(window.library_toggle.toolTip(), "收起转写记录")
+        self.assertTrue(window.library_toggle.isChecked())
 
     def test_player_stays_below_reader_with_task_sidebar_open(self):
         window = MainWindow()
@@ -941,6 +1228,104 @@ class DesktopAppTests(unittest.TestCase):
             self.assertLess(button.geometry().bottom(), window.transcript_list.geometry().top())
             self.assertFalse(any(button.geometry().intersects(other.geometry()) for other in buttons[:index]))
 
+    def test_mac_translation_streams_by_segment_and_reopens_cached_transcript(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            helper = root / "translation-helper"
+            helper.write_text(f"""#!{sys.executable}
+import json
+import sys
+
+job = json.load(sys.stdin)
+assert job["sourceLanguage"] == "en"
+assert [segment["index"] for segment in job["segments"]] == [1]
+print(json.dumps({{"translations": {{"1": "第二段", "0": "不应覆盖", "9": "无效段落"}}}}), flush=True)
+print(json.dumps({{"done": True}}), flush=True)
+""", encoding="utf-8")
+            helper.chmod(0o755)
+            original = [
+                {"start": 0.0, "end": 1.0, "text": "First", "translation": "已有第一段译文"},
+                {"start": 1.0, "end": 2.0, "text": "Second"},
+            ]
+            window = MainWindow(HistoryStore(root / "history.json"))
+            self.addCleanup(window.close)
+            with (
+                patch("desktop_app.mac_translation_supported", return_value=True),
+                patch.dict(os.environ, {"SHENGJI_TRANSLATION_HELPER": str(helper)}),
+            ):
+                window._show_transcript_result(
+                    str(root / "audio.mp3"), [item.copy() for item in original],
+                    record_key="first.json", source_language="en",
+                )
+                window.translation_button.click()
+                self.assertEqual(window.translation_button.text(), "取消翻译")
+                window._show_transcript_result(
+                    str(root / "other.mp3"), [{"start": 0.0, "end": 1.0, "text": "Other"}],
+                    record_key="other.json",
+                )
+                self.assertFalse(window.translation_button.isEnabled())
+                for _ in range(100):
+                    if window._translation_path is None:
+                        break
+                    QTest.qWait(20)
+                self.assertIsNone(window._translation_path)
+                self.assertNotIn("第二段", window.transcript_list.item(0).text())
+                self.assertEqual(window.media_player.source().toLocalFile(), str(root / "audio.mp3"))
+                window._show_transcript_result(
+                    str(root / "audio.mp3"), original, record_key="first.json", source_language="en",
+                )
+                self.assertIn("已有第一段译文", window.transcript_list.item(0).text())
+                self.assertIn("第二段", window.transcript_list.item(1).text())
+                self.assertTrue(window.translation_button.isHidden())
+
+    def test_mac_merges_cloud_translations_with_local_cache_for_matching_transcript(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cloud_root = root / "Cloud"
+            grouped = cloud_root / "转写资料"
+            cloud_folder = grouped / "BBC-6ME-261126"
+            cloud_folder.mkdir(parents=True)
+            result = root / "Local" / cloud_folder.name / "transcript.json"
+            result.parent.mkdir(parents=True)
+            media = result.with_suffix(".mp3")
+            media.touch()
+            segments = [{"start": 0, "end": 1, "text": "First"}, {"start": 1, "end": 2, "text": "Second"}]
+            result.write_text(json.dumps({"metadata": {"source": str(media)}, "segments": segments}), encoding="utf-8")
+            cloud_json = cloud_folder / "transcript.json"
+            data = json.dumps({"metadata": {"source": "audio.mp3"}, "segments": segments}).encode()
+            cloud_json.write_bytes(data)
+            shared = cloud_folder / "译文" / sha256(data).hexdigest()
+            shared.mkdir(parents=True)
+            (shared / "00000000-0000-4000-8000-000000000001.zh-Hans.json").write_text(
+                json.dumps({"0": "手机译文", "99": "无效段落"}), encoding="utf-8"
+            )
+            window = MainWindow(HistoryStore(root / "history.json"))
+            self.addCleanup(window.close)
+            items, _ = window._parse_transcript_payload({"segments": segments})
+            cache = window.translation_cache
+            cache.write(cache.path_for(items), {"1": "Mac 译文"})
+            with (
+                patch("desktop_app.CLOUD_ROOT", cloud_root),
+                patch("desktop_app.CLOUD_RECORDINGS_DIR", grouped),
+            ):
+                self.assertTrue(window._open_existing_result_path(result))
+                for _ in range(100):
+                    if not window._cloud_translation_running:
+                        break
+                    QTest.qWait(20)
+                self.assertFalse(window._cloud_translation_running)
+            self.assertIn("手机译文", window.transcript_list.item(0).text())
+            self.assertIn("Mac 译文", window.transcript_list.item(1).text())
+            self.assertEqual(cache.read(cache.path_for(items)), {"0": "手机译文", "1": "Mac 译文"})
+            own = shared / f"{cache.device_id()}.zh-Hans.json"
+            self.assertEqual(json.loads(own.read_text()), {"1": "Mac 译文"})
+
+            # A copy with changed segments must not be paired with the open local transcript.
+            cloud_json.write_text(json.dumps({"segments": [segments[1], segments[0]]}), encoding="utf-8")
+            self.assertEqual(window.cloud_translation._synchronize(
+                result, cache.path_for(items), cache, cloud_root, grouped, window._parse_transcript_payload
+            ), {})
+
     def test_playback_position_highlights_current_segment(self):
         window = MainWindow()
         window._show_transcript_result(
@@ -966,6 +1351,15 @@ class DesktopAppTests(unittest.TestCase):
 
             def setPosition(self, position):
                 self.position = position
+
+            def isSeekable(self):
+                return True
+
+            def duration(self):
+                return 5000
+
+            def mediaStatus(self):
+                return QMediaPlayer.MediaStatus.LoadedMedia
 
             def play(self):
                 self.played = True

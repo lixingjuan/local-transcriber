@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
@@ -25,6 +25,7 @@ class TranscriptionRecord:
     segment_count: int = 0
     language: str = ""
     model: str = ""
+    title_is_custom: bool = False
 
     @classmethod
     def from_dict(cls, value: object) -> TranscriptionRecord | None:
@@ -42,6 +43,7 @@ class TranscriptionRecord:
                 segment_count=int(value.get("segment_count", 0)),
                 language=str(value.get("language", "")),
                 model=str(value.get("model", "")),
+                title_is_custom=value.get("title_is_custom") is True,
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -79,6 +81,9 @@ class HistoryStore:
         if existing is None:
             existing = next((item for item in records if item.result_path == resolved_result), None)
         now = _now()
+        title_is_custom = existing is not None and existing.title_is_custom
+        if existing is not None and title_is_custom:
+            title = existing.title
         record = TranscriptionRecord(
             id=existing.id if existing else uuid4().hex,
             title=title.strip() or result_path.stem,
@@ -90,11 +95,28 @@ class HistoryStore:
             segment_count=max(0, int(segment_count)),
             language=language,
             model=model,
+            title_is_custom=title_is_custom,
         )
         records = [item for item in records if item.id != record.id and item.result_path != resolved_result]
         records.append(record)
         self._write(records)
         return record
+
+    def rename_title(self, record_id: str, title: str) -> TranscriptionRecord | None:
+        title = title.strip()
+        if not title:
+            raise ValueError("Title cannot be blank")
+        records = self._load()
+        for index, record in enumerate(records):
+            if record.id != record_id:
+                continue
+            if record.title == title:
+                return record
+            updated = replace(record, title=title, title_is_custom=True)
+            records[index] = updated
+            self._write(records)
+            return updated
+        return None
 
     def remove(self, record_id: str) -> bool:
         records = self._load()

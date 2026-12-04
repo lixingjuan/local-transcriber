@@ -5,9 +5,11 @@ from email.message import Message
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import URLError
+from urllib.request import HTTPHandler, HTTPSHandler, ProxyHandler, Request, build_opener
+from urllib.response import addinfourl
 
 from bbc_learning import (
-    FEED_URL, PROGRAMME_URL, REAL_EASY_ENGLISH, Episode, catalogue_programme, download_episode_audio, episode_id,
+    FEED_URL, PROGRAMME_URL, REAL_EASY_ENGLISH, Episode, _read, catalogue_programme, download_episode_audio, episode_id,
     fetch_catalog, parse_episode, resolve_episode,
 )
 
@@ -17,6 +19,7 @@ EPISODE_URL = (
 )
 AUDIO_URL = "https://downloads.bbc.co.uk/learningenglish/example.mp3"
 WORKSHEET_URL = "https://downloads.bbc.co.uk/learningenglish/example_worksheet.pdf"
+CDN_URL = "http://bbc.pdn.tritondigital.com/audio/example.mp3"
 REAL_EASY_URL = REAL_EASY_ENGLISH.url + "/261127"
 PAGE = f"""
 <meta property="og:title" content="BBC Learning English - 6 Minute English / Can apps teach you a language?">
@@ -29,6 +32,26 @@ FEED = f"""<rss><channel><item><title>Can apps teach you a language?</title>
 <description><![CDATA[Find a transcript: <a href="{EPISODE_URL}">BBC</a>]]></description>
 <enclosure url="{AUDIO_URL}" type="audio/mpeg"/>
 </item></channel></rss>"""
+
+
+class StubAudioTransport(HTTPHandler, HTTPSHandler):
+    def __init__(self, responses):
+        super().__init__()
+        self.responses = responses
+        self.visited = []
+
+    def respond(self, request):
+        url = request.full_url
+        self.visited.append(url)
+        code, headers, data = self.responses[url]
+        message = Message()
+        for key, value in headers.items():
+            message[key] = value
+        response = addinfourl(io.BytesIO(data), message, url, code)
+        response.msg = "test response"
+        return response
+
+    http_open = https_open = respond
 
 
 class BBCSourceTests(unittest.TestCase):
@@ -83,10 +106,58 @@ class BBCSourceTests(unittest.TestCase):
 
         with patch("bbc_learning._read", side_effect=read):
             catalog = fetch_catalog()
-            episode = resolve_episode(EPISODE_URL)
+            notes = []
+            episode = resolve_episode(EPISODE_URL, report=notes.append)
         self.assertEqual(catalog[0].id, episode.id)
         self.assertEqual(episode.audio_url, AUDIO_URL)
         self.assertFalse(episode.worksheet_url)
+        self.assertTrue(notes[0].startswith("单集网页读取失败"))
+        self.assertIn("改用 BBC 播客 RSS 音频", notes)
+
+    def test_audio_accepts_bbc_triton_redirect_chain(self):
+        secure_cdn = CDN_URL.replace("http:", "https:")
+        transport = StubAudioTransport({
+            AUDIO_URL: (302, {"Location": secure_cdn}, b""),
+            secure_cdn: (302, {"Location": CDN_URL}, b""),
+            CDN_URL: (200, {"Content-Type": "audio/mpeg"}, b"sample audio"),
+        })
+        with tempfile.TemporaryDirectory() as temp, patch(
+            "bbc_learning.build_opener", side_effect=lambda redirects: build_opener(ProxyHandler({}), transport, redirects)
+        ):
+            episode = Episode("260910", "Title", EPISODE_URL, audio_url=AUDIO_URL)
+            path = download_episode_audio(episode, Path(temp), lambda: False)
+            self.assertEqual(path.name, "audio.mp3")
+            self.assertEqual(path.read_bytes(), b"sample audio")
+        self.assertEqual(transport.visited, [AUDIO_URL, secure_cdn, CDN_URL])
+
+    def test_audio_blocks_untrusted_redirect_before_requesting_it(self):
+        for other in (CDN_URL.replace(".com/", ".com.invalid/"), CDN_URL.replace(".com/", ".com:8080/")):
+            with self.subTest(other=other):
+                transport = StubAudioTransport({AUDIO_URL: (302, {"Location": other}, b"")})
+                with tempfile.TemporaryDirectory() as temp, patch(
+                    "bbc_learning.build_opener", side_effect=lambda redirects: build_opener(ProxyHandler({}), transport, redirects)
+                ):
+                    episode = Episode("260910", "Title", EPISODE_URL, audio_url=AUDIO_URL)
+                    with self.assertRaisesRegex(ValueError, "未允许的域名"):
+                        download_episode_audio(episode, Path(temp), lambda: False)
+                self.assertEqual(transport.visited, [AUDIO_URL])
+
+    def test_triton_response_must_be_audio_and_is_not_allowed_for_pages(self):
+        transport = StubAudioTransport({
+            AUDIO_URL: (302, {"Location": CDN_URL}, b""),
+            CDN_URL: (200, {"Content-Type": "text/html"}, b"<html>Error</html>"),
+        })
+        with tempfile.TemporaryDirectory() as temp, patch(
+            "bbc_learning.build_opener", side_effect=lambda redirects: build_opener(ProxyHandler({}), transport, redirects)
+        ):
+            episode = Episode("260910", "Title", EPISODE_URL, audio_url=AUDIO_URL)
+            with self.assertRaisesRegex(RuntimeError, "没有返回可播放的音频"):
+                download_episode_audio(episode, Path(temp), lambda: False)
+            self.assertEqual(list(Path(temp).iterdir()), [])
+
+        with patch("bbc_learning.urlopen", return_value=transport.respond(Request(CDN_URL))):
+            with self.assertRaisesRegex(ValueError, "跳转到了 BBC 之外"):
+                _read(EPISODE_URL)
 
     def test_cancelled_download_leaves_no_partial_file(self):
         episode = Episode("260910", "Title", EPISODE_URL, audio_url=AUDIO_URL)

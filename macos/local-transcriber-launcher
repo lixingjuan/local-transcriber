@@ -13,4 +13,8 @@ if [[ ! -x "${python_bin}" || ! -f "${app_script}" ]]; then
 fi
 
 cd "${project_root}" || exit 1
+translation_helper="${launcher_dir}/../Resources/ShengjiTranslation.app/Contents/MacOS/shengji-translate"
+if [[ -x "${translation_helper}" ]]; then
+    export SHENGJI_TRANSLATION_HELPER="${translation_helper:A}"
+fi
 exec "${python_bin}" "${app_script}" "$@"
