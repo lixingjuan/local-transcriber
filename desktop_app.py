@@ -1003,8 +1003,16 @@ class BbcBatch:
         return self._downloads[current.folder]
 
     @property
-    def active_downloads(self) -> int:
-        return sum(future.running() for future in self._downloads.values())
+    def current_number(self) -> int:
+        return self.total - len(self.remaining)
+
+    @property
+    def active_prefetch_numbers(self) -> list[int]:
+        return [
+            number
+            for number, episode in enumerate(self.remaining[:2], start=self.current_number + 1)
+            if (future := self._downloads.get(episode.folder)) is not None and future.running()
+        ]
 
     def close_downloads(self) -> None:
         self._cancel_downloads.set()
@@ -2362,7 +2370,12 @@ class MainWindow(QMainWindow):
     @Slot(str)
     def _on_stage(self, stage: str) -> None:
         self.status_label.setText(stage)
-        self.execution_title.setText(stage.rstrip("…"))
+        title = stage.rstrip("…")
+        if self._bbc_batch:
+            if title == "正在下载 BBC 音频":
+                title = "正在准备音频"
+            title = f"第 {self._bbc_batch.current_number} 期 · {title}"
+        self.execution_title.setText(title)
         if "准备" in stage or "下载" in stage:
             self._set_stage_state("preparing")
         elif "识别" in stage or "说话人" in stage:
@@ -2434,6 +2447,7 @@ class MainWindow(QMainWindow):
         episode = self._selected_bbc_episode if episode_id(source) else None
         download = batch.prepare_download(episode) if batch and episode else None
         if batch:
+            self.execution_title.setText(f"第 {batch.current_number} 期 · 正在准备")
             self._update_bbc_batch_progress()
             self._bbc_progress_timer.start()
 
@@ -2481,10 +2495,11 @@ class MainWindow(QMainWindow):
         batch = self._bbc_batch
         if batch is None:
             return
-        current = batch.total - len(batch.remaining)
-        self.execution_description.setText(
-            f"处理第 {current} / {batch.total} 期 · 正在下载 {batch.active_downloads} 期 · 已完成 {batch.completed} 期"
-        )
+        summary = f"已完成 {batch.completed} 期，共 {batch.total} 期"
+        if numbers := batch.active_prefetch_numbers:
+            episodes = "、".join(f"第 {number} 期" for number in numbers)
+            summary += f"\n后台正在准备 {episodes}的音频"
+        self.execution_description.setText(summary)
 
     def _clear_bbc_batch(self) -> None:
         self._bbc_progress_timer.stop()

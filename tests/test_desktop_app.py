@@ -320,7 +320,7 @@ class DesktopAppTests(unittest.TestCase):
             try:
                 self.assertTrue(started[episodes[0].id].wait(2))
                 self.assertTrue(started[episodes[1].id].wait(2))
-                self.assertEqual(batch.active_downloads, 2)
+                self.assertEqual(batch.active_prefetch_numbers, [2])
             finally:
                 batch.close_downloads()
                 release.set()
