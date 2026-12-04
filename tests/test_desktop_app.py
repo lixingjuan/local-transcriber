@@ -3,6 +3,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -15,6 +16,7 @@ from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QPushButton
 from bbc_learning import REAL_EASY_ENGLISH, Episode
 from desktop_app import (
     APP_DISPLAY_NAME,
+    BbcBatch,
     BbcCatalogDialog,
     DESKTOP_LANGUAGE,
     ElidedLabel,
@@ -160,11 +162,17 @@ class DesktopAppTests(unittest.TestCase):
             self.addCleanup(window.close)
             window.output_edit.setText(str(root / "output"))
             original_lookup = window._bbc_result
+
+            def resolve_episode_by_url(url, selected):
+                if url == episodes[1].url:
+                    raise RuntimeError("音频暂不可用")
+                return selected
+
             with (
                 patch.object(window.settings, "setValue"),
                 patch.object(window, "_bbc_result", side_effect=lambda identity, programme:
                       root / "existing.json" if identity == "261126" else original_lookup(identity, programme)),
-                patch("desktop_app.resolve_episode", side_effect=[RuntimeError("音频暂不可用"), episodes[2]]) as resolve,
+                patch("desktop_app.resolve_episode", side_effect=resolve_episode_by_url) as resolve,
                 patch("desktop_app.download_episode_audio", return_value=audio),
                 patch("desktop_app.transcribe", return_value=(
                     [TranscriptSegment(0.0, 1.0, "Hello!")], [], {"source": str(audio)},
@@ -182,10 +190,62 @@ class DesktopAppTests(unittest.TestCase):
                         break
                     QTest.qWait(20)
                 self.assertIsNone(window.thread)
-                self.assertEqual([call.args[0] for call in resolve.call_args_list], [e.url for e in episodes[1:]])
+                self.assertCountEqual([call.args[0] for call in resolve.call_args_list], [e.url for e in episodes[1:]])
                 self.assertEqual([record.title for record in window.history_store.list_records()], ["261112"])
                 self.assertIn("1 / 2", summary.call_args.args[2])
                 self.assertIn("261119：音频暂不可用", summary.call_args.args[2])
+
+    def test_bbc_batch_overlaps_downloads_with_ordered_transcription_and_reuses_model(self):
+        base = "https://www.bbc.co.uk/learningenglish/english/features/6-minute-english_2026/ep-"
+        episodes = [Episode(identity, identity, base + identity) for identity in ("261126", "261119", "261112")]
+        transcribing_first = Event()
+        later_downloads = {episode.id: Event() for episode in episodes[1:]}
+        transcribed = []
+        models = []
+
+        def download(episode, directory, cancelled):
+            if episode.id in later_downloads:
+                self.assertTrue(transcribing_first.wait(2))
+                later_downloads[episode.id].set()
+            return root / episode.id
+
+        def transcribe_episode(**kwargs):
+            identity = kwargs["media_path"].name
+            models.append(kwargs["model_loader"](kwargs["model_name"]))
+            transcribed.append(identity)
+            if identity == episodes[0].id:
+                transcribing_first.set()
+                for started in later_downloads.values():
+                    self.assertTrue(started.wait(2))
+            return [TranscriptSegment(0.0, 1.0, "Hello!")], [], {}
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            window = MainWindow(HistoryStore(root / "history.json"))
+            self.addCleanup(window.close)
+            window.output_edit.setText(str(root / "output"))
+            with (
+                patch.object(window.settings, "setValue"),
+                patch.object(window, "_bbc_result", return_value=None),
+                patch.object(window, "_sync_bbc_record_in_reader"),
+                patch.object(window, "_show_transcript_result"),
+                patch("desktop_app.resolve_episode", side_effect=lambda url, episode: episode),
+                patch("desktop_app.download_episode_audio", side_effect=download),
+                patch("desktop_app.load_whisper_model", return_value=object()) as load,
+                patch("desktop_app.transcribe", side_effect=transcribe_episode),
+                patch.object(QMessageBox, "information") as summary,
+            ):
+                window._prepare_bbc_selection(episodes)
+                window.start_transcription()
+                for _ in range(300):
+                    if summary.called:
+                        break
+                    QTest.qWait(20)
+                self.assertIsNone(window.thread)
+                self.assertEqual(transcribed, [episode.id for episode in episodes])
+                load.assert_called_once()
+                self.assertEqual(models, [load.return_value] * len(episodes))
+                self.assertIn("3 / 3", summary.call_args.args[2])
 
     def test_bbc_programmes_can_import_the_same_date_without_overwriting(self):
         base = "https://www.bbc.co.uk/learningenglish/english/features/"
@@ -239,6 +299,36 @@ class DesktopAppTests(unittest.TestCase):
         start.assert_not_called()
         self.assertIsNone(window._bbc_batch)
         self.assertIn("已停止", summary.call_args.args[1])
+
+    def test_bbc_batch_stop_cancels_queued_download_and_signals_active_downloads(self):
+        base = "https://www.bbc.co.uk/learningenglish/english/features/6-minute-english_2026/ep-"
+        episodes = [Episode(identity, identity, base + identity) for identity in ("261126", "261119", "261112")]
+        started = {episode.id: Event() for episode in episodes}
+        cancelled_downloads = {episode.id: Event() for episode in episodes[:2]}
+        release = Event()
+        batch = BbcBatch(len(episodes), episodes[1:])
+
+        def download(source, episode, cancelled):
+            started[episode.id].set()
+            release.wait(2)
+            if cancelled():
+                cancelled_downloads[episode.id].set()
+            raise RuntimeError("操作已取消。")
+
+        with patch("desktop_app._prepare_bbc_audio", side_effect=download):
+            first = batch.prepare_download(episodes[0])
+            try:
+                self.assertTrue(started[episodes[0].id].wait(2))
+                self.assertTrue(started[episodes[1].id].wait(2))
+                self.assertEqual(batch.active_downloads, 2)
+            finally:
+                batch.close_downloads()
+                release.set()
+            with self.assertRaisesRegex(RuntimeError, "操作已取消"):
+                first.result(timeout=2)
+            for cancelled in cancelled_downloads.values():
+                self.assertTrue(cancelled.wait(2))
+        self.assertFalse(started[episodes[2].id].is_set())
 
     def test_link_dialog_buttons_keep_their_visual_roles(self):
         dialog = LinkImportDialog()

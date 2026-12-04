@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import contextlib
 from bisect import bisect_right
+from concurrent.futures import Future, ThreadPoolExecutor, wait
+from functools import lru_cache
 import io
 import json
 import shutil
@@ -16,6 +18,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from typing import TYPE_CHECKING, Callable
 from urllib.parse import parse_qs, urlparse
 
 from PySide6.QtCore import (
@@ -87,10 +90,14 @@ from transcribe import (
     fetch_media_title,
     format_clock,
     is_url,
+    load_whisper_model,
     transcribe,
     write_dialogue_outputs,
     write_outputs,
 )
+
+if TYPE_CHECKING:
+    from faster_whisper import WhisperModel
 
 
 MEDIA_FILTER = (
@@ -286,6 +293,16 @@ class LinkMetadataWorker(QObject):
             self.finished.emit(self.url)
 
 
+def _prepare_bbc_audio(source: str, episode: Episode | None, cancelled: Callable[[], bool]) -> tuple[Episode, Path]:
+    if cancelled():
+        raise RuntimeError("操作已取消。")
+    resolved = resolve_episode(source, episode)
+    if cancelled():
+        raise RuntimeError("操作已取消。")
+    path = download_episode_audio(resolved, Path("downloads") / resolved.folder, cancelled)
+    return resolved, path.resolve()
+
+
 class TranscriptionWorker(QObject):
     log = Signal(str)
     stage = Signal(str)
@@ -304,6 +321,8 @@ class TranscriptionWorker(QObject):
         speakers: int | None,
         output_name: str | None = None,
         bbc_episode: Episode | None = None,
+        bbc_download: Future[tuple[Episode, Path]] | None = None,
+        model_loader: Callable[[str], WhisperModel] | None = None,
     ) -> None:
         super().__init__()
         self.source = source
@@ -314,6 +333,8 @@ class TranscriptionWorker(QObject):
         self.speakers = speakers
         self.output_name = output_name
         self.bbc_episode = bbc_episode
+        self.bbc_download = bbc_download
+        self.model_loader = model_loader
         self._cancel_event = threading.Event()
 
     def request_cancel(self) -> None:
@@ -341,6 +362,7 @@ class TranscriptionWorker(QObject):
                     language=self.language,
                     task="transcribe",
                     cancel_check=self.is_cancelled,
+                    model_loader=self.model_loader,
                 )
                 self._ensure_active()
                 if not segments:
@@ -401,11 +423,15 @@ class TranscriptionWorker(QObject):
     def _resolve_media(self) -> Path:
         if episode_id(self.source):
             self.stage.emit("正在下载 BBC 音频…")
-            self.bbc_episode = resolve_episode(self.source, self.bbc_episode)
-            self._ensure_active()
-            return download_episode_audio(
-                self.bbc_episode, Path("downloads") / self.bbc_episode.folder, self.is_cancelled
-            ).resolve()
+            if self.bbc_download is None:
+                self.bbc_episode, path = _prepare_bbc_audio(self.source, self.bbc_episode, self.is_cancelled)
+            else:
+                while not self.bbc_download.done():
+                    self._ensure_active()
+                    wait((self.bbc_download,), timeout=0.1)
+                self._ensure_active()
+                self.bbc_episode, path = self.bbc_download.result()
+            return path
         if is_url(self.source):
             self.stage.emit("正在下载链接内容…")
             return download_audio(
@@ -955,6 +981,35 @@ class BbcBatch:
     completed: int = 0
     failures: list[str] = field(default_factory=list)
     stopping: bool = False
+    model_loader: Callable[[str], WhisperModel] = field(
+        default_factory=lambda: lru_cache(maxsize=1)(load_whisper_model), init=False, repr=False
+    )
+    _download_pool: ThreadPoolExecutor | None = field(default=None, init=False)
+    _downloads: dict[str, Future[tuple[Episode, Path]]] = field(default_factory=dict, init=False)
+    _cancel_downloads: threading.Event = field(default_factory=threading.Event, init=False)
+
+    def prepare_download(self, current: Episode) -> Future[tuple[Episode, Path]]:
+        if self._download_pool is None:
+            self._download_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bbc-audio")
+        episodes = [current, *self.remaining[:2]]
+        folders = {episode.folder for episode in episodes}
+        for folder in self._downloads.keys() - folders:
+            self._downloads.pop(folder).cancel()
+        for episode in episodes:
+            if episode.folder not in self._downloads:
+                self._downloads[episode.folder] = self._download_pool.submit(
+                    _prepare_bbc_audio, episode.url, episode, self._cancel_downloads.is_set
+                )
+        return self._downloads[current.folder]
+
+    @property
+    def active_downloads(self) -> int:
+        return sum(future.running() for future in self._downloads.values())
+
+    def close_downloads(self) -> None:
+        self._cancel_downloads.set()
+        if self._download_pool is not None:
+            self._download_pool.shutdown(wait=False, cancel_futures=True)
 
 
 class MainWindow(QMainWindow):
@@ -967,6 +1022,9 @@ class MainWindow(QMainWindow):
         self._close_after_cancel = False
         self._task_outcome: str | None = None
         self._bbc_batch: BbcBatch | None = None
+        self._bbc_progress_timer = QTimer(self)
+        self._bbc_progress_timer.setInterval(250)
+        self._bbc_progress_timer.timeout.connect(self._update_bbc_batch_progress)
         self._metadata_workers: dict[str, LinkMetadataWorker] = {}
         self._bbc_catalog_dialogs: dict[BBCProgramme, BbcCatalogDialog] = {}
         self._output_name_user_edited = False
@@ -1842,7 +1900,7 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _clear_source(self) -> None:
-        self._bbc_batch = None
+        self._clear_bbc_batch()
         self.source_edit.clear()
         self.drop_area.clear_source()
         self.start_button.setEnabled(False)
@@ -1917,6 +1975,7 @@ class MainWindow(QMainWindow):
             self._prepare_bbc_selection(dialog.selected_episodes())
 
     def _prepare_bbc_selection(self, episodes: list[Episode]) -> None:
+        self._clear_bbc_batch()
         if len(episodes) == 1:
             episode = episodes[0]
             self._select_bbc_episode(episode.url, episode)
@@ -1929,7 +1988,7 @@ class MainWindow(QMainWindow):
         if remaining:
             self._bbc_batch = BbcBatch(len(pending), remaining)
             self.config_title.setText(f"准备导入 {len(pending)} 期 BBC 节目")
-            self.config_intro.setText("按列表顺序处理所有选中的未导入节目，统一使用下面的设置。")
+            self.config_intro.setText("后台预下载后续节目，按列表顺序转写，统一使用下面的设置。")
             self.start_button.setText(f"导入 {len(pending)} 期")
 
     def _bbc_result(self, identity: str, programme: BBCProgramme = SIX_MINUTE_ENGLISH) -> Path | None:
@@ -2362,10 +2421,6 @@ class MainWindow(QMainWindow):
         self.status_label.setVisible(False)
         self.execution_title.setText("正在准备")
         self.execution_description.setText("请保持应用运行；所有语音识别均在本机完成。")
-        if self._bbc_batch:
-            total = self._bbc_batch.total
-            current = total - len(self._bbc_batch.remaining)
-            self.execution_description.setText(f"正在处理第 {current} / {total} 期，语音识别在本机完成。")
         self.back_to_settings_button.setVisible(False)
         self.new_task_button.setVisible(False)
         self._set_stage_state("preparing")
@@ -2374,6 +2429,13 @@ class MainWindow(QMainWindow):
         speakers = None
         if self.dialogue_check.isChecked() and not self.auto_speakers.isChecked():
             speakers = self.speaker_count.value()
+
+        batch = self._bbc_batch
+        episode = self._selected_bbc_episode if episode_id(source) else None
+        download = batch.prepare_download(episode) if batch and episode else None
+        if batch:
+            self._update_bbc_batch_progress()
+            self._bbc_progress_timer.start()
 
         self.thread = QThread(self)
         self.worker = TranscriptionWorker(
@@ -2384,7 +2446,9 @@ class MainWindow(QMainWindow):
             dialogue=self.dialogue_check.isChecked(),
             speakers=speakers,
             output_name=self.output_name_edit.text().strip() or None,
-            bbc_episode=self._selected_bbc_episode if episode_id(source) else None,
+            bbc_episode=episode,
+            bbc_download=download,
+            model_loader=batch.model_loader if batch else None,
         )
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
@@ -2409,6 +2473,24 @@ class MainWindow(QMainWindow):
         self.cancel_button.setText("正在停止…")
         self.status_label.setText("正在停止，请稍候…")
         self.worker.request_cancel()
+        if self._bbc_batch:
+            self._bbc_batch.close_downloads()
+            self._bbc_progress_timer.stop()
+
+    def _update_bbc_batch_progress(self) -> None:
+        batch = self._bbc_batch
+        if batch is None:
+            return
+        current = batch.total - len(batch.remaining)
+        self.execution_description.setText(
+            f"处理第 {current} / {batch.total} 期 · 正在下载 {batch.active_downloads} 期 · 已完成 {batch.completed} 期"
+        )
+
+    def _clear_bbc_batch(self) -> None:
+        self._bbc_progress_timer.stop()
+        if self._bbc_batch:
+            self._bbc_batch.close_downloads()
+            self._bbc_batch = None
 
     @staticmethod
     def _format_player_time(milliseconds: int) -> str:
@@ -2782,7 +2864,7 @@ class MainWindow(QMainWindow):
             self.page_stack.setCurrentWidget(self.workspace_page)
         if self._close_after_cancel:
             self._close_after_cancel = False
-            self._bbc_batch = None
+            self._clear_bbc_batch()
             self.close()
         elif self._bbc_batch:
             self._finish_bbc_batch_episode(self._task_outcome)
@@ -2798,7 +2880,7 @@ class MainWindow(QMainWindow):
             self.set_source(episode.url, bbc_episode=episode)
             self.start_transcription()
             return
-        self._bbc_batch = None
+        self._clear_bbc_batch()
         stopped = batch.stopping or outcome == "cancelled"
         summary = f"已生成 {batch.completed} / {batch.total} 期听读记录。"
         if batch.failures:
@@ -2859,7 +2941,7 @@ class MainWindow(QMainWindow):
                 self.cancel_transcription()
             event.ignore()
             return
-        self._bbc_batch = None
+        self._clear_bbc_batch()
         self.media_player.stop()
         event.accept()
 

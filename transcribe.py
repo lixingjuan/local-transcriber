@@ -8,8 +8,11 @@ import json
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import TYPE_CHECKING, Callable, Iterable
 from urllib.parse import urlparse
+
+if TYPE_CHECKING:
+    from faster_whisper import WhisperModel
 
 
 @dataclass(frozen=True)
@@ -127,13 +130,7 @@ def download_audio(
     raise RuntimeError("下载完成后没有找到音频文件。")
 
 
-def transcribe(
-    media_path: Path,
-    model_name: str,
-    language: str | None,
-    task: str,
-    cancel_check: CancelCheck | None = None,
-) -> tuple[list[TranscriptSegment], list[TranscriptWord], dict[str, object]]:
+def load_whisper_model(model_name: str) -> WhisperModel:
     try:
         from faster_whisper import WhisperModel
     except ImportError as exc:
@@ -141,9 +138,21 @@ def transcribe(
             "缺少 faster-whisper。请先运行：python -m pip install -r requirements.txt"
         ) from exc
 
-    _raise_if_cancelled(cancel_check)
     print(f"正在加载模型：{model_name}（首次使用会免费下载模型）")
-    model = WhisperModel(model_name, device="cpu", compute_type="int8")
+    return WhisperModel(model_name, device="cpu", compute_type="int8")
+
+
+def transcribe(
+    media_path: Path,
+    model_name: str,
+    language: str | None,
+    task: str,
+    cancel_check: CancelCheck | None = None,
+    *,
+    model_loader: Callable[[str], WhisperModel] | None = None,
+) -> tuple[list[TranscriptSegment], list[TranscriptWord], dict[str, object]]:
+    _raise_if_cancelled(cancel_check)
+    model = (model_loader or load_whisper_model)(model_name)
     _raise_if_cancelled(cancel_check)
     raw_segments, info = model.transcribe(
         str(media_path),
