@@ -846,7 +846,7 @@ struct SentenceRepeatProgress {
         return true
     }
 
-    private func pausePlayback() {
+    fileprivate func pausePlayback() {
         audio?.pause()
         saveListeningProgress()
         stopProgressTimer()
@@ -939,13 +939,22 @@ struct SentenceRepeatProgress {
     }
 }
 
+private enum LibraryTab: String, CaseIterable {
+    case recordings = "转写记录"
+    case notes = "笔记"
+}
+
 struct ReaderView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var model = ReaderModel()
+    @StateObject private var notes = NotesLibraryModel()
     @State private var selectedRecord: SavedRecord?
+    @State private var noteHistory: [NoteLocation] = []
+    @State private var sidebarTab = LibraryTab.recordings
     @State private var showRecords = false
+    @State private var showingNote = false
     @State private var drawerProgress: CGFloat = 0
 
     private var pageBackground: Color {
@@ -956,6 +965,10 @@ struct ReaderView: View {
         Color(white: colorScheme == .dark ? 0.12 : 0.97)
     }
 
+    private var shouldLoadNotes: Bool {
+        scenePhase == .active && (showingNote || (showRecords && sidebarTab == .notes))
+    }
+
     var body: some View {
         GeometryReader { geometry in
             let width = min(360, geometry.size.width * 0.78)
@@ -963,14 +976,7 @@ struct ReaderView: View {
             let corner = 32 * drawerProgress
             let pageShape = UnevenRoundedRectangle(topLeadingRadius: corner, bottomLeadingRadius: corner)
             ZStack(alignment: .leading) {
-                RecordPicker(model: model, selectedRecord: selectedRecord, close: {
-                    setRecordsVisible(false)
-                }) { record in
-                    if selectedRecord?.isSameRecording(as: record) != true {
-                        selectedRecord = record
-                    }
-                    setRecordsVisible(false)
-                }
+                librarySidebar
                 .frame(width: width)
                 .background(drawerBackground.ignoresSafeArea(edges: .vertical))
                 .animation(nil, value: showRecords)
@@ -1023,6 +1029,9 @@ struct ReaderView: View {
             .coordinateSpace(name: "readerDrawer")
         }
         .task { model.refreshCloudRecords() }
+        .task(id: shouldLoadNotes) {
+            if shouldLoadNotes { await notes.reload() }
+        }
         .task(id: scenePhase) {
             guard scenePhase == .active else { return }
             while !Task.isCancelled {
@@ -1042,24 +1051,70 @@ struct ReaderView: View {
         }
     }
 
-    private var listeningHome: some View {
-        NavigationStack {
-            Group {
-                if let selectedRecord {
-                    TranscriptReaderPage(record: selectedRecord, model: model)
-                        .id(selectedRecord)
-                } else if model.waitingForCloudContinuation {
-                    ProgressView("正在查找上次听读的记录…")
-                } else {
-                    ContentUnavailableView {
-                        Label("开始听读", systemImage: "waveform")
-                    } actions: {
-                        Button("选择转写记录") { setRecordsVisible(true) }
-                            .buttonStyle(.borderedProminent)
+    private var librarySidebar: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Picker("资料类型", selection: $sidebarTab) {
+                    ForEach(LibraryTab.allCases, id: \.self) { tab in
+                        Text(tab.rawValue).tag(tab)
                     }
                 }
+                .pickerStyle(.segmented)
+
+                Button { setRecordsVisible(false) } label: {
+                    Image(systemName: "xmark")
+                        .font(.footnote.weight(.semibold))
+                        .frame(width: 44, height: 44)
+                        .background(.primary.opacity(0.07), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭侧栏")
             }
-            .navigationTitle("听读")
+            .padding(.horizontal, 14)
+            .padding(.bottom, 8)
+
+            ZStack {
+                RecordPicker(model: model, selectedRecord: selectedRecord) { record in
+                    if selectedRecord?.isSameRecording(as: record) != true {
+                        selectedRecord = record
+                    }
+                    showingNote = false
+                    setRecordsVisible(false)
+                }
+                .opacity(sidebarTab == .recordings ? 1 : 0)
+                .allowsHitTesting(sidebarTab == .recordings)
+                .accessibilityHidden(sidebarTab != .recordings)
+
+                NotesSidebar(model: notes, selection: noteHistory.last,
+                             isActive: showRecords && sidebarTab == .notes) { target in
+                    if noteHistory.last?.path != target.path { noteHistory = [target] }
+                    if model.playing { model.pausePlayback() }
+                    showingNote = true
+                    setRecordsVisible(false)
+                } resetSelection: {
+                    noteHistory = []
+                }
+                .opacity(sidebarTab == .notes ? 1 : 0)
+                .allowsHitTesting(sidebarTab == .notes)
+                .accessibilityHidden(sidebarTab != .notes)
+            }
+        }
+    }
+
+    private var listeningHome: some View {
+        NavigationStack {
+            ZStack {
+                transcriptHome
+                    .opacity(showingNote ? 0 : 1)
+                    .allowsHitTesting(!showingNote)
+                    .accessibilityHidden(showingNote)
+
+                noteHome
+                    .opacity(showingNote ? 1 : 0)
+                    .allowsHitTesting(showingNote)
+                    .accessibilityHidden(!showingNote)
+            }
+            .navigationTitle(showingNote ? "笔记" : "听读")
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(pageBackground, for: .navigationBar)
             .toolbarBackground(.visible, for: .navigationBar)
@@ -1070,11 +1125,60 @@ struct ReaderView: View {
                             Capsule().frame(width: 20, height: 2)
                             Capsule().frame(width: 13, height: 2)
                         }
-                        .frame(width: 24, height: 24)
+                        .frame(width: 44, height: 44, alignment: .leading)
                         .contentShape(Rectangle())
                     }
-                    .accessibilityLabel("转写记录")
+                    .accessibilityLabel("打开侧栏")
                 }
+                if showingNote && noteHistory.count > 1 {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button { noteHistory.removeLast() } label: {
+                            Label("返回上一条笔记", systemImage: "arrow.uturn.backward")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var transcriptHome: some View {
+        Group {
+            if let selectedRecord {
+                TranscriptReaderPage(record: selectedRecord, model: model)
+                    .id(selectedRecord)
+            } else if model.waitingForCloudContinuation {
+                ProgressView("正在查找上次听读的记录…")
+            } else {
+                ContentUnavailableView {
+                    Label("开始听读", systemImage: "waveform")
+                } actions: {
+                    Button("选择转写记录") {
+                        sidebarTab = .recordings
+                        setRecordsVisible(true)
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var noteHome: some View {
+        if let current = noteHistory.last, let note = notes.note(at: current) {
+            NoteReadingView(note: note, initialAnchor: current.anchor) { target in
+                guard notes.note(at: target) != nil else { return false }
+                if target != current { noteHistory.append(target) }
+                return true
+            }
+            .id(current)
+        } else if showingNote {
+            ContentUnavailableView {
+                Label(noteHistory.isEmpty ? "选择一条笔记" : "无法读取笔记", systemImage: "doc")
+            } actions: {
+                Button("打开笔记列表") {
+                    sidebarTab = .notes
+                    setRecordsVisible(true)
+                }
+                .buttonStyle(.borderedProminent)
             }
         }
     }
@@ -1120,7 +1224,6 @@ private struct RecordListSections {
 private struct RecordPicker: View {
     @ObservedObject var model: ReaderModel
     let selectedRecord: SavedRecord?
-    let close: () -> Void
     let select: (SavedRecord) -> Void
     @State private var showImporter = false
     @State private var showFolderImporter = false
@@ -1130,23 +1233,6 @@ private struct RecordPicker: View {
     var body: some View {
         let sections = model.recordSections
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Text("转写记录").font(.title2.weight(.semibold))
-                    .accessibilityAddTraits(.isHeader)
-                Spacer()
-                Button(action: close) {
-                    Image(systemName: "xmark")
-                        .font(.footnote.weight(.semibold))
-                        .frame(width: 44, height: 44)
-                        .background(.primary.opacity(0.07), in: Circle())
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("关闭转写记录")
-            }
-            .padding(.horizontal, 18)
-            .padding(.bottom, 8)
-
             List {
                 if let error = model.error { Text(error).foregroundStyle(.red).font(.footnote) }
                 ForEach(sections.bbc) { section in
