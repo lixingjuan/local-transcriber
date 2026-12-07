@@ -952,6 +952,7 @@ struct ReaderView: View {
     @StateObject private var notes = NotesLibraryModel()
     @State private var selectedRecord: SavedRecord?
     @State private var noteHistory: [NoteLocation] = []
+    @State private var editingNote: LibraryNote?
     @State private var sidebarTab = LibraryTab.recordings
     @State private var showRecords = false
     @State private var showingNote = false
@@ -1137,6 +1138,14 @@ struct ReaderView: View {
                         }
                     }
                 }
+                if showingNote, let location = noteHistory.last, let note = notes.note(at: location) {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("编辑") { editingNote = note }
+                    }
+                }
+            }
+            .sheet(item: $editingNote) { note in
+                NoteEditorView(note: note, library: notes)
             }
         }
     }

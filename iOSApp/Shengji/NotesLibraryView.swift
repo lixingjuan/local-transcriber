@@ -128,6 +128,9 @@ struct NotesSidebar: View {
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(note.title)
+                    if note.isEditCopy {
+                        Text("iPhone 编辑副本").font(.caption).foregroundStyle(.secondary)
+                    }
                     if showPath {
                         Text(note.id).font(.caption).foregroundStyle(.secondary)
                     }
@@ -152,6 +155,22 @@ final class NotesLibraryModel: ObservableObject {
 
     func note(at location: NoteLocation) -> LibraryNote? {
         library?.notes.first { $0.id == location.path }
+    }
+
+    func save(_ draft: String, basedOn note: LibraryNote) async throws -> NoteSaveResult {
+        guard let bookmark else { throw CocoaError(.fileWriteNoPermission) }
+        let result = try await Task.detached(priority: .userInitiated) {
+            var stale = false
+            let root = try URL(resolvingBookmarkData: bookmark, options: .withoutUI,
+                               relativeTo: nil, bookmarkDataIsStale: &stale)
+            guard root.startAccessingSecurityScopedResource() else {
+                throw CocoaError(.fileWriteNoPermission)
+            }
+            defer { root.stopAccessingSecurityScopedResource() }
+            return try NoteFileWriter.save(draft, basedOn: note, in: root)
+        }.value
+        Task { await reload() }
+        return result
     }
 
     func connect(to url: URL) throws {
@@ -198,13 +217,14 @@ struct LibraryNote: Identifiable, Sendable {
     let id: String
     let title: String
     let markdown: String
-    let searchText: String
+    let source: String
 
     var directory: String { (id as NSString).deletingLastPathComponent }
+    var isEditCopy: Bool { (id as NSString).lastPathComponent.contains("（iPhone 编辑副本 ") }
 
     init(path: String, source: String) {
         id = path
-        searchText = source
+        self.source = source
         let lines = source.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
         if lines.first == "---", let end = lines.dropFirst().firstIndex(of: "---") {
             markdown = lines.dropFirst(end + 1).joined(separator: "\n")
@@ -218,7 +238,237 @@ struct LibraryNote: Identifiable, Sendable {
 
     func matches(_ query: String) -> Bool {
         title.localizedStandardContains(query) || id.localizedStandardContains(query)
-            || searchText.localizedStandardContains(query)
+            || source.localizedStandardContains(query)
+    }
+}
+
+private enum NoteMarkdownRenderer {
+    static func preservingSourceLineBreaks(in markdown: String) -> String {
+        let normalized = markdown
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        guard lines.count > 1 else { return normalized }
+
+        var rendered = ""
+        var fence: Character?
+        for index in lines.indices {
+            let line = lines[index]
+            let marker = fenceMarker(in: line)
+            let isInsideFence = fence != nil
+
+            if index < lines.index(before: lines.endIndex) {
+                rendered += line
+                if !isInsideFence, marker == nil,
+                   shouldPreserveBreak(after: line, before: lines[lines.index(after: index)]) {
+                    // Foundation follows CommonMark and turns a soft break into a space.
+                    // Two trailing spaces make it a visual line break without changing the saved note.
+                    rendered += "  "
+                }
+                rendered += "\n"
+            } else {
+                rendered += line
+            }
+
+            if let marker {
+                if fence == marker { fence = nil }
+                else if fence == nil { fence = marker }
+            }
+        }
+        return rendered
+    }
+
+    private static func fenceMarker(in line: String) -> Character? {
+        let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
+        guard let marker = trimmed.first, marker == "`" || marker == "~" else { return nil }
+        return trimmed.prefix(while: { $0 == marker }).count >= 3 ? marker : nil
+    }
+
+    private static func shouldPreserveBreak(after line: String, before nextLine: String) -> Bool {
+        let current = line.trimmingCharacters(in: .whitespaces)
+        let next = nextLine.trimmingCharacters(in: .whitespaces)
+        guard !current.isEmpty, !next.isEmpty,
+              !line.hasSuffix("  "), !line.hasSuffix("\\"),
+              !isStandaloneBlock(current), !startsNewBlock(next) else { return false }
+
+        // Pipes on adjacent lines are usually a Markdown table; trailing spaces there
+        // can interfere with the table parser and rows already provide their own breaks.
+        return !(current.contains("|") && next.contains("|"))
+    }
+
+    private static func isStandaloneBlock(_ line: String) -> Bool {
+        line.hasPrefix("#") || line.hasPrefix("<") || isRule(line)
+    }
+
+    private static func startsNewBlock(_ line: String) -> Bool {
+        if line.hasPrefix("#") || line.hasPrefix(">") || line.hasPrefix("<") || isRule(line) {
+            return true
+        }
+        if line.hasPrefix("- ") || line.hasPrefix("* ") || line.hasPrefix("+ ") { return true }
+        let prefix = line.prefix(while: { $0.isNumber })
+        return !prefix.isEmpty && line.dropFirst(prefix.count).hasPrefix(". ")
+    }
+
+    private static func isRule(_ line: String) -> Bool {
+        let compact = line.filter { !$0.isWhitespace }
+        guard compact.count >= 3, let marker = compact.first,
+              marker == "-" || marker == "*" || marker == "_" else { return false }
+        return compact.allSatisfy { $0 == marker }
+    }
+}
+
+enum NoteSaveResult: Sendable {
+    case saved
+    case savedCopy(path: String)
+}
+
+private enum NoteFileWriter {
+    static func save(_ draft: String, basedOn note: LibraryNote, in root: URL) throws -> NoteSaveResult {
+        let components = note.id.split(separator: "/", omittingEmptySubsequences: false)
+        guard !components.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        let original = root.appendingPathComponent(note.id)
+        let parent = original.deletingLastPathComponent()
+        let canonicalRoot = root.resolvingSymlinksInPath().standardizedFileURL
+        let expectedParent = note.directory.isEmpty
+            ? canonicalRoot : canonicalRoot.appendingPathComponent(note.directory).standardizedFileURL
+        let manager = FileManager.default
+        guard parent.resolvingSymlinksInPath().standardizedFileURL.path == expectedParent.path,
+              (try? manager.destinationOfSymbolicLink(atPath: original.path)) == nil else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        let fileAccess = original.startAccessingSecurityScopedResource()
+        defer { if fileAccess { original.stopAccessingSecurityScopedResource() } }
+        let data = Data(draft.utf8)
+
+        if manager.fileExists(atPath: original.path) {
+            do {
+                let updated = try coordinatedWrite(to: original, options: .forReplacing) { url in
+                    let source = try String(contentsOf: url, encoding: .utf8)
+                    guard source.utf8.elementsEqual(note.source.utf8) else { return false }
+                    try data.write(to: url, options: .atomic)
+                    return true
+                }
+                if updated { return .saved }
+            } catch {
+                // A rename or deletion can happen after the existence check.
+                guard !manager.fileExists(atPath: original.path) else { throw error }
+            }
+        }
+
+        let suffix = UUID().uuidString
+        let base = original.deletingPathExtension().lastPathComponent
+        var bytes = 0
+        let shortenedBase = base.prefix { character in
+            bytes += String(character).utf8.count
+            return bytes <= 140
+        }
+        let name = "\(shortenedBase)（iPhone 编辑副本 \(suffix)）.\(original.pathExtension)"
+        let copy = parent.appendingPathComponent(name)
+        try coordinatedWrite(to: copy, options: []) { url in
+            try data.write(to: url, options: .atomic)
+        }
+        let relativePath = note.directory.isEmpty ? name : note.directory + "/" + name
+        return .savedCopy(path: relativePath)
+    }
+
+    private static func coordinatedWrite<Value>(
+        to original: URL,
+        options: NSFileCoordinator.WritingOptions,
+        write: (URL) throws -> Value
+    ) throws -> Value {
+        var error: NSError?
+        var result: Result<Value, Error>?
+        NSFileCoordinator().coordinate(writingItemAt: original, options: options, error: &error) { url in
+            result = Result { try write(url) }
+        }
+        if let error { throw error }
+        guard let result else { throw CocoaError(.fileWriteUnknown) }
+        return try result.get()
+    }
+}
+
+struct NoteEditorView: View {
+    let note: LibraryNote
+    let library: NotesLibraryModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var draft: String
+    @State private var saving = false
+    @State private var confirmDiscard = false
+    @State private var copyPath: String?
+    @State private var saveError: String?
+
+    init(note: LibraryNote, library: NotesLibraryModel) {
+        self.note = note
+        self.library = library
+        _draft = State(initialValue: note.source)
+    }
+
+    private var hasChanges: Bool { !draft.utf8.elementsEqual(note.source.utf8) }
+
+    var body: some View {
+        NavigationStack {
+            TextEditor(text: $draft)
+                .font(.body.monospaced())
+                .padding(.horizontal, 10)
+                .accessibilityLabel("Markdown 正文")
+                .disabled(saving || copyPath != nil)
+                .navigationTitle("编辑笔记")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("取消") {
+                            if hasChanges { confirmDiscard = true }
+                            else { dismiss() }
+                        }
+                        .disabled(saving || copyPath != nil)
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        if saving { ProgressView() }
+                        else {
+                            Button("保存", action: save)
+                                .disabled(!hasChanges || copyPath != nil)
+                        }
+                    }
+                }
+                .confirmationDialog("放弃修改？", isPresented: $confirmDiscard, titleVisibility: .visible) {
+                    Button("放弃修改", role: .destructive) { dismiss() }
+                    Button("继续编辑", role: .cancel) {}
+                }
+                .alert("已保存编辑副本", isPresented: Binding(
+                    get: { copyPath != nil },
+                    set: { if !$0 { copyPath = nil } }
+                )) {
+                    Button("完成") { dismiss() }
+                } message: {
+                    Text("原笔记已有更新。你的修改保存在同一笔记库的副本中：\n\(copyPath ?? "")")
+                }
+                .alert("保存失败", isPresented: Binding(
+                    get: { saveError != nil },
+                    set: { if !$0 { saveError = nil } }
+                )) {
+                    Button("继续编辑", role: .cancel) {}
+                } message: {
+                    Text("修改仍在编辑器里。\(saveError ?? "")")
+                }
+        }
+        .interactiveDismissDisabled(hasChanges || saving)
+    }
+
+    private func save() {
+        saving = true
+        Task {
+            defer { saving = false }
+            do {
+                switch try await library.save(draft, basedOn: note) {
+                case .saved: dismiss()
+                case let .savedCopy(path): copyPath = path
+                }
+            } catch {
+                saveError = error.localizedDescription
+            }
+        }
     }
 }
 
@@ -401,9 +651,11 @@ struct NoteReadingView: View {
                     .padding(.top, 8)
                 }
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 14) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(Array(content.enumerated()), id: \.offset) { index, block in
-                            block.view.id(index)
+                            block.view
+                                .padding(.top, index == 0 ? 0 : block.spacing(after: content[index - 1]))
+                                .id(index)
                         }
                     }
                     .frame(maxWidth: 680, alignment: .leading)
@@ -443,7 +695,8 @@ struct NoteReadingView: View {
                             showChapters = false
                         } label: {
                             Text(chapter.title)
-                                .font(chapter.level == 1 ? .headline : .body)
+                                .font(chapter.level <= 2 ? .body : .subheadline)
+                                .fontWeight(chapter.level == 1 ? .bold : chapter.level == 2 ? .semibold : .regular)
                                 .padding(.leading, CGFloat(chapter.level - 1) * 12)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .frame(minHeight: 44)
@@ -474,7 +727,8 @@ struct NoteReadingView: View {
 
     private var blocks: [MarkdownBlock] {
         let base = NoteLocation(path: note.id).baseURL
-        guard let parsed = try? AttributedString(markdown: note.markdown, baseURL: base)
+        let renderedMarkdown = NoteMarkdownRenderer.preservingSourceLineBreaks(in: note.markdown)
+        guard let parsed = try? AttributedString(markdown: renderedMarkdown, baseURL: base)
         else { return [MarkdownBlock(id: -1, intents: [], text: AttributedString(note.markdown))] }
 
         var result: [MarkdownBlock] = []
@@ -541,13 +795,45 @@ private struct MarkdownBlock {
         }.replacingOccurrences(of: " ", with: "-")
     }
 
+    private var headingLevel: Int? {
+        guard case let .header(level) = intents.first else { return nil }
+        return level
+    }
+
+    private var isListItem: Bool {
+        intents.contains { if case .listItem = $0 { return true }; return false }
+    }
+
+    private var headingFont: Font {
+        switch headingLevel {
+        case 1: return .title.bold()
+        case 2: return .title2.weight(.semibold)
+        case 3: return .title3.weight(.semibold)
+        default: return .headline
+        }
+    }
+
+    func spacing(after previous: MarkdownBlock) -> CGFloat {
+        if let level = headingLevel {
+            if previous.headingLevel != nil { return 16 }
+            switch level {
+            case 1: return 36
+            case 2: return 30
+            default: return 24
+            }
+        }
+        if previous.headingLevel != nil { return 16 }
+        if isListItem && previous.isListItem { return 6 }
+        return 12
+    }
+
     @ViewBuilder var view: some View {
         switch intents.first {
         case let .table(columns):
             tableView(columns: columns)
-        case let .header(level):
-            Text(text).font(level == 1 ? .title3 : level == 2 ? .headline : .subheadline)
-                .fontWeight(.semibold)
+        case .header:
+            Text(text)
+                .font(headingFont)
                 .accessibilityAddTraits(.isHeader)
         case .codeBlock:
             ScrollView(.horizontal) {
@@ -566,8 +852,9 @@ private struct MarkdownBlock {
                 }
                 Text(text).lineSpacing(4)
             }
+            .font(.body)
             .padding(.leading, intents.contains(.blockQuote) ? 12 : 0)
-            .foregroundStyle(intents.contains(.blockQuote) ? .secondary : .primary)
+            .foregroundStyle(intents.contains(.blockQuote) ? Color.secondary : Color.primary.opacity(0.82))
         }
     }
 

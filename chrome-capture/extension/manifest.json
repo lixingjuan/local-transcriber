@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "存到声迹",
+  "version": "1.0.0",
+  "description": "把选中的网页文字追加到声迹的 Markdown 摘录文件。",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4DjRJu3AHhY0LNR7Jo4JidwzyM9IZgqAZIMSFx1TKvHWgkcqLHEiLd/g5ucnReRZMkucCbRNv5jNE/eV8RtTL9COORoqv6iWA5kg4iAzUG2HlFrfHDA9P0D3DS6THE6XEosgf4gdOO93llC6RQVJ6k1fQDNfXzeuJDy/xIzaiyOGM9CkV8gbPNKtWH1R1sNoPMgUwC+r3rToAJyrDj4FVRrl5Q3bi3lYQPmnhYsVq9aHPwYXEG8Q5KrUI8e+FNUTJ2grwly5GxWS5yPyrDrF7EUdCypicTd+YOcEcQvFoeD1qPBDm5zIhVv1egRp6JJE2QTaCBPt9IpB+ntOa+AJZwIDAQAB",
+  "permissions": ["contextMenus", "nativeMessaging"],
+  "background": {"service_worker": "capture.js"},
+  "action": {"default_title": "存到声迹"}
+}
