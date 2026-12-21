@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>存到声迹 · 生词本</title>
+<link rel="stylesheet" href="options.css">
+<main>
+  <h1>生词本</h1>
+  <p>在网页上双击英文单词，收录到英语笔记里的 <code>生词本.md</code>。</p>
+  <p>遇到链接文字时，按住 Option（Alt）单击要收录的单词。</p>
+  <p id="local" role="status"></p>
+  <section>
+    <h2>欧路词典同步</h2>
+    <p id="connection" role="status"></p>
+    <p>连接后会把本地生词批量添加到你选的欧路生词本。</p>
+    <p>已经同步的单词仍会保留在本地。</p>
+    <p><a href="https://my.eudic.net/OpenAPI/Authorization" target="_blank" rel="noopener noreferrer">获取欧路授权信息 ↗</a></p>
+    <form id="connect">
+      <label for="token">欧路授权信息</label>
+      <div class="row">
+        <input id="token" type="password" autocomplete="off" spellcheck="false" required maxlength="1024">
+        <button id="load" type="button">读取生词本</button>
+      </div>
+      <div id="pick" hidden>
+        <label for="category">目标生词本</label>
+        <div class="row">
+          <select id="category" required></select>
+          <button type="submit" class="primary">启用自动同步</button>
+        </div>
+      </div>
+    </form>
+    <div id="controls" class="actions" hidden>
+      <button id="sync" type="button" class="primary">立即同步</button>
+      <button id="disconnect" type="button">断开连接</button>
+    </div>
+    <p id="result" role="status" aria-live="polite"></p>
+  </section>
+</main>
+<script src="options.js"></script>
+</html>

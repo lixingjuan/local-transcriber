@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>存到声迹</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <h1>存到声迹</h1>
+    <div class="header-actions">
+      <a id="open-page" href="popup.html?layout=page" target="_blank" rel="noopener">在新标签页打开</a>
+      <button id="settings" type="button">同步设置</button>
+    </div>
+  </header>
+  <nav aria-label="本地笔记">
+    <button type="button" data-view="words" aria-pressed="true">生词本</button>
+    <button type="button" data-view="inbox" aria-pressed="false">待整理</button>
+  </nav>
+  <main id="panel">
+    <div class="list-toolbar">
+      <p id="status" role="status"></p>
+      <label id="sort-control" for="word-sort">排序
+        <select id="word-sort">
+          <option value="newest">最新收录</option>
+          <option value="alphabetical">字母 A–Z</option>
+        </select>
+      </label>
+    </div>
+    <ul id="entries" aria-label="生词本"></ul>
+    <button id="more" type="button" hidden>查看更早</button>
+  </main>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -104,6 +104,7 @@ from desktop_notes import NotesWorkspace
 from desktop_vocabulary import VocabularyWorkspace
 from history_store import HistoryStore, TranscriptionRecord
 from vocabulary_store import VocabularyStore
+from transcript_marks import SelectableSubtitles, subtitle_excerpt, utf16_length
 from mac_translation import CloudTranslationSync, MacTranslation, TranslationCache, supported as mac_translation_supported
 from bbc_learning import (
     BBC_PROGRAMMES, SIX_MINUTE_ENGLISH, BBCProgramme, Episode, catalogue_programme, download_episode_audio,
@@ -1045,7 +1046,7 @@ class BbcCatalogDialog(QDialog):
             item.setData(Qt.ItemDataRole.UserRole, episode)
             self.list.addItem(item)
             item.setSelected(episode.id in selected)
-        self.status.setText("最近更新")
+        self.status.setText(f"全部可用节目 · 共 {len(episodes)} 期")
         self.loading = False
         self.refresh_button.setEnabled(True)
         if not selected:
@@ -1596,6 +1597,7 @@ class MainWindow(QMainWindow):
         self._library_animation: QPropertyAnimation | None = None
         self._preview_translation_path: Path | None = None
         self._preview_inline_translations: set[int] = set()
+        self._deferred_preview_translations: dict[str, str] = {}
         self._preview_cloud_record: Path | None = None
         self._preview_source_language: str | None = None
         self._translation_path: Path | None = None
@@ -2169,14 +2171,44 @@ class MainWindow(QMainWindow):
         self.translation_status.hide()
         reader_layout.addWidget(self.translation_status)
 
-        self.transcript_list = QListWidget()
+        self.transcript_list = SelectableSubtitles()
         self.transcript_list.setObjectName("transcriptList")
         self.transcript_list.setWordWrap(True)
         self.transcript_list.setSelectionMode(
             QListWidget.SelectionMode.SingleSelection
         )
         self.transcript_list.itemClicked.connect(self._on_transcript_item_clicked)
-        reader_layout.addWidget(self.transcript_list, 1)
+        self.transcript_list.mark_requested.connect(self._add_transcript_mark)
+        self.transcript_list.selection_finished.connect(self._resume_transcript_follow)
+        self._transcript_marks: list[list[dict[str, object]]] = []
+
+        self.marks_button = PointerButton("标记 (0)")
+        self.marks_button.setObjectName("softButton")
+        self.marks_button.setCheckable(True)
+        reader_actions.addWidget(self.marks_button)
+        self.marks_panel = QFrame()
+        self.marks_panel.setMinimumWidth(210)
+        self.marks_panel.setMaximumWidth(300)
+        marks_layout = QVBoxLayout(self.marks_panel)
+        marks_layout.setContentsMargins(0, 0, 0, 0)
+        self.marks_empty = QLabel("拖选字幕文字即可标记")
+        self.marks_empty.setObjectName("secondaryText")
+        self.marks_empty.setWordWrap(True)
+        marks_layout.addWidget(self.marks_empty)
+        self.marks_list = QListWidget()
+        self.marks_list.setObjectName("transcriptMarksList")
+        self.marks_list.setWordWrap(True)
+        self.marks_list.setTextElideMode(Qt.TextElideMode.ElideNone)
+        self.marks_list.itemClicked.connect(self._on_mark_clicked)
+        self.marks_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.marks_list.customContextMenuRequested.connect(self._show_mark_menu)
+        marks_layout.addWidget(self.marks_list, 1)
+        self.marks_panel.hide()
+        self.marks_button.toggled.connect(self.marks_panel.setVisible)
+        subtitles_layout = QHBoxLayout()
+        subtitles_layout.addWidget(self.transcript_list, 1)
+        subtitles_layout.addWidget(self.marks_panel)
+        reader_layout.addLayout(subtitles_layout, 1)
 
         player_panel = QFrame()
         player_panel.setObjectName("playerPanel")
@@ -2330,17 +2362,17 @@ class MainWindow(QMainWindow):
             QFrame#playerPanel {
                 background: #f7f9fb; border: 1px solid #e3e9ee; border-radius: 12px;
             }
-            QListWidget#transcriptList {
+            QListWidget#transcriptList, QListWidget#transcriptMarksList {
                 color: #25272a; background: rgba(255,255,255,0.82);
                 border: 1px solid #e3e9ee; border-radius: 12px;
                 padding: 6px; outline: none;
             }
-            QListWidget#transcriptList::item {
+            QListWidget#transcriptMarksList::item {
                 border: none; border-radius: 9px; padding: 12px 14px;
                 margin: 2px 1px; font-size: 14px;
             }
-            QListWidget#transcriptList::item:hover { background: #f2f7fb; }
-            QListWidget#transcriptList::item:selected {
+            QListWidget#transcriptMarksList::item:hover { background: #f2f7fb; }
+            QListWidget#transcriptMarksList::item:selected {
                 color: #155d9c; background: #e3f1fc;
             }
             QLabel#historyHeading { color: #202831; font-size: 17px; font-weight: 600; padding: 0 3px 3px; }
@@ -3565,6 +3597,7 @@ class MainWindow(QMainWindow):
         self, media_path: str, transcript_items: list[dict[str, object]], *,
         record_key: str | None = None, source_language: str | None = None, cloud_record: Path | None = None,
     ) -> None:
+        self.transcript_list.cancel_selection()
         self._preview_media = media_path
         self._preview_items = transcript_items
         self._preview_key = record_key or media_path
@@ -3583,11 +3616,12 @@ class MainWindow(QMainWindow):
             start = float(item_data["start"])
             item = QListWidgetItem(self._transcript_row_text(item_data))
             item.setData(Qt.ItemDataRole.UserRole, round(start * 1000))
-            item.setToolTip("点击从此处播放")
             self.transcript_list.addItem(item)
+        self._transcript_marks = self.settings.value(self._marks_setting(), [], type=list)
+        self._refresh_transcript_marks()
 
         self.reader_description.setText(
-            f"共 {len(transcript_items)} 个段落；点击任意段落，即可从对应位置播放原声。"
+            f"共 {len(transcript_items)} 个段落 · 单击字幕播放／暂停 · 拖选文字可标记"
         )
         self.reader_stack.setCurrentWidget(self.reader_content)
         self._update_translation_controls()
@@ -3608,6 +3642,85 @@ class MainWindow(QMainWindow):
         original = f'{format_clock(start)}    {str(item["text"]).strip()}'
         translation = str(item.get("translation", "")).strip()
         return f"{original}\n{translation}" if translation else original
+
+    def _marks_setting(self) -> str:
+        return f"transcriptMarks/{sha256(self._preview_key.encode()).hexdigest()}"
+
+    def _add_transcript_mark(self, parts: list) -> None:
+        if parts not in self._transcript_marks:
+            self._transcript_marks.append(parts)
+            self._save_transcript_marks()
+
+    def _save_transcript_marks(self) -> None:
+        self.settings.setValue(self._marks_setting(), self._transcript_marks)
+        self.settings.sync()
+        self._refresh_transcript_marks()
+        if self.settings.status() != QSettings.Status.NoError:
+            QMessageBox.warning(self, "标记未保存", "无法将标记保存到本机。")
+
+    def _refresh_transcript_marks(self) -> None:
+        self._transcript_marks.sort(key=lambda mark: (mark[0]["time"], mark[0]["start"]))
+        self.marks_list.clear()
+        for mark in self._transcript_marks:
+            excerpt = " ".join(part["text"] for part in mark)
+            time = format_clock(mark[0]["time"] / 1000)
+            item = QListWidgetItem(f"{time}\n{excerpt}")
+            self.marks_list.addItem(item)
+        self.marks_button.setText(f"标记 ({len(self._transcript_marks)})")
+        self.marks_empty.setVisible(not self._transcript_marks)
+        self.marks_list.setVisible(bool(self._transcript_marks))
+        self._highlight_transcript_marks()
+
+    def _highlight_transcript_marks(self) -> None:
+        view = self.transcript_list
+        view.marked_ranges.clear()
+        rows_by_time = {}
+        for row in range(view.count()):
+            time = view.item(row).data(Qt.ItemDataRole.UserRole)
+            rows_by_time.setdefault(time, []).append(row)
+        for mark in self._transcript_marks:
+            for part in mark:
+                start = part["start"]
+                end = start + utf16_length(part["text"])
+                matches = [
+                    row for row in rows_by_time.get(part["time"], ())
+                    if subtitle_excerpt(view.item(row).text(), start, end) == part["text"]
+                ]
+                if len(matches) == 1:
+                    view.marked_ranges[matches[0]].append((start, end))
+        view.viewport().update()
+
+    def _on_mark_clicked(self, item: QListWidgetItem) -> None:
+        time = self._transcript_marks[self.marks_list.row(item)][0]["time"]
+        self._load_preview_audio()
+        row = self._segment_row_at_position(time)
+        self._play_transcript_position(time, row)
+        if row >= 0:
+            self.transcript_list.scrollToItem(
+                self.transcript_list.item(row), QListWidget.ScrollHint.PositionAtCenter
+            )
+
+    def _show_mark_menu(self, point) -> None:
+        item = self.marks_list.itemAt(point)
+        if item is None:
+            return
+        row = self.marks_list.row(item)
+        key = self._preview_key
+        mark = self._transcript_marks[row]
+        menu = QMenu(self.marks_list)
+        remove = menu.addAction("取消标记")
+        if menu.exec(self.marks_list.viewport().mapToGlobal(point)) == remove and key == self._preview_key:
+            self._transcript_marks.remove(mark)
+            self._save_transcript_marks()
+
+    def _resume_transcript_follow(self) -> None:
+        translations = self._deferred_preview_translations
+        self._deferred_preview_translations = {}
+        if translations:
+            self._display_synced_translations(translations)
+            self._update_translation_controls()
+        if self._playing_key is not None and self._playing_key == self._preview_key:
+            self._highlight_transcript_row(self._segment_row_at_position(self.media_player.position()))
 
     @Slot()
     def _translate_preview(self) -> None:
@@ -3683,6 +3796,10 @@ class MainWindow(QMainWindow):
         self._update_translation_controls()
 
     def _display_synced_translations(self, translations: dict[str, str]) -> None:
+        if self.transcript_list.holding_selection:
+            self._deferred_preview_translations.update(translations)
+            return
+        changed = False
         for key, text in translations.items():
             index = int(key)
             if index in self._preview_inline_translations or not 0 <= index < len(self._preview_items):
@@ -3691,6 +3808,9 @@ class MainWindow(QMainWindow):
             if item.get("translation") != text:
                 item["translation"] = text
                 self.transcript_list.item(index).setText(self._transcript_row_text(item))
+                changed = True
+        if changed:
+            self._highlight_transcript_marks()
 
     @Slot()
     def _sync_preview_translations(self) -> None:
@@ -3806,9 +3926,15 @@ class MainWindow(QMainWindow):
 
     @Slot(QListWidgetItem)
     def _on_transcript_item_clicked(self, item: QListWidgetItem) -> None:
-        position = int(item.data(Qt.ItemDataRole.UserRole) or 0)
+        row = self.transcript_list.row(item)
+        if self._playing_key == self._preview_key and row == self._active_transcript_row:
+            self._toggle_playback()
+            return
+        self._play_transcript_position(int(item.data(Qt.ItemDataRole.UserRole) or 0), row)
+
+    def _play_transcript_position(self, position: int, row: int) -> None:
         self._load_preview_audio()
-        self._reset_repeat_progress(self.transcript_list.row(item))
+        self._reset_repeat_progress(row)
         self._pending_seek_position = position
         self._play_after_pending_seek = True
         self._apply_pending_seek()
@@ -3849,7 +3975,7 @@ class MainWindow(QMainWindow):
             self._highlight_transcript_row(row)
 
     def _highlight_transcript_row(self, row: int) -> None:
-        if row == self._active_transcript_row:
+        if self.transcript_list.holding_selection or row == self._active_transcript_row:
             return
         self._active_transcript_row = row
         if row < 0:

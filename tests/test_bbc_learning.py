@@ -77,6 +77,17 @@ class BBCSourceTests(unittest.TestCase):
         with patch("bbc_learning._read", return_value=html):
             self.assertEqual([item.id for item in fetch_catalog()], ["261126", "260910"])
 
+    def test_catalog_does_not_discard_episodes_older_than_the_latest_twelve(self):
+        links = "".join(
+            f'<a href="{EPISODE_URL.replace("260910", f"26{month:02d}01")}">Month {month}</a>'
+            for month in range(1, 13)
+        )
+        older = EPISODE_URL.replace("260910", "251201")
+        with patch("bbc_learning._read", return_value=links + f'<a href="{older}">Older</a>'):
+            catalog = fetch_catalog()
+        self.assertEqual(len(catalog), 13)
+        self.assertEqual(catalog[-1].id, "251201")
+
     def test_real_easy_uses_own_catalog_and_prefers_official_audio_to_video_or_feed(self):
         self.assertEqual(catalogue_programme(REAL_EASY_ENGLISH.url + "/?ref=share"), REAL_EASY_ENGLISH)
         self.assertIsNone(catalogue_programme(REAL_EASY_URL))

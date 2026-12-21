@@ -1,50 +1,67 @@
+import AVFoundation
+import CryptoKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct NotesSidebar: View {
+enum LibraryBook: Sendable {
+    case epub(Ebook)
+    case pdf(NotesPDF)
+
+    var title: String {
+        switch self {
+        case let .epub(book): book.summary.title
+        case let .pdf(book): book.title
+        }
+    }
+}
+
+struct ReadingLibrarySidebar: View {
     @ObservedObject var model: NotesLibraryModel
     let selection: NoteLocation?
+    let selectedBookRowID: String?
     let isActive: Bool
     let select: (NoteLocation) -> Void
     let resetSelection: () -> Void
+    let selectBook: (LibraryBook, String) -> Void
     @State private var expandedFolders: Set<String> = []
     @State private var query = ""
-    @State private var choosingFolder = false
+    @State private var showingImporter = false
+    @State private var loadingBook = false
+    @State private var openBookAfterLoading = false
+    @State private var bookError: String?
     @FocusState private var searching: Bool
 
     var body: some View {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let rows = model.library?.rows(matching: term, expanded: expandedFolders) ?? []
         VStack(spacing: 0) {
-            if model.bookmark != nil {
-                HStack(spacing: 4) {
-                    TextField("搜索全部笔记", text: $query)
-                        .textFieldStyle(.roundedBorder)
-                        .focused($searching)
-                    Menu {
-                        Button("刷新笔记", systemImage: "arrow.clockwise") { Task { await model.reload() } }
-                        Button("选择文件夹", systemImage: "folder") { choosingFolder = true }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("笔记设置")
+            HStack(spacing: 4) {
+                TextField("搜索笔记和电子书", text: $query)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($searching)
+                Menu {
+                    Button("选择笔记文件夹", systemImage: "folder") { showingImporter = true }
+                    Button("刷新资料", systemImage: "arrow.clockwise") { Task { await model.reload() } }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
-                .padding(.leading, 14)
-                .padding(.trailing, 8)
+                .accessibilityLabel("笔记设置")
             }
+            .padding(.leading, 14)
+            .padding(.trailing, 8)
             List {
-                if let error = model.error {
-                    Section { Label(error, systemImage: "exclamationmark.triangle") }
-                }
+                if let error = model.error { Label(error, systemImage: "exclamationmark.triangle") }
+                if loadingBook { ProgressView("正在打开电子书…") }
+                if let bookError { Label(bookError, systemImage: "exclamationmark.triangle") }
                 if model.bookmark == nil {
                     VStack(alignment: .leading, spacing: 10) {
                         Label("打开知识库", systemImage: "folder").font(.headline)
-                        Text("选择 iCloud Drive 中存放 Markdown 笔记的文件夹。")
+                        Text("选择存放 Markdown 笔记、EPUB 和 PDF 的文件夹。")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
-                        Button("选择文件夹") { choosingFolder = true }.buttonStyle(.bordered)
+                        Button("选择文件夹") { showingImporter = true }.buttonStyle(.bordered)
                     }
                     .padding(.vertical, 8)
                 } else if model.library == nil && model.error == nil {
@@ -52,8 +69,11 @@ struct NotesSidebar: View {
                 }
                 ForEach(rows) { row in
                     Group {
-                        if let note = row.note { noteRow(note, showPath: !term.isEmpty) }
-                        else { folderRow(row.id) }
+                        switch row.content {
+                        case let .note(note): noteRow(note, showPath: !term.isEmpty)
+                        case let .book(file): bookRow(file, showPath: !term.isEmpty)
+                        case .folder: folderRow(row.id)
+                        }
                     }
                     .padding(.leading, CGFloat(min(row.depth, 6)) * 14)
                     .listRowInsets(EdgeInsets(top: 0, leading: 14, bottom: 0, trailing: 14))
@@ -68,7 +88,7 @@ struct NotesSidebar: View {
                             .foregroundStyle(.secondary)
                     }
                     if rows.isEmpty && library.pending == 0 {
-                        Text(term.isEmpty ? "此处没有 Markdown 笔记" : "找不到匹配的笔记")
+                        Text(term.isEmpty ? "此处没有 Markdown、EPUB 或 PDF 文件" : "找不到匹配的文件")
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -77,11 +97,11 @@ struct NotesSidebar: View {
             .scrollContentBackground(.hidden)
             .scrollDismissesKeyboard(.interactively)
             .refreshable { await model.reload() }
-
         }
-        .fileImporter(isPresented: $choosingFolder, allowedContentTypes: [.folder]) { result in
+        .fileImporter(isPresented: $showingImporter, allowedContentTypes: [.folder]) { result in
             do {
                 try model.connect(to: result.get())
+                openBookAfterLoading = false
                 expandedFolders = []
                 query = ""
                 resetSelection()
@@ -91,8 +111,50 @@ struct NotesSidebar: View {
             }
         }
         .onChange(of: isActive) { _, active in
-            if !active { searching = false }
+            if !active {
+                searching = false
+                openBookAfterLoading = false
+            }
         }
+    }
+
+    private func loadBook(_ file: LibraryBookFile) {
+        guard !loadingBook else { return }
+        bookError = nil
+        loadingBook = true
+        openBookAfterLoading = true
+        Task {
+            defer { loadingBook = false }
+            do {
+                let book = try await model.openBook(file)
+                if openBookAfterLoading { selectBook(book, file.id) }
+            } catch { bookError = error.localizedDescription }
+        }
+    }
+
+    private func bookRow(_ file: LibraryBookFile, showPath: Bool) -> some View {
+        let selected = selectedBookRowID == file.id
+        return Button {
+            searching = false
+            loadBook(file)
+        } label: {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: file.format == .pdf ? "doc.richtext" : "book")
+                    .foregroundStyle(.secondary).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(file.title)
+                    if showPath { Text(file.id).font(.caption).foregroundStyle(.secondary) }
+                    else if file.format == .pdf { Text("PDF").font(.caption).foregroundStyle(.secondary) }
+                }
+                Spacer(minLength: 4)
+                if selected { Image(systemName: "checkmark").foregroundStyle(.teal) }
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(loadingBook)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private func folderRow(_ path: String) -> some View {
@@ -155,6 +217,38 @@ final class NotesLibraryModel: ObservableObject {
 
     func note(at location: NoteLocation) -> LibraryNote? {
         library?.notes.first { $0.id == location.path }
+    }
+
+    fileprivate func openBook(_ file: LibraryBookFile) async throws -> LibraryBook {
+        guard let bookmark else { throw CocoaError(.fileReadNoPermission) }
+        return try await Task.detached(priority: .userInitiated) {
+            var stale = false
+            let root = try URL(resolvingBookmarkData: bookmark, options: .withoutUI,
+                               relativeTo: nil, bookmarkDataIsStale: &stale)
+            guard root.startAccessingSecurityScopedResource() else { throw CocoaError(.fileReadNoPermission) }
+            defer { root.stopAccessingSecurityScopedResource() }
+            let url = root.appendingPathComponent(file.id)
+            let canonicalRoot = root.resolvingSymlinksInPath().standardizedFileURL.path
+            let canonicalFile = url.resolvingSymlinksInPath().standardizedFileURL.path
+            guard canonicalFile.hasPrefix(canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/") else {
+                throw CocoaError(.fileReadNoPermission)
+            }
+            let granted = url.startAccessingSecurityScopedResource()
+            defer { if granted { url.stopAccessingSecurityScopedResource() } }
+            var coordinationError: NSError?
+            var result: Result<LibraryBook, Error>?
+            NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { readableURL in
+                result = Result {
+                    switch file.format {
+                    case .epub: .epub(try EPUBReader.read(readableURL))
+                    case .pdf: .pdf(try NotesPDF(copying: readableURL, sourceURL: url))
+                    }
+                }
+            }
+            if let coordinationError { throw coordinationError }
+            guard let result else { throw CocoaError(.fileReadUnknown) }
+            return try result.get()
+        }.value
     }
 
     func save(_ draft: String, basedOn note: LibraryNote) async throws -> NoteSaveResult {
@@ -472,34 +566,59 @@ struct NoteEditorView: View {
     }
 }
 
+private struct LibraryBookFile: Identifiable, Sendable {
+    enum Format: String, Sendable { case epub, pdf }
+    let id: String
+    let format: Format
+    var directory: String { (id as NSString).deletingLastPathComponent }
+    var title: String { ((id as NSString).lastPathComponent as NSString).deletingPathExtension }
+}
+
 private struct NotesTreeRow: Identifiable {
+    enum Content { case folder, note(LibraryNote), book(LibraryBookFile) }
+
     let id: String
     let depth: Int
-    var note: LibraryNote?
+    let content: Content
+
+    var title: String {
+        switch content {
+        case .folder: (id as NSString).lastPathComponent
+        case let .note(note): note.title
+        case let .book(book): book.title
+        }
+    }
 }
 
 private struct NotesLibrary: Sendable {
     let notes: [LibraryNote]
+    let books: [LibraryBookFile]
     let folders: [String]
     let pending: Int
     let unreadable: Int
     let renewedBookmark: Data?
 
     func rows(matching term: String, expanded: Set<String>) -> [NotesTreeRow] {
+        func fileRows(notes: [LibraryNote], books: [LibraryBookFile], depth: Int) -> [NotesTreeRow] {
+            let rows = notes.map { NotesTreeRow(id: $0.id, depth: depth, content: .note($0)) }
+                + books.map { NotesTreeRow(id: $0.id, depth: depth, content: .book($0)) }
+            return rows.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        }
         if !term.isEmpty {
-            return notes.filter { $0.matches(term) }.map { NotesTreeRow(id: $0.id, depth: 0, note: $0) }
+            return fileRows(notes: notes.filter { $0.matches(term) },
+                            books: books.filter { $0.id.localizedStandardContains(term) }, depth: 0)
         }
         let foldersByParent = Dictionary(grouping: folders) { ($0 as NSString).deletingLastPathComponent }
         let notesByFolder = Dictionary(grouping: notes, by: \.directory)
+        let booksByFolder = Dictionary(grouping: books, by: \.directory)
         var rows: [NotesTreeRow] = []
         func appendRows(in directory: String, depth: Int) {
             for folder in foldersByParent[directory, default: []] {
-                rows.append(NotesTreeRow(id: folder, depth: depth))
+                rows.append(NotesTreeRow(id: folder, depth: depth, content: .folder))
                 if expanded.contains(folder) { appendRows(in: folder, depth: depth + 1) }
             }
-            for note in notesByFolder[directory, default: []] {
-                rows.append(NotesTreeRow(id: note.id, depth: depth, note: note))
-            }
+            rows += fileRows(notes: notesByFolder[directory, default: []],
+                             books: booksByFolder[directory, default: []], depth: depth)
         }
         appendRows(in: "", depth: 0)
         return rows
@@ -526,6 +645,7 @@ private struct NotesLibrary: Sendable {
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isPackageKey, .isRegularFileKey, .isSymbolicLinkKey,
                                         .ubiquitousItemDownloadingStatusKey]
         var files: [(String, URL, Bool)] = []
+        var books: [LibraryBookFile] = []
         var folders: [String] = []
         var unreadable = 0
         var error: NSError?
@@ -551,6 +671,9 @@ private struct NotesLibrary: Sendable {
                     let relativePath = String(filePath.dropFirst(prefix.count))
                     if values.isDirectory == true && values.isPackage != true {
                         folders.append(relativePath)
+                    } else if values.isRegularFile == true,
+                              let format = LibraryBookFile.Format(rawValue: file.pathExtension.lowercased()) {
+                        books.append(LibraryBookFile(id: relativePath, format: format))
                     } else if values.isRegularFile == true
                                 && ["md", "markdown"].contains(file.pathExtension.lowercased()) {
                         files.append((relativePath, file, values.ubiquitousItemDownloadingStatus == .notDownloaded))
@@ -584,7 +707,7 @@ private struct NotesLibrary: Sendable {
             if let source { notes.append(LibraryNote(path: path, source: source)) }
             else { unreadable += 1 }
         }
-        return Self(notes: notes.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending },
+        return Self(notes: notes, books: books,
                     folders: folders.sorted { $0.localizedStandardCompare($1) == .orderedAscending },
                     pending: pending, unreadable: unreadable,
                     renewedBookmark: stale ? try? root.bookmarkData(options: .minimalBookmark) : nil)
@@ -622,12 +745,38 @@ struct NoteReadingView: View {
     let note: LibraryNote
     let initialAnchor: String?
     let openNote: (NoteLocation) -> Bool
+    private let content: [MarkdownBlock]
+    private let spokenBlocks: [Int]
+    private let speechIndex: [Int: Int]
+    @StateObject private var narrator: EbookNarrator
     @State private var missingLink = false
     @State private var showChapters = false
     @State private var pendingChapter: Int?
+    @State private var pickingParagraph = false
+
+    init(note: LibraryNote, initialAnchor: String?, openNote: @escaping (NoteLocation) -> Bool) {
+        self.note = note
+        self.initialAnchor = initialAnchor
+        self.openNote = openNote
+        let content = Self.blocks(for: note)
+        self.content = content
+        let spoken = content.enumerated().compactMap { index, block in
+            block.speechText.map { (index, $0) }
+        }
+        spokenBlocks = spoken.map(\.0)
+        speechIndex = Dictionary(uniqueKeysWithValues: spoken.enumerated().map { ($0.element.0, $0.offset) })
+        _narrator = StateObject(wrappedValue: Self.makeNarrator(for: note, paragraphs: spoken.map { [$0.1] }))
+    }
+
+    private static func makeNarrator(for note: LibraryNote, paragraphs: [[String]]) -> EbookNarrator {
+        let hash = SHA256.hash(data: Data("\(note.id)\u{0}\(note.markdown)".utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        let book = Ebook(summary: .init(id: "markdown-\(hash)", title: note.title, author: ""), language: nil,
+                         chapters: [.init(title: note.title, paragraphs: paragraphs)])
+        return EbookNarrator(book: book)
+    }
 
     var body: some View {
-        let content = blocks
         let chapters = content.enumerated().compactMap { index, block -> NoteChapter? in
             guard case let .header(level) = block.intents.first else { return nil }
             return NoteChapter(id: index, level: level, title: String(block.text.characters))
@@ -654,6 +803,28 @@ struct NoteReadingView: View {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(Array(content.enumerated()), id: \.offset) { index, block in
                             block.view
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background {
+                                    if narrator.playing, let paragraph = speechIndex[index],
+                                       paragraph == narrator.position.paragraph {
+                                        RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(0.13))
+                                    }
+                                }
+                                .overlay {
+                                    if pickingParagraph, let paragraph = speechIndex[index] {
+                                        Button {
+                                            pickingParagraph = false
+                                            narrator.selectParagraph(paragraph)
+                                        } label: {
+                                            RoundedRectangle(cornerRadius: 6)
+                                                .fill(Color.accentColor.opacity(0.08))
+                                                .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel("从此段朗读")
+                                        .accessibilityHint(String(block.text.characters.prefix(80)))
+                                    }
+                                }
                                 .padding(.top, index == 0 ? 0 : block.spacing(after: content[index - 1]))
                                 .id(index)
                         }
@@ -680,6 +851,17 @@ struct NoteReadingView: View {
                 .task(id: initialAnchor) {
                     if let initialAnchor, let index = content.firstIndex(where: { $0.anchor == initialAnchor }) {
                         scroll.scrollTo(index, anchor: .top)
+                    }
+                }
+                .onChange(of: narrator.position.paragraph) { _, paragraph in
+                    if narrator.playing, spokenBlocks.indices.contains(paragraph) {
+                        scroll.scrollTo(spokenBlocks[paragraph], anchor: .center)
+                    }
+                }
+                .onChange(of: narrator.playing) { _, playing in
+                    let paragraph = narrator.position.paragraph
+                    if playing, spokenBlocks.indices.contains(paragraph) {
+                        scroll.scrollTo(spokenBlocks[paragraph], anchor: .center)
                     }
                 }
             }
@@ -718,18 +900,66 @@ struct NoteReadingView: View {
                 .presentationDragIndicator(.visible)
             }
         }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if !spokenBlocks.isEmpty { playbackBar }
+        }
         .alert("找不到链接的笔记", isPresented: $missingLink) {
             Button("好", role: .cancel) {}
         } message: {
             Text("请确认目标笔记位于同一个知识库，并已同步到这台设备。")
         }
+        .alert("朗读", isPresented: Binding(get: { narrator.error != nil }, set: { if !$0 { narrator.error = nil } })) {
+            Button("好", role: .cancel) {}
+        } message: { Text(narrator.error ?? "") }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { event in
+            if event.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt == AVAudioSession.InterruptionType.began.rawValue {
+                narrator.pause()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { event in
+            if event.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue {
+                narrator.pause()
+            }
+        }
+        .onDisappear { narrator.close() }
     }
 
-    private var blocks: [MarkdownBlock] {
+    private var playbackBar: some View {
+        HStack {
+            Button(pickingParagraph ? "取消选段" : "选段", systemImage: pickingParagraph ? "xmark" : "text.line.first.and.arrowtriangle.forward") {
+                if !pickingParagraph { narrator.pause() }
+                pickingParagraph.toggle()
+            }
+            .accessibilityHint("点选后，轻点正文段落开始朗读")
+            Spacer(minLength: 8)
+            Button(narrator.playing ? "暂停" : "朗读", systemImage: narrator.playing ? "pause.fill" : "play.fill") {
+                pickingParagraph = false
+                narrator.toggle()
+            }
+            .buttonStyle(.borderedProminent)
+            Spacer(minLength: 8)
+            Menu {
+                Picker("朗读语速", selection: Binding(get: { narrator.rate }, set: narrator.setRate)) {
+                    ForEach(EbookNarrator.rates, id: \.self) { rate in
+                        Text("\(rate.formatted())×").tag(rate)
+                    }
+                }
+            } label: {
+                Text("\(narrator.rate.formatted())×").monospacedDigit().frame(minWidth: 44, minHeight: 44)
+            }
+            .accessibilityLabel("朗读语速")
+            .accessibilityValue("\(narrator.rate.formatted()) 倍")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+        .background(.bar)
+    }
+
+    private static func blocks(for note: LibraryNote) -> [MarkdownBlock] {
         let base = NoteLocation(path: note.id).baseURL
         let renderedMarkdown = NoteMarkdownRenderer.preservingSourceLineBreaks(in: note.markdown)
         guard let parsed = try? AttributedString(markdown: renderedMarkdown, baseURL: base)
-        else { return [MarkdownBlock(id: -1, intents: [], text: AttributedString(note.markdown))] }
+        else { return [MarkdownBlock(id: -1, intents: [], text: AttributedString(note.markdown), parsed: false)] }
 
         var result: [MarkdownBlock] = []
         for run in parsed.runs {
@@ -774,11 +1004,18 @@ private struct MarkdownBlock {
     let intents: [PresentationIntent.Kind]
     var text = AttributedString()
     private var tableRows: [MarkdownTableRow] = []
+    private let parsed: Bool
 
-    init(id: Int, intents: [PresentationIntent.Kind], text: AttributedString = AttributedString()) {
+    init(id: Int, intents: [PresentationIntent.Kind], text: AttributedString = AttributedString(), parsed: Bool = true) {
         self.id = id
         self.intents = intents
         self.text = text
+        self.parsed = parsed
+    }
+
+    var speechText: String? {
+        guard parsed else { return nil }
+        return MarkdownSpeech.text(from: text, intents: intents)
     }
 
     mutating func appendCell(_ value: AttributedString, row: Int, column: Int, isHeader: Bool) {

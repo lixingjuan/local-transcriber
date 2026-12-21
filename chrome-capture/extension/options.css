@@ -1,0 +1,17 @@
+:root { color-scheme: light dark; font: 15px/1.55 system-ui, sans-serif; accent-color: #12736b; }
+body { margin: 0; color: CanvasText; background: Canvas; }
+main { max-width: 640px; padding: 32px 20px; margin: auto; }
+h1 { font-size: 32px; margin: 0 0 8px; }
+h2 { font-size: 20px; margin: 0; }
+section { border: 1px solid color-mix(in srgb, CanvasText 23%, Canvas); border-radius: 12px; padding: 20px; }
+label { display: block; font-weight: 600; margin: 12px 0 4px; }
+.row, .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.actions { margin-top: 16px; }
+[hidden] { display: none; }
+input, select, button { font: inherit; padding: 6px 10px; border-radius: 6px; border: 1px solid GrayText; }
+input, select { flex: 1; min-width: min(220px, 100%); }
+button { cursor: pointer; }
+button:disabled { cursor: wait; opacity: .6; }
+.primary { background: #126a60; color: #fff; border-color: #126a60; }
+#result { margin-bottom: 0; }
+#result:empty { display: none; }

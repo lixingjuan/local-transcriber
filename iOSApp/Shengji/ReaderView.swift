@@ -220,17 +220,34 @@ struct SentenceRepeatProgress {
             }
         }
     }
+    @Published var sequentialPlaybackEnabled = (UserDefaults.standard.object(forKey: "sequentialPlaybackEnabled") as? Bool) ?? true {
+        didSet {
+            guard sequentialPlaybackEnabled != oldValue else { return }
+            UserDefaults.standard.set(sequentialPlaybackEnabled, forKey: "sequentialPlaybackEnabled")
+        }
+    }
+    @Published private(set) var selectedRecord: SavedRecord?
+    @Published private(set) var loadingRecord = false
+    @Published private(set) var recordLoadError: String?
     @Published private(set) var records: [SavedRecord] = [] {
-        didSet { cachedRecordSections = nil }
+        didSet {
+            cachedRecordSections = nil
+            updateNextTrackCommand()
+        }
     }
     @Published private(set) var cloudRecords: [SavedRecord] = [] {
-        didSet { cachedRecordSections = nil }
+        didSet {
+            cachedRecordSections = nil
+            updateNextTrackCommand()
+        }
     }
     @Published var cloudConnected = false
     @Published private(set) var refreshingCloudRecords = false
     @Published private var finishedInitialCloudScan = false
     @Published private var listeningProgress = ListeningProgressLibrary()
     private var openRecord: SavedRecord?
+    private var recordLoadTask: Task<Void, Never>?
+    private var trackTransitionBackgroundTask = UIBackgroundTaskIdentifier.invalid
     private var translationCacheURL: URL?
     private var translationFingerprint: String?
     private var syncingTranslations = Set<String>()
@@ -275,6 +292,13 @@ struct SentenceRepeatProgress {
         return duration
     }
 
+    private func nextRecord(after record: SavedRecord) -> SavedRecord? {
+        let sections = recordSections
+        let ordered = (sections.bbc + sections.other).flatMap(\.records)
+        guard let index = ordered.firstIndex(where: { $0.isSameRecording(as: record) }) else { return nil }
+        return ordered.dropFirst(index + 1).first { !$0.isSameRecording(as: record) }
+    }
+
     private let progressDeviceID: UUID = {
         let key = "listeningProgressDeviceID"
         if let value = UserDefaults.standard.string(forKey: key), let id = UUID(uuidString: value) { return id }
@@ -283,7 +307,7 @@ struct SentenceRepeatProgress {
         return id
     }()
     private lazy var playbackEndObserver = PlaybackEndObserver { [weak self] identity in
-        guard let self, let audio = self.audio,
+        guard let self, self.hasStartedPlayback, let audio = self.audio,
               ObjectIdentifier(audio) == identity, !audio.isPlaying else { return }
         self.refreshPlaybackPosition(reachedFileEnd: true)
     }
@@ -309,6 +333,7 @@ struct SentenceRepeatProgress {
 
     deinit {
         cloudRefreshTask?.cancel()
+        recordLoadTask?.cancel()
         progressTimer?.invalidate()
         for (command, target) in remoteCommandTargets {
             command.removeTarget(target)
@@ -496,16 +521,45 @@ struct SentenceRepeatProgress {
         }
     }
 
-    func open(_ record: SavedRecord) async throws {
-        try Task.checkCancellation()
+    func selectRecording(_ record: SavedRecord, autoplay: Bool = false) {
+        recordLoadTask?.cancel()
+        endTrackTransition()
+        if autoplay {
+            trackTransitionBackgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Open next recording") { [weak self] in
+                self?.endTrackTransition()
+            }
+        }
         stopPlayback()
-        openRecord = nil
+        selectedRecord = record
+        loadingRecord = true
+        recordLoadError = nil
         translationCacheURL = nil
         translationFingerprint = nil
         transcript = nil
         cachedTranslations = [:]
         title = record.title
+        recordLoadTask = Task { [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            do {
+                try await self.open(record)
+                try Task.checkCancellation()
+                if autoplay, !self.resumePlayback() { self.recordLoadError = self.error }
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.recordLoadError = error.localizedDescription
+            }
+            self.loadingRecord = false
+            self.endTrackTransition()
+        }
+    }
 
+    private func endTrackTransition() {
+        guard trackTransitionBackgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(trackTransitionBackgroundTask)
+        trackTransitionBackgroundTask = .invalid
+    }
+
+    private func open(_ record: SavedRecord) async throws {
         let bookmark = UserDefaults.standard.data(forKey: "icloudFolderBookmark")
         let loader = Task.detached(priority: .userInitiated) {
             let folder = Self.recordsDirectory()
@@ -569,7 +623,6 @@ struct SentenceRepeatProgress {
     }
 
     private func setAudio(_ player: AVAudioPlayer) {
-        stopPlayback()
         player.enableRate = true
         player.rate = rate
         player.delegate = playbackEndObserver
@@ -598,6 +651,7 @@ struct SentenceRepeatProgress {
             (center.playCommand, { $0.resumePlayback() }),
             (center.pauseCommand, { $0.pausePlayback() }),
             (center.togglePlayPauseCommand, { $0.togglePlayback() }),
+            (center.nextTrackCommand, { $0.playNextRecording() }),
         ]
         for (command, action) in commands {
             let target = command.addTarget { [weak self] _ in
@@ -610,6 +664,17 @@ struct SentenceRepeatProgress {
             }
             remoteCommandTargets.append((command, target))
         }
+    }
+
+    private func playNextRecording() {
+        guard let openRecord, let next = nextRecord(after: openRecord) else { return }
+        selectRecording(next, autoplay: true)
+    }
+
+    private func updateNextTrackCommand() {
+        guard !remoteCommandTargets.isEmpty else { return }
+        MPRemoteCommandCenter.shared().nextTrackCommand.isEnabled =
+            hasStartedPlayback && openRecord.flatMap { nextRecord(after: $0) } != nil
     }
 
     private func updateNowPlayingInfo() {
@@ -648,6 +713,7 @@ struct SentenceRepeatProgress {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
             hasStartedPlayback = false
         }
+        updateNextTrackCommand()
         if playing { playing = false }
         if currentSegment != nil { currentSegment = nil }
         if currentChapter != nil { currentChapter = nil }
@@ -840,6 +906,7 @@ struct SentenceRepeatProgress {
         }
         playing = true
         hasStartedPlayback = true
+        updateNextTrackCommand()
         saveListeningProgress(allowStart: true)
         startProgressTimer()
         updateNowPlayingInfo()
@@ -852,6 +919,23 @@ struct SentenceRepeatProgress {
         stopProgressTimer()
         playing = false
         updateNowPlayingInfo()
+    }
+
+    fileprivate func yieldPlaybackToNarration() {
+        if loadingRecord {
+            recordLoadTask?.cancel()
+            endTrackTransition()
+            loadingRecord = false
+            selectedRecord = nil
+        }
+        if playing { pausePlayback() }
+        MPRemoteCommandCenter.shared().nextTrackCommand.isEnabled = false
+        for (command, target) in remoteCommandTargets { command.removeTarget(target) }
+        remoteCommandTargets.removeAll()
+        if hasStartedPlayback {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            hasStartedPlayback = false
+        }
     }
 
     func setPlaybackRate(_ newRate: Float) {
@@ -908,16 +992,19 @@ struct SentenceRepeatProgress {
             updateNowPlayingInfo()
         }
         guard isPlaying else {
+            stopProgressTimer()
             if reachedFileEnd, let openRecord {
                 listeningProgress.save(for: openRecord, position: audio.duration, completed: true)
                 publishListeningProgress(for: openRecord)
                 audio.currentTime = 0
                 startSentenceRepeat()
                 updateNowPlayingInfo()
+                if sequentialPlaybackEnabled {
+                    playNextRecording()
+                }
             } else {
                 saveListeningProgress()
             }
-            stopProgressTimer()
             return
         }
         updateCurrentChapter(at: time)
@@ -950,7 +1037,7 @@ struct ReaderView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var model = ReaderModel()
     @StateObject private var notes = NotesLibraryModel()
-    @State private var selectedRecord: SavedRecord?
+    @State private var bookSelection: BookSelection?
     @State private var noteHistory: [NoteLocation] = []
     @State private var editingNote: LibraryNote?
     @State private var sidebarTab = LibraryTab.recordings
@@ -1044,8 +1131,10 @@ struct ReaderView: View {
                 catch { return }
             }
         }
-        .onChange(of: selectedRecord == nil ? model.continuationRecord : nil, initial: true) { _, record in
-            if selectedRecord == nil { selectedRecord = record }
+        .onChange(of: model.selectedRecord == nil ? model.continuationRecord : nil, initial: true) { _, record in
+            if model.selectedRecord == nil, !showingNote, bookSelection == nil, let record {
+                model.selectRecording(record)
+            }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { model.saveListeningProgress() }
@@ -1075,25 +1164,34 @@ struct ReaderView: View {
             .padding(.bottom, 8)
 
             ZStack {
-                RecordPicker(model: model, selectedRecord: selectedRecord) { record in
-                    if selectedRecord?.isSameRecording(as: record) != true {
-                        selectedRecord = record
+                RecordPicker(model: model, selectedRecord: model.selectedRecord) { record in
+                    if model.selectedRecord?.isSameRecording(as: record) != true {
+                        model.selectRecording(record)
                     }
                     showingNote = false
+                    bookSelection = nil
                     setRecordsVisible(false)
                 }
                 .opacity(sidebarTab == .recordings ? 1 : 0)
                 .allowsHitTesting(sidebarTab == .recordings)
                 .accessibilityHidden(sidebarTab != .recordings)
 
-                NotesSidebar(model: notes, selection: noteHistory.last,
-                             isActive: showRecords && sidebarTab == .notes) { target in
+                ReadingLibrarySidebar(model: notes, selection: showingNote ? noteHistory.last : nil,
+                                      selectedBookRowID: bookSelection?.rowID,
+                                      isActive: showRecords && sidebarTab == .notes) { target in
                     if noteHistory.last?.path != target.path { noteHistory = [target] }
-                    if model.playing { model.pausePlayback() }
+                    model.yieldPlaybackToNarration()
+                    bookSelection = nil
                     showingNote = true
                     setRecordsVisible(false)
                 } resetSelection: {
                     noteHistory = []
+                    bookSelection = nil
+                } selectBook: { book, rowID in
+                    model.yieldPlaybackToNarration()
+                    showingNote = false
+                    bookSelection = BookSelection(book: book, rowID: rowID)
+                    setRecordsVisible(false)
                 }
                 .opacity(sidebarTab == .notes ? 1 : 0)
                 .allowsHitTesting(sidebarTab == .notes)
@@ -1103,19 +1201,26 @@ struct ReaderView: View {
     }
 
     private var listeningHome: some View {
-        NavigationStack {
+        let selectedBook = bookSelection?.book
+        return NavigationStack {
             ZStack {
                 transcriptHome
-                    .opacity(showingNote ? 0 : 1)
-                    .allowsHitTesting(!showingNote)
-                    .accessibilityHidden(showingNote)
+                    .opacity(showingNote || selectedBook != nil ? 0 : 1)
+                    .allowsHitTesting(!showingNote && selectedBook == nil)
+                    .accessibilityHidden(showingNote || selectedBook != nil)
 
-                noteHome
-                    .opacity(showingNote ? 1 : 0)
-                    .allowsHitTesting(showingNote)
-                    .accessibilityHidden(!showingNote)
+                if let selectedBook {
+                    switch selectedBook {
+                    case let .epub(book):
+                        EbookReadingView(book: book).id(book.summary.id)
+                    case let .pdf(book):
+                        NotesPDFReader(book: book).id(book.snapshot)
+                    }
+                } else if showingNote {
+                    noteHome
+                }
             }
-            .navigationTitle(showingNote ? "笔记" : "听读")
+            .navigationTitle(selectedBook?.title ?? (showingNote ? "笔记" : "听读"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(pageBackground, for: .navigationBar)
             .toolbarBackground(.visible, for: .navigationBar)
@@ -1152,7 +1257,7 @@ struct ReaderView: View {
 
     private var transcriptHome: some View {
         Group {
-            if let selectedRecord {
+            if let selectedRecord = model.selectedRecord {
                 TranscriptReaderPage(record: selectedRecord, model: model)
                     .id(selectedRecord)
             } else if model.waitingForCloudContinuation {
@@ -1178,6 +1283,7 @@ struct ReaderView: View {
                 if target != current { noteHistory.append(target) }
                 return true
             }
+            .id(note.markdown)
             .id(current)
         } else if showingNote {
             ContentUnavailableView {
@@ -1217,6 +1323,11 @@ struct ReaderView: View {
                 setRecordsVisible(moved ? opening : !opening)
             }
     }
+}
+
+private struct BookSelection {
+    let book: LibraryBook
+    let rowID: String
 }
 
 private struct RecordListSection: Identifiable {
@@ -1398,9 +1509,8 @@ private struct RecordPicker: View {
 private struct TranscriptReaderPage: View {
     let record: SavedRecord
     @ObservedObject var model: ReaderModel
-    @State private var isLoading = true
-    @State private var loadError: String?
-    @State private var loadAttempt = 0
+    private var isLoading: Bool { model.loadingRecord }
+    private var loadError: String? { model.recordLoadError }
     @State private var activeTextSelection: SelectableTranscriptText.Coordinator?
     @State private var selectionScroll: SelectableTranscriptText.Coordinator?
     @State private var segmentAtSelectionEnd: Int?
@@ -1441,6 +1551,10 @@ private struct TranscriptReaderPage: View {
                             Text(mode.label).tag(mode)
                         }
                     }
+                    Divider()
+                    Toggle(isOn: $model.sequentialPlaybackEnabled) {
+                        Label("顺序播放下一条", systemImage: "forward.end.fill")
+                    }
                 } label: {
                     HStack(spacing: 3) {
                         Image(systemName: "repeat")
@@ -1448,8 +1562,9 @@ private struct TranscriptReaderPage: View {
                             .font(.caption.weight(.semibold).monospacedDigit())
                     }
                     .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("单句播放次数")
-                    .accessibilityValue(model.sentencePlaybackMode.label)
+                    .accessibilityLabel("播放模式")
+                    .accessibilityValue(model.sentencePlaybackMode.label
+                        + (model.sequentialPlaybackEnabled ? "，顺序播放已开启" : "，顺序播放已关闭"))
                 }
             }.padding(.horizontal).padding(.top, 8)
             if isLoading {
@@ -1461,7 +1576,7 @@ private struct TranscriptReaderPage: View {
                 } description: {
                     Text(loadError)
                 } actions: {
-                    Button("重试") { loadAttempt += 1 }
+                    Button("重试") { model.selectRecording(record) }
                 }
             } else if let transcript = model.transcript {
                 if #available(iOS 18.0, *) {
@@ -1608,17 +1723,6 @@ private struct TranscriptReaderPage: View {
                     }
                 }
             }
-        }
-        .task(id: loadAttempt) {
-            isLoading = true
-            loadError = nil
-            do {
-                try await model.open(record)
-            } catch {
-                guard !Task.isCancelled else { return }
-                loadError = error.localizedDescription
-            }
-            isLoading = false
         }
     }
 

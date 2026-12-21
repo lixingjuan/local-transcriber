@@ -68,6 +68,7 @@ def main():
     print(f"Chrome 扩展目录：{extension}")
     print(f"扩展 ID：{extension_id}")
     print(f"摘录目标：{inbox}")
+    print(f"生词本目标：{inbox.with_name('生词本.md')}")
 
 
 if __name__ == "__main__":

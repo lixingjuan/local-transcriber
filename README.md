@@ -108,6 +108,7 @@ python wordnet_graph.py "/完整路径/english-wordnet-2026.xml.gz" --chinese "/
 Mac 和 iPhone 的「转写记录」都将两档 BBC 节目分开显示，按节目日期从新到旧排列。
 连接同一个「iCloud Drive/声迹」文件夹后，iPhone 和 iPad 会同步 iCloud 节目的播放位置与听完状态。
 进度会在暂停、听完和返回 App 时同步，听读中也会定期更新。同步速度取决于 iCloud Drive。
+听读页的播放模式菜单可开启「顺序播放下一条」；当前音频结束后会按侧栏中的记录顺序自动播放下一条，到列表末尾停止。
 在 iPhone 听读页点「打开 BBC 练习题」可直接预览 PDF。首次打开需要联网，下载后的练习题保存在手机上，可以离线再次查看。
 「BBC 资料」中的原稿和视频链接在浏览器中打开。
 

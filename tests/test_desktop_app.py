@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QCoreApplication, QEvent, QSettings, Qt, QVariantAnimation
+from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QSettings, Qt, QVariantAnimation
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
@@ -158,6 +158,7 @@ class DesktopAppTests(unittest.TestCase):
             self.assertFalse(button.autoDefault())
             self.assertEqual(button.minimumHeight(), dialog.open_button.minimumHeight())
         dialog.show_episodes(episodes)
+        self.assertEqual(dialog.status.text(), "全部可用节目 · 共 3 期")
         self.assertEqual(dialog.open_button.text(), "打开听读")
         dialog.list.item(2).setSelected(True)
         dialog.list.item(1).setSelected(True)
@@ -1488,6 +1489,16 @@ print(json.dumps({{"done": True}}), flush=True)
         self.assertEqual(window.transcript_list.currentRow(), 1)
         self.assertEqual(window.current_time_label.text(), "00:01")
 
+    def test_transcript_segments_do_not_show_hover_tooltips(self):
+        window = MainWindow()
+        self.addCleanup(window.close)
+        window._show_transcript_result(
+            "/tmp/example.mp3",
+            [{"start": 0.0, "end": 1.0, "text": "First."}],
+        )
+
+        self.assertEqual(window.transcript_list.item(0).toolTip(), "")
+
     def test_clicking_transcript_seeks_and_plays(self):
         class FakePlayer:
             def __init__(self):
@@ -1521,6 +1532,76 @@ print(json.dumps({{"done": True}}), flush=True)
 
         self.assertEqual(fake_player.position, 3250)
         self.assertTrue(fake_player.played)
+
+    def test_dragging_subtitles_marks_text_without_clicking_and_restores_per_record(self):
+        segments = [
+            {"start": 0.0, "end": 1.0, "text": "Mark this phrase."},
+            {"start": 1.0, "end": 2.0, "text": "Second subtitle."},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings_path = str(root / "settings.ini")
+            window = MainWindow(history_store=HistoryStore(root / "history.json"))
+            self.addCleanup(window.close)
+            window.settings = QSettings(settings_path, QSettings.Format.IniFormat)
+            window._show_transcript_result(str(root / "audio.wav"), segments, record_key="one")
+            window.show()
+            self.app.processEvents()
+            view = window.transcript_list
+            item = view.item(0)
+            rect = view.visualItemRect(item)
+            delegate = view.itemDelegate()
+            document = delegate.document(item.text(), rect.width())
+            document.size()
+            block = document.begin()
+            layout = block.layout()
+            self.assertGreater(layout.lineCount(), 0)
+            line = layout.lineAt(0)
+            start = item.text().index("this")
+            end = start + len("this phrase")
+
+            def at_offset(offset):
+                return QPoint(
+                    rect.x() + delegate.horizontal_padding + round(line.cursorToX(offset)[0]),
+                    rect.y() + delegate.vertical_padding + round(line.height() / 2),
+                )
+
+            window._highlight_transcript_row(0)
+            with patch.object(window, "_toggle_playback") as toggle:
+                QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=at_offset(start))
+                toggle.assert_called_once()
+                toggle.reset_mock()
+                QTest.mousePress(view.viewport(), Qt.MouseButton.LeftButton, pos=at_offset(start))
+                QTest.mouseMove(view.viewport(), at_offset(end))
+                window._highlight_transcript_row(1)
+                self.assertEqual(view.currentRow(), 0)
+                QTest.mouseRelease(view.viewport(), Qt.MouseButton.LeftButton, pos=at_offset(end))
+                self.assertEqual(view.selection, {0: (start, end)})
+                window._highlight_transcript_row(1)
+                self.assertEqual(view.currentRow(), 0)
+                view._menu.actions()[0].trigger()
+                toggle.assert_not_called()
+            self.assertFalse(view.holding_selection)
+            self.assertEqual(view.marked_ranges[0], [(start, end)])
+            self.assertEqual(window.marks_list.item(0).text(), "00:00:00\nthis phrase")
+
+            window.settings = QSettings(settings_path, QSettings.Format.IniFormat)
+            window._show_transcript_result(str(root / "audio.wav"), segments, record_key="two")
+            self.assertEqual(window.marks_list.count(), 0)
+            window._show_transcript_result(str(root / "audio.wav"), segments, record_key="one")
+            self.assertEqual(window.marks_list.count(), 1)
+            self.assertEqual(view.marked_ranges[0], [(start, end)])
+            with patch.object(window, "_play_transcript_position") as play:
+                window.marks_list.itemClicked.emit(window.marks_list.item(0))
+                play.assert_called_once_with(0, 0)
+
+            QTest.mousePress(view.viewport(), Qt.MouseButton.LeftButton, pos=at_offset(start))
+            QTest.mouseMove(view.viewport(), at_offset(end))
+            QTest.mouseRelease(view.viewport(), Qt.MouseButton.LeftButton, pos=at_offset(end))
+            view._menu.hide()
+            self.app.processEvents()
+            self.assertFalse(view.holding_selection)
+            self.assertEqual(window.marks_list.count(), 1)
 
     def test_playback_speed_control_updates_player(self):
         class FakePlayer:

@@ -8,3 +8,4 @@ __pycache__/
 .build/
 dist/声迹.app/Contents/Resources/ShengjiTranslation.app/
 xcuserdata/
+dist/.DS_Store

@@ -276,7 +276,7 @@ def fetch_catalog(programme: BBCProgramme = SIX_MINUTE_ENGLISH) -> list[Episode]
             if annual:
                 episodes = parse_catalog(_read(annual[0]), annual[0], programme)
         if episodes:
-            return sorted(episodes, key=lambda item: item.id, reverse=True)[:12]
+            return sorted(episodes, key=lambda item: item.id, reverse=True)
     except (OSError, ValueError):
         pass
     try:
@@ -286,7 +286,7 @@ def fetch_catalog(programme: BBCProgramme = SIX_MINUTE_ENGLISH) -> list[Episode]
     if not episodes:
         raise RuntimeError("BBC 节目列表中没有找到单集链接。")
     unique = {episode.id: episode for episode in episodes}
-    return sorted(unique.values(), key=lambda item: item.id, reverse=True)[:12]
+    return sorted(unique.values(), key=lambda item: item.id, reverse=True)
 
 
 def resolve_episode(

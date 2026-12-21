@@ -7,6 +7,10 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A10000000000000000000008 /* Ebook.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000009; };
+		A10000000000000000000009 /* EbookReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000010; };
+		A10000000000000000000010 /* ZIPFoundation in Frameworks */ = {isa = PBXBuildFile; productRef = A90000000000000000000002; };
+		A10000000000000000000012 /* NotesPDF.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000012; };
 		A10000000000000000000001 /* ShengjiApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000001 /* ShengjiApp.swift */; };
 		A10000000000000000000002 /* ReaderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000002 /* ReaderView.swift */; };
 		A10000000000000000000003 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000004 /* Assets.xcassets */; };
@@ -17,6 +21,9 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		A20000000000000000000009 /* Ebook.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Ebook.swift; sourceTree = "<group>"; };
+		A20000000000000000000010 /* EbookReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EbookReader.swift; sourceTree = "<group>"; };
+		A20000000000000000000012 /* NotesPDF.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotesPDF.swift; sourceTree = "<group>"; };
 		A20000000000000000000001 /* ShengjiApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShengjiApp.swift; sourceTree = "<group>"; };
 		A20000000000000000000002 /* ReaderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderView.swift; sourceTree = "<group>"; };
 		A20000000000000000000004 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
@@ -33,6 +40,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A10000000000000000000003 /* Assets.xcassets in Resources */,
+				A10000000000000000000010 /* ZIPFoundation in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -56,6 +64,9 @@
 				A20000000000000000000006 /* ListeningProgress.swift */,
 				A20000000000000000000007 /* CloudTranslations.swift */,
 				A20000000000000000000008 /* NotesLibraryView.swift */,
+				A20000000000000000000009 /* Ebook.swift */,
+				A20000000000000000000010 /* EbookReader.swift */,
+				A20000000000000000000012 /* NotesPDF.swift */,
 				A20000000000000000000004 /* Assets.xcassets */,
 			);
 			path = Shengji;
@@ -85,6 +96,7 @@
 			dependencies = (
 			);
 			name = Shengji;
+			packageProductDependencies = (A90000000000000000000002 /* ZIPFoundation */,);
 			productName = Shengji;
 			productReference = A20000000000000000000003 /* Shengji.app */;
 			productType = "com.apple.product-type.application";
@@ -112,6 +124,7 @@
 				Base,
 			);
 			mainGroup = A40000000000000000000001;
+			packageReferences = (A90000000000000000000001 /* ZIPFoundation */,);
 			productRefGroup = A40000000000000000000003 /* Products */;
 			projectDirPath = "";
 			projectRoot = "";
@@ -143,6 +156,9 @@
 				A10000000000000000000005 /* ListeningProgress.swift in Sources */,
 				A10000000000000000000006 /* CloudTranslations.swift in Sources */,
 				A10000000000000000000007 /* NotesLibraryView.swift in Sources */,
+				A10000000000000000000008 /* Ebook.swift in Sources */,
+				A10000000000000000000009 /* EbookReader.swift in Sources */,
+				A10000000000000000000012 /* NotesPDF.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -231,6 +247,21 @@
 			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */
+/* Begin XCRemoteSwiftPackageReference section */
+		A90000000000000000000001 /* ZIPFoundation */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/weichsel/ZIPFoundation.git";
+			requirement = {kind = exactVersion; version = 0.9.21; };
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		A90000000000000000000002 /* ZIPFoundation */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A90000000000000000000001 /* ZIPFoundation */;
+			productName = ZIPFoundation;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = A50000000000000000000002 /* Project object */;
 }
