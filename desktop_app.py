@@ -10,6 +10,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 from functools import lru_cache
 import io
 import json
+import os
 import shutil
 import sys
 import threading
@@ -44,6 +45,7 @@ from PySide6.QtCore import (
     Slot,
 )
 from PySide6.QtGui import (
+    QAction,
     QColor,
     QDesktopServices,
     QDragEnterEvent,
@@ -1595,6 +1597,7 @@ class MainWindow(QMainWindow):
         self._translation_cache_failed = False
         self._cloud_translation_running: set[tuple[Path, Path]] = set()
         self._cloud_translation_repeat: set[tuple[Path, Path]] = set()
+        self.restart_requested = False
         self._close_after_cancel = False
         self._task_outcome: str | None = None
         self._bbc_batch: BbcBatch | None = None
@@ -1672,6 +1675,11 @@ class MainWindow(QMainWindow):
         file_menu = self.menuBar().addMenu("文件")
         self.open_result_action = file_menu.addAction("打开已有转写…", self.open_existing_result)
         self.open_result_action.setShortcut(QKeySequence.StandardKey.Open)
+
+        restart_action = QAction("重启", self)
+        restart_action.setMenuRole(QAction.MenuRole.ApplicationSpecificRole)
+        restart_action.triggered.connect(self._request_restart)
+        file_menu.addAction(restart_action)
 
         central = SplitBackground() if self._integrated_mac_title_bar else SoftBackground()
         if self._integrated_mac_title_bar:
@@ -4125,13 +4133,18 @@ class MainWindow(QMainWindow):
         self.output_summary.setText(f"保存到 {display}")
         self.output_summary.setToolTip(str(resolved))
 
+    def _request_restart(self) -> None:
+        self.restart_requested = True
+        self.close()
+
     def closeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         if self.thread and self.thread.isRunning():
             prompt = QMessageBox(self)
-            prompt.setWindowTitle("停止转写并退出？")
+            operation = "重启" if self.restart_requested else "退出"
+            prompt.setWindowTitle(f"停止转写并{operation}？")
             prompt.setText("当前转写仍在进行。停止后，本次尚未生成的结果不会保存。")
             stop_button = prompt.addButton(
-                "停止并退出", QMessageBox.ButtonRole.DestructiveRole
+                f"停止并{operation}", QMessageBox.ButtonRole.DestructiveRole
             )
             wait_button = prompt.addButton(
                 "继续等待", QMessageBox.ButtonRole.RejectRole
@@ -4141,6 +4154,8 @@ class MainWindow(QMainWindow):
             if prompt.clickedButton() is stop_button:
                 self._close_after_cancel = True
                 self.cancel_transcription()
+            elif not self._close_after_cancel:
+                self.restart_requested = False
             event.ignore()
             return
         self._clear_bbc_batch()
@@ -4164,7 +4179,10 @@ def main() -> int:
         if is_url(initial_source) or Path(initial_source).expanduser().is_file():
             window.set_source(initial_source)
     window.show()
-    return app.exec()
+    exit_code = app.exec()
+    if window.restart_requested:
+        os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
+    return exit_code
 
 
 if __name__ == "__main__":
