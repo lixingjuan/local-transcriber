@@ -42,6 +42,50 @@ class DesktopAppTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
+    def setUp(self):
+        settings = QSettings("LocalTranscriber", "LocalTranscriber")
+        settings.remove("selectedWorkspace")
+        settings.remove("windowGeometry")
+
+    def test_restores_selected_workspace_and_window_geometry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            settings_path = str(Path(directory) / "settings.ini")
+            settings = QSettings(settings_path, QSettings.Format.IniFormat)
+            first = MainWindow(settings=settings)
+            first.setGeometry(1, 91, 900, 680)
+            vocabulary = next(
+                button
+                for button in first._workspace_buttons.buttons()
+                if button.property("workspace") == "vocabulary"
+            )
+            vocabulary.click()
+            first.close()
+
+            restored = MainWindow(
+                settings=QSettings(settings_path, QSettings.Format.IniFormat)
+            )
+            self.addCleanup(restored.close)
+
+            self.assertIs(restored._workspace_stack.currentWidget(), restored.vocabulary_workspace)
+            self.assertEqual(restored.geometry(), first.geometry())
+
+    def test_restores_maximized_window_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            settings_path = str(Path(directory) / "settings.ini")
+            first = MainWindow(
+                settings=QSettings(settings_path, QSettings.Format.IniFormat)
+            )
+            first.showMaximized()
+            self.app.processEvents()
+            first.close()
+
+            restored = MainWindow(
+                settings=QSettings(settings_path, QSettings.Format.IniFormat)
+            )
+            self.addCleanup(restored.close)
+
+            self.assertTrue(restored.isMaximized())
+
     def test_invalid_link_stays_in_dialog(self):
         dialog = LinkImportDialog()
         dialog.url_edit.setText("example.com/video")

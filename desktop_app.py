@@ -1577,7 +1577,11 @@ class BbcBatch:
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, history_store: HistoryStore | None = None) -> None:
+    def __init__(
+        self,
+        history_store: HistoryStore | None = None,
+        settings: QSettings | None = None,
+    ) -> None:
         super().__init__()
         self.thread: QThread | None = None
         self.worker: TranscriptionWorker | None = None
@@ -1624,7 +1628,7 @@ class MainWindow(QMainWindow):
         self._repeat_iteration = 1
         self._repeat_seek_in_progress = False
         self._user_seeking = False
-        self.settings = QSettings("LocalTranscriber", "LocalTranscriber")
+        self.settings = settings or QSettings("LocalTranscriber", "LocalTranscriber")
         history_root = Path(
             QStandardPaths.writableLocation(
                 QStandardPaths.StandardLocation.AppDataLocation
@@ -4153,6 +4157,27 @@ class MainWindow(QMainWindow):
         self.output_edit.setText(str(output_dir))
         self._update_output_summary(output_dir)
 
+        geometry = self.settings.value("windowGeometry")
+        if geometry is not None:
+            self.restoreGeometry(geometry)
+
+        workspace = str(self.settings.value("selectedWorkspace", "listening"))
+        for button in self._workspace_buttons.buttons():
+            if button.property("workspace") == workspace:
+                self._workspace_stack.setCurrentIndex(self._workspace_buttons.id(button))
+                break
+
+    def _save_ui_state(self) -> None:
+        current_button = self._workspace_buttons.button(
+            self._workspace_stack.currentIndex()
+        )
+        if current_button is not None:
+            self.settings.setValue(
+                "selectedWorkspace", current_button.property("workspace")
+            )
+        self.settings.setValue("windowGeometry", self.saveGeometry())
+        self.settings.sync()
+
     def _update_output_summary(self, output_dir: Path) -> None:
         resolved = output_dir.expanduser()
         try:
@@ -4199,6 +4224,7 @@ class MainWindow(QMainWindow):
         self.mac_translation.close()
         self._save_playback_position()
         self.media_player.stop()
+        self._save_ui_state()
         event.accept()
 
 
