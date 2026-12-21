@@ -32,6 +32,7 @@ from desktop_app import (
     MainWindow,
     TranscriptionWorker,
 )
+from desktop_notes import NotesWorkspace
 from history_store import HistoryStore
 from transcribe import TranscriptSegment
 
@@ -624,6 +625,53 @@ class DesktopAppTests(unittest.TestCase):
                 window._workspace_buttons.button(0).click()
                 self.assertEqual(library.search.text(), "听写")
                 self.assertIn("今天的例句。", library.preview.toPlainText())
+
+    def test_notes_workspace_groups_files_in_a_directory_tree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "首页.md").write_text("# 首页", encoding="utf-8")
+            nested = root / "课程" / "第一周"
+            nested.mkdir(parents=True)
+            (nested / "听写.md").write_text("# 听写\n\n今天的例句。", encoding="utf-8")
+            (root / "课程" / "讲义.pdf").write_bytes(b"not a real PDF")
+            workspace = NotesWorkspace(root)
+            workspace.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            self.addCleanup(QCoreApplication.sendPostedEvents, None, QEvent.Type.DeferredDelete)
+            self.addCleanup(workspace.close)
+
+            workspace.refresh()
+
+            self.assertEqual(workspace.list.count(), 3)
+            self.assertEqual(workspace.list.topLevelItemCount(), 2)
+            course = workspace.list.topLevelItem(0)
+            self.assertEqual(course.text(0), "课程")
+            self.assertEqual(course.childCount(), 2)
+            self.assertEqual(course.child(0).text(0), "第一周")
+            self.assertEqual(course.child(0).child(0).text(0), "听写")
+
+            workspace.resize(700, 400)
+            workspace.show()
+            self.app.processEvents()
+            tree = workspace.list
+            row = tree.visualItemRect(course)
+            arrow = QPoint(row.left() - tree.indentation() // 2, row.center().y())
+            QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=arrow)
+            self.assertTrue(course.isExpanded())
+            QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=row.center())
+            self.assertFalse(course.isExpanded())
+            QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=row.center())
+            self.assertTrue(course.isExpanded())
+            self.assertFalse(course.isSelected())
+
+            workspace.search.setText("听写")
+            self.assertEqual(workspace.list.count(), 1)
+            self.assertEqual(workspace.list.topLevelItemCount(), 1)
+            course = workspace.list.topLevelItem(0)
+            self.assertTrue(course.isExpanded())
+            week = course.child(0)
+            self.assertTrue(week.isExpanded())
+            workspace.list.setCurrentItem(week.child(0))
+            self.assertIn("今天的例句。", workspace.preview.toPlainText())
 
     def test_elided_title_adapts_to_available_width(self):
         title = "A very long transcription title that should adapt to the window"

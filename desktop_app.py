@@ -2266,9 +2266,23 @@ class MainWindow(QMainWindow):
             QToolButton#workspaceButton:checked { background: rgba(45, 114, 160, 28); color: #1c5883; }
             QToolButton#workspaceButton:focus { border-color: #7daed6; }
             QWidget#workspaceRail { border-right: 1px solid rgba(43, 58, 68, 20); }
-            QListWidget#notesList { background: transparent; border: none; outline: none; }
-            QListWidget#notesList::item { padding: 8px; border-radius: 6px; }
-            QListWidget#notesList::item:selected { background: #e6f0f8; color: #173c59; }
+            QLabel#notesHeading { color: #343434; font-size: 13px; font-weight: 600; padding-left: 4px; }
+            QPushButton#notesRefresh {
+                background: transparent; color: #626262; border: 1px solid transparent;
+                border-radius: 5px; padding: 3px 6px; font-size: 11px;
+            }
+            QPushButton#notesRefresh:hover { background: rgba(0,0,0,12); }
+            QPushButton#notesRefresh:focus { border-color: #929292; }
+            QLineEdit#notesSearch {
+                background: rgba(255,255,255,106); color: #333; border: 1px solid rgba(0,0,0,22);
+                border-radius: 6px; padding: 4px 8px; font-size: 12px;
+            }
+            QLineEdit#notesSearch:focus { border-color: #929292; }
+            QTreeWidget#notesList {
+                background: transparent; border: none; outline: none;
+                color: #292929; font-size: 13px;
+            }
+            QTreeWidget#notesList::item { height: 25px; }
             QTextBrowser#notesPreview { background: white; border: none; color: #25272a; font-size: 14px; }
             QLabel#heading { color: #1d1d1f; font-size: 25px; font-weight: 600; }
             QLabel#workspaceHeading { color: #1d1d1f; font-size: 22px; font-weight: 600; }
