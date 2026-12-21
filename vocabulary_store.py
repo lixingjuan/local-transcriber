@@ -1,0 +1,243 @@
+"""Local dictionary imports and lookups for the desktop vocabulary workspace."""
+
+from __future__ import annotations
+
+import csv
+import gzip
+import json
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+from urllib.parse import quote, urlsplit
+
+
+DATA = Path(__file__).resolve().parent / "vocabulary_data"
+
+
+def curated_recordings():
+    with (DATA / "recordings.csv").open(encoding="utf-8", newline="") as stream:
+        return list(csv.DictReader(stream))
+
+
+# Broad UK and US transcriptions for the bundled practice words.
+SAMPLE_IPA = {
+    "air": ("/eə/", "/er/"),
+    "airborne": ("/ˈeəbɔːn/", "/ˈerbɔːrn/"),
+    "airway": ("/ˈeəweɪ/", "/ˈerweɪ/"),
+    "blaze": ("/bleɪz/", "/bleɪz/"),
+    "ember": ("/ˈembə/", "/ˈembɚ/"),
+    "flame": ("/fleɪm/", "/fleɪm/"),
+}
+
+
+def sound_accent(tags):
+    if {"UK", "British", "Received-Pronunciation", "Southern-England"}.intersection(tags):
+        return "英音"
+    if {"US", "General-American"}.intersection(tags):
+        return "美音"
+    return "真人"
+
+
+def _recordings(sounds):
+    for sound in sounds:
+        filename = sound.get("audio", "").strip()
+        if not filename:
+            continue
+        url = sound.get("ogg_url") or sound.get("mp3_url") or ""
+        address = urlsplit(url)
+        if address.scheme != "https" or address.netloc != "upload.wikimedia.org":
+            continue
+        tags = sound.get("tags", [])
+        accent = sound_accent(tags)
+        note = " · ".join(filter(None, (sound.get("ipa"), sound.get("note"), ", ".join(tags))))
+        yield url, filename, accent, note
+
+
+def _entries(path: Path):
+    if path.suffix.lower() == ".csv":
+        with path.open(encoding="utf-8-sig", newline="") as stream:
+            rows = csv.DictReader(stream)
+            fields = set(rows.fieldnames or ())
+            if "word" not in fields or not {"definition", "translation", "meaning"} & fields:
+                raise ValueError("CSV 需要 word 列，以及 definition、translation 或 meaning 列。")
+            for row in rows:
+                word = (row["word"] or "").strip()
+                translation = (row.get("translation") or "").strip() or (row.get("meaning") or "")
+                meaning = "\n\n".join(filter(None, (
+                    translation.replace(r"\n", "\n").strip(),
+                    (row.get("definition") or "").replace(r"\n", "\n").strip(),
+                )))
+                if word and meaning:
+                    chapter = (row.get("chapter") or "").strip()
+                    if not chapter and {"title", "sort"} <= fields:
+                        chapter = (row.get("title") or "").strip()
+                    yield (
+                        word, (row.get("phonetic") or "").strip(), meaning, (),
+                        (row.get("phonetic_uk"), row.get("phonetic_us")), chapter,
+                    )
+        return
+
+    opener = gzip.open if path.suffix.lower() == ".gz" else open
+    with opener(path, "rt", encoding="utf-8-sig") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if not isinstance(row, dict):
+                raise ValueError("JSONL 每行应为一个 Wiktionary 词条。")
+            word = (row.get("word") or "").strip()
+            if not word or row.get("lang_code") != "en":
+                continue
+            glosses = list(dict.fromkeys(
+                gloss for sense in row.get("senses", []) for gloss in sense.get("glosses", []) if gloss
+            ))
+            sounds = row.get("sounds") or []
+            phonetics = dict.fromkeys(sound["ipa"] for sound in sounds if sound.get("ipa"))
+            if glosses or sounds:
+                meaning = "\n".join(filter(None, (row.get("pos"), *glosses))) if glosses else ""
+                regional = tuple(next((s["ipa"] for s in sounds if s.get("ipa")
+                                       and sound_accent(s.get("tags", [])) == accent), "")
+                                 for accent in ("英音", "美音"))
+                yield word, "   ".join(phonetics), meaning, _recordings(sounds), regional, ""
+
+
+class VocabularyStore:
+    def __init__(self, path: Path):
+        self.path = path
+
+    def connect(self) -> sqlite3.Connection:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(self.path, timeout=10)
+        try:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS dictionaries (
+                    id INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS regional_ipa (
+                    dictionary_id INTEGER, word TEXT, accent TEXT, ipa TEXT,
+                    PRIMARY KEY (dictionary_id, word, accent, ipa)
+                ) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS entries (
+                    dictionary_id INTEGER NOT NULL, word TEXT NOT NULL,
+                    phonetic TEXT NOT NULL, meaning TEXT NOT NULL,
+                    chapter TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS entries_by_word ON entries(dictionary_id, word);
+                CREATE TABLE IF NOT EXISTS recordings (
+                    dictionary_id INTEGER NOT NULL, word TEXT NOT NULL,
+                    url TEXT NOT NULL, filename TEXT NOT NULL,
+                    accent TEXT NOT NULL, note TEXT NOT NULL,
+                    PRIMARY KEY (word, dictionary_id, url, note)
+                ) WITHOUT ROWID;
+            """)
+            chapter_column = "SELECT 1 FROM pragma_table_info('entries') WHERE name = 'chapter'"
+            if not db.execute(chapter_column).fetchone():
+                with db:
+                    db.execute("BEGIN IMMEDIATE")
+                    if not db.execute(chapter_column).fetchone():
+                        db.execute("ALTER TABLE entries ADD COLUMN chapter TEXT NOT NULL DEFAULT ''")
+        except sqlite3.Error:
+            db.close()
+            raise
+        return db
+
+    def import_file(self, path: Path) -> int:
+        name = path.name.removesuffix(".gz").rsplit(".", 1)[0]
+        kind = "csv" if path.suffix.lower() == ".csv" else "wiktionary"
+        with closing(self.connect()) as db:
+            db.execute("PRAGMA journal_mode = WAL")
+            with db:
+                return self._import_entries(db, path, name, kind)
+
+    @staticmethod
+    def _import_entries(db, path, name, kind) -> int:
+        dictionary_id = db.execute(
+            "INSERT INTO dictionaries(name, kind) VALUES (?, ?)", (name, kind)
+        ).lastrowid
+        count = 0
+        for word, phonetic, meaning, recordings, regional, chapter in _entries(path):
+            db.executemany("INSERT OR IGNORE INTO regional_ipa VALUES (?, ?, ?, ?)",
+                           ((dictionary_id, word, accent, ipa.strip())
+                            for accent, ipa in zip(("英音", "美音"), regional) if ipa and ipa.strip()))
+            if meaning:
+                db.execute(
+                    "INSERT INTO entries (dictionary_id, word, phonetic, meaning, chapter) VALUES (?, ?, ?, ?, ?)",
+                    (dictionary_id, word, phonetic, meaning, chapter),
+                )
+                count += 1
+            db.executemany(
+                "INSERT OR IGNORE INTO recordings VALUES (?, ?, ?, ?, ?, ?)",
+                ((dictionary_id, word, *recording) for recording in recordings),
+            )
+        if not count:
+            raise ValueError("这个文件没有可导入的英文词条和释义。")
+        return dictionary_id
+
+    def install_samples(self):
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("CREATE TABLE IF NOT EXISTS vocabulary_samples (name TEXT PRIMARY KEY)")
+            for name in ("ECDICT", "Wiktionary"):
+                if db.execute("SELECT 1 FROM vocabulary_samples WHERE name=?", (name,)).fetchone():
+                    continue
+                self._import_entries(db, DATA / f"{name}.csv", f"{name} 精选", "csv")
+                db.execute("INSERT INTO vocabulary_samples VALUES (?)", (name,))
+
+    def dictionaries(self):
+        with closing(self.connect()) as db:
+            return db.execute("SELECT id, name, kind FROM dictionaries ORDER BY id").fetchall()
+
+    def chapters(self, dictionary_id: int) -> list[str]:
+        with closing(self.connect()) as db:
+            return [chapter for (chapter,) in db.execute(
+                """SELECT chapter FROM entries WHERE dictionary_id = ? AND chapter <> ''
+                GROUP BY chapter ORDER BY MIN(rowid)""",
+                (dictionary_id,),
+            )]
+
+    def words(self, dictionary_id: int, search: str, after: str, limit: int, *, chapter: str | None = None):
+        prefix = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        with closing(self.connect()) as db:
+            return [
+                word for (word,) in db.execute(
+                    r"""SELECT DISTINCT word FROM entries
+                    WHERE dictionary_id = ? AND word > ? AND word LIKE ? ESCAPE '\'
+                    AND (? IS NULL OR chapter = ?)
+                    ORDER BY word LIMIT ?""",
+                    (dictionary_id, after, prefix, chapter, chapter, limit),
+                )
+            ]
+
+    def regional_ipa(self, dictionary_id, word):
+        values = dict(zip(("英音", "美音"), SAMPLE_IPA.get(word, ())))
+        with closing(self.connect()) as db:
+            for accent, ipa in db.execute(
+                "SELECT accent, GROUP_CONCAT(ipa, ' · ') FROM regional_ipa "
+                "WHERE dictionary_id=? AND word=? GROUP BY accent", (dictionary_id, word)
+            ):
+                values[accent] = ipa
+        return values
+
+    def details(self, dictionary_id: int, word: str, *, chapter: str | None = None):
+        with closing(self.connect()) as db:
+            entries = db.execute(
+                """SELECT DISTINCT phonetic, meaning FROM entries WHERE dictionary_id = ? AND word = ?
+                AND (? IS NULL OR chapter = ?)""",
+                (dictionary_id, word, chapter, chapter),
+            ).fetchall()
+            recordings = db.execute(
+                "SELECT DISTINCT url, filename, accent, note FROM recordings WHERE word = ? AND dictionary_id = ? ORDER BY accent, note",
+                (word, dictionary_id),
+            ).fetchall()
+        local = []
+        for row in curated_recordings():
+            if entries and row["word"] == word:
+                file = DATA / "audio" / row["filename"]
+                if file.is_file():
+                    local.append((file.as_uri(), file.name, row["accent"], row["credit"]))
+        names = {row[1].casefold() for row in local}
+        return entries, local + [r for r in recordings if r[1].casefold() not in names]
+
+
+def pronunciation_credit(filename: str) -> str:
+    return "https://commons.wikimedia.org/wiki/File:" + quote(filename.replace(" ", "_"), safe="")

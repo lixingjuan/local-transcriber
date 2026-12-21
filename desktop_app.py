@@ -101,7 +101,9 @@ from PySide6.QtWidgets import (
 )
 
 from desktop_notes import NotesWorkspace
+from desktop_vocabulary import VocabularyWorkspace
 from history_store import HistoryStore, TranscriptionRecord
+from vocabulary_store import VocabularyStore
 from mac_translation import CloudTranslationSync, MacTranslation, TranslationCache, supported as mac_translation_supported
 from bbc_learning import (
     BBC_PROGRAMMES, SIX_MINUTE_ENGLISH, BBCProgramme, Episode, catalogue_programme, download_episode_audio,
@@ -1155,6 +1157,10 @@ def workspace_icon(workspace: str) -> QIcon:
             painter.drawRoundedRect(QRectF(4, 2.5, 12, 15), 2, 2)
             painter.drawLine(QPointF(7, 7), QPointF(13, 7))
             painter.drawLine(QPointF(7, 10.5), QPointF(12, 10.5))
+        elif workspace == "vocabulary":
+            painter.drawRoundedRect(QRectF(3, 4, 14, 12), 2, 2)
+            painter.drawLine(QPointF(6.5, 8), QPointF(13.5, 8))
+            painter.drawLine(QPointF(6.5, 12), QPointF(11, 12))
         else:
             arch = QPainterPath(QPointF(3.5, 12))
             arch.cubicTo(3.5, 1.5, 16.5, 1.5, 16.5, 12)
@@ -1747,10 +1753,7 @@ class MainWindow(QMainWindow):
             main_layout.addLayout(navigation)
         navigation.addWidget(self.header_title, 1)
         navigation.addWidget(self.task_button)
-        if QApplication.platformName() == "cocoa":
-            self._build_workspace_navigation(outer)
-        else:
-            outer.addWidget(self.library_splitter, 1)
+        self._build_workspace_navigation(outer)
 
         self.page_stack = QStackedWidget()
         self.page_stack.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
@@ -2463,7 +2466,13 @@ class MainWindow(QMainWindow):
 
     def _build_workspace_navigation(self, outer: QVBoxLayout) -> None:
         self._workspace_stack = QStackedWidget()
-        self._notes_workspace = NotesWorkspace(CLOUD_ROOT / "英语笔记")
+        self._notes_workspace = (
+            NotesWorkspace(CLOUD_ROOT / "英语笔记") if QApplication.platformName() == "cocoa" else None
+        )
+        self.vocabulary_workspace = VocabularyWorkspace(
+            VocabularyStore(self.history_store.path.parent / "vocabulary.sqlite3")
+        )
+        self.vocabulary_workspace.play_requested.connect(self.media_player.pause)
         self._workspace_buttons = QButtonGroup(self)
         rail = QWidget()
         rail.setObjectName("workspaceRail")
@@ -2474,7 +2483,10 @@ class MainWindow(QMainWindow):
         for key, label, page in (
             ("notes", "笔记", self._notes_workspace),
             ("listening", "听力", self.library_splitter),
+            ("vocabulary", "背单词", self.vocabulary_workspace),
         ):
+            if page is None:
+                continue
             self._workspace_stack.addWidget(page)
             button = QToolButton()
             button.setObjectName("workspaceButton")
@@ -2499,16 +2511,24 @@ class MainWindow(QMainWindow):
         outer.addLayout(workspaces, 1)
         self._workspace_buttons.idClicked.connect(self._workspace_stack.setCurrentIndex)
         self._workspace_stack.currentChanged.connect(self._workspace_changed)
-        self._notes_workspace.detail.installEventFilter(self)
+        if self._notes_workspace is not None:
+            self._notes_workspace.detail.installEventFilter(self)
+        self.vocabulary_workspace.detail.installEventFilter(self)
         self._workspace_stack.setCurrentWidget(self.library_splitter)
+        self._workspace_buttons.button(self._workspace_stack.currentIndex()).setChecked(True)
 
     def _workspace_changed(self, index: int) -> None:
         self._workspace_buttons.button(index).setChecked(True)
-        listening = self._workspace_stack.currentWidget() is self.library_splitter
+        page = self._workspace_stack.currentWidget()
+        listening = page is self.library_splitter
         self.library_toggle.setVisible(listening)
         self.header_title.setVisible(listening)
         self.task_button.setVisible(listening)
-        if not listening:
+        if page is self.vocabulary_workspace:
+            self.vocabulary_workspace.ensure_loaded()
+        else:
+            self.vocabulary_workspace.stop_playback()
+        if page is self._notes_workspace:
             self._notes_workspace.ensure_loaded()
         if self._integrated_mac_title_bar:
             self._align_mac_title()
@@ -2529,7 +2549,7 @@ class MainWindow(QMainWindow):
             and getattr(self, "_integrated_mac_title_bar", False)
             and hasattr(self, "_notes_workspace")
         ):
-            if watched in (self.main_area, self._notes_workspace.detail):
+            if watched in (self.main_area, self._notes_workspace.detail, self.vocabulary_workspace.detail):
                 self._align_mac_title()
         return super().eventFilter(watched, event)
 
@@ -2537,8 +2557,9 @@ class MainWindow(QMainWindow):
         navigation = self.library_toggle.parentWidget().layout()
         toggle_end = navigation.contentsMargins().left() + self.library_toggle.width()
         central = self.centralWidget()
-        listening = self._workspace_stack.currentWidget() is self.library_splitter
-        detail = self.main_area if listening else self._notes_workspace.detail
+        page = self._workspace_stack.currentWidget()
+        listening = page is self.library_splitter
+        detail = self.main_area if listening else page.detail
         sidebar_width = detail.mapTo(central, QPoint()).x()
         self._header_title_inset.setFixedWidth(max(10, sidebar_width - toggle_end) if listening else 0)
         central.set_sidebar_width(sidebar_width)
