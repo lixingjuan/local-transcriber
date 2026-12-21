@@ -4,15 +4,16 @@ from pathlib import Path
 import csv
 import sqlite3
 
-from PySide6.QtCore import QObject, QPointF, QProcess, QRunnable, Qt, QThreadPool, QTimer, QUrl, Signal
+from PySide6.QtCore import QObject, QPointF, QProcess, QRunnable, QSettings, Qt, QThreadPool, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
-    QListWidget, QMessageBox, QPushButton, QScrollArea, QSizeGrip, QSplitter,
-    QVBoxLayout, QWidget,
+    QComboBox, QDialog, QFileDialog, QFrame, QHeaderView, QHBoxLayout, QLabel, QLineEdit,
+    QListWidget, QMessageBox, QPushButton, QScrollArea, QSizeGrip,
+    QSplitter, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
+from desktop_tree import SidebarTree
 from desktop_wordnet import VocabularyComboBox, WordNetPane
 from vocabulary_store import VocabularyStore, pronunciation_credit
 
@@ -46,6 +47,10 @@ VOCABULARY_STYLE = """
     QListWidget#vocabWords::item:hover { background: #efeff1; }
     QListWidget#vocabWords::item:selected {
         background: #e8e8ec; color: #202124;
+    }
+    QTreeWidget#vocabChapterTree {
+        background: transparent; border: none; outline: none;
+        color: #292929; font-size: 13px;
     }
     QPushButton#vocabAccent, QPushButton#vocabSmallAction, QPushButton#vocabSideAction {
         background: #ffffff; color: #3c3d44; border: 1px solid #e5e5e8;
@@ -438,10 +443,12 @@ class VocabularyWorkspace(QSplitter):
     BATCH_SIZE = 300
     MAX_LOADED_WORDS = BATCH_SIZE * 3
     FILTER_DEBOUNCE_MS = 180
+    BOOK_POSITION_ROLE = Qt.ItemDataRole.UserRole + 1
 
-    def __init__(self, store: VocabularyStore):
+    def __init__(self, store: VocabularyStore, *, settings: QSettings | None = None):
         super().__init__(Qt.Orientation.Horizontal)
         self.store = store
+        self.settings = settings
         self.loaded = False
         self._import = None
         self._loading_words = False
@@ -464,22 +471,35 @@ class VocabularyWorkspace(QSplitter):
         self.textbooks.setAccessibleName("单词课本")
         self.textbooks.setPlaceholderText("选择课本")
         left.addWidget(self.textbooks)
-        self.chapters = VocabularyComboBox()
-        self.chapters.setObjectName("vocabPicker")
-        self.chapters.setAccessibleName("章节")
-        self.chapters.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.chapters.hide()
-        left.addWidget(self.chapters)
         self.search = QLineEdit()
         self.search.setObjectName("vocabSearch")
         self.search.setPlaceholderText("按单词开头筛选")
         self.search.setClearButtonEnabled(True)
-        left.addWidget(self.search)
+        search_row = QHBoxLayout()
+        search_row.addWidget(self.search, 1)
+        self.chapter_order = VocabularyComboBox()
+        self.chapter_order.setObjectName("vocabPicker")
+        self.chapter_order.setAccessibleName("章内单词排序")
+        self.chapter_order.addItem("字母顺序", "alphabetical")
+        self.chapter_order.addItem("课本顺序", "textbook")
+        self.chapter_order.hide()
+        search_row.addWidget(self.chapter_order)
+        left.addLayout(search_row)
         self.words = QListWidget()
         self.words.setObjectName("vocabWords")
         self.words.setAccessibleName("单词列表")
         self.words.setUniformItemSizes(True)
         left.addWidget(self.words, 1)
+        self.chapter_tree = SidebarTree()
+        self.chapter_tree.setObjectName("vocabChapterTree")
+        self.chapter_tree.setAccessibleName("章节单词列表")
+        self.chapter_tree.setColumnCount(2)
+        header = self.chapter_tree.header()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.chapter_tree.hide()
+        left.addWidget(self.chapter_tree, 1)
         self.import_button = QPushButton("导入课本…")
         self.import_button.setObjectName("vocabSideAction")
         self.import_button.clicked.connect(self._choose_file)
@@ -499,7 +519,8 @@ class VocabularyWorkspace(QSplitter):
         self.filter_timer.timeout.connect(self._reset_words)
         self.search.textChanged.connect(self._schedule_filter)
         self.textbooks.currentIndexChanged.connect(self._refresh_chapters)
-        self.chapters.currentIndexChanged.connect(self._reset_words)
+        self.chapter_order.currentIndexChanged.connect(self._change_chapter_order)
+        self.chapter_tree.currentItemChanged.connect(self._show_tree_word)
         self.words.currentTextChanged.connect(self._show_word)
         self.words.verticalScrollBar().valueChanged.connect(self._load_words_near_edge)
         self._show_word("")
@@ -520,12 +541,13 @@ class VocabularyWorkspace(QSplitter):
 
     def _refresh_textbooks(self, selected_id=None):
         textbooks = self.store.dictionaries()
+        word_counts = self.store.dictionary_word_counts()
         textbooks.sort(key=lambda book: not book[1].lstrip("《").startswith("雅思词汇真经"))
         self.textbooks.blockSignals(True)
         self.textbooks.clear()
         for dictionary_id, name, _ in textbooks:
             title = "《雅思词汇真经》" if name in {"雅思词汇真经", "雅思词汇真经-刘洪波"} else name
-            self.textbooks.addItem(title, dictionary_id)
+            self.textbooks.addItem(f"{title}（{word_counts.get(dictionary_id, 0):,} 词）", dictionary_id)
             self.textbooks.setItemData(self.textbooks.count() - 1, name, Qt.ItemDataRole.ToolTipRole)
         index = self.textbooks.findData(selected_id)
         self.textbooks.setCurrentIndex(max(0, index) if textbooks else -1)
@@ -534,24 +556,69 @@ class VocabularyWorkspace(QSplitter):
 
     def _refresh_chapters(self):
         dictionary_id = self.textbooks.currentData()
-        chapters = []
+        chapters = {}
         error = None
         if dictionary_id is not None:
             try:
-                chapters = self.store.chapters(dictionary_id)
+                chapters = self.store.chapter_words(dictionary_id)
             except (OSError, sqlite3.Error) as read_error:
                 error = read_error
-        self.chapters.blockSignals(True)
-        self.chapters.clear()
-        if chapters:
-            self.chapters.addItem("全部章节")
-            for chapter in chapters:
-                self.chapters.addItem(chapter, chapter)
-        self.chapters.blockSignals(False)
-        self.chapters.setVisible(bool(chapters))
+        order = "alphabetical"
+        if self.settings is not None:
+            order = self.settings.value(self._chapter_order_key(), order)
+        self.chapter_order.blockSignals(True)
+        self.chapter_order.setCurrentIndex(max(0, self.chapter_order.findData(order)))
+        self.chapter_order.blockSignals(False)
+        self.chapter_order.setVisible(bool(chapters))
+        self.chapter_tree.stop_tree_animations()
+        self.chapter_tree.blockSignals(True)
+        self.chapter_tree.clear()
+        for chapter, words in chapters.items():
+            title = chapter or "未分章"
+            group = QTreeWidgetItem(self.chapter_tree, [title, f"{len(words):,} 词"])
+            group.setFlags(group.flags() & ~Qt.ItemFlag.ItemIsSelectable)
+            group.setData(0, Qt.ItemDataRole.UserRole, chapter)
+            group.setToolTip(0, f"{title}（{len(words):,} 词）")
+            word_positions = enumerate(words)
+            if self.chapter_order.currentData() == "alphabetical":
+                word_positions = sorted(word_positions, key=lambda entry: entry[1].casefold())
+            for position, word in word_positions:
+                item = QTreeWidgetItem(group, [word])
+                item.setData(0, Qt.ItemDataRole.UserRole, word)
+                item.setData(0, self.BOOK_POSITION_ROLE, position)
+        self.chapter_tree.blockSignals(False)
+        self.chapter_tree.setVisible(bool(chapters))
+        self.words.setVisible(not chapters)
         self._reset_words()
         if error is not None:
             self.detail._set_status(f"无法读取章节：{error}")
+
+    def _chapter_order_key(self):
+        return f"vocabulary/chapterOrder/{self.textbooks.currentData()}"
+
+    def _change_chapter_order(self):
+        order = self.chapter_order.currentData()
+        if self.settings is not None:
+            self.settings.setValue(self._chapter_order_key(), order)
+        tree = self.chapter_tree
+        tree.finish_tree_animations()
+        current = tree.currentItem()
+        tree.blockSignals(True)
+        for index in range(tree.topLevelItemCount()):
+            group = tree.topLevelItem(index)
+            expanded = group.isExpanded()
+            hidden = [group.child(row) for row in range(group.childCount()) if group.child(row).isHidden()]
+            items = group.takeChildren()
+            if order == "alphabetical":
+                items.sort(key=lambda item: (item.text(0).casefold(), item.data(0, self.BOOK_POSITION_ROLE)))
+            else:
+                items.sort(key=lambda item: item.data(0, self.BOOK_POSITION_ROLE))
+            group.addChildren(items)
+            for item in hidden:
+                item.setHidden(True)
+            group.setExpanded(expanded)
+        tree.setCurrentItem(current)
+        tree.blockSignals(False)
 
     def _choose_file(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -583,9 +650,12 @@ class VocabularyWorkspace(QSplitter):
             self.detail._set_status(f"课本已导入，但无法刷新列表：{read_error}")
 
     def _reset_words(self):
+        self.filter_timer.stop()
+        if self.chapter_tree.topLevelItemCount():
+            self._filter_chapter_tree()
+            return
         previous = self.words.currentItem()
         selected = previous.text() if previous else ""
-        self.filter_timer.stop()
         self.words.clear()
         self._has_previous_words = False
         self._has_next_words = False
@@ -596,6 +666,33 @@ class VocabularyWorkspace(QSplitter):
             self.words.setCurrentItem(matches[0])
         elif self.words.count():
             self.words.setCurrentRow(0)
+
+    def _filter_chapter_tree(self):
+        self.chapter_tree.finish_tree_animations()
+        prefix = self.search.text().strip().casefold()
+        current = self.chapter_tree.currentItem()
+        any_matches = False
+        for index in range(self.chapter_tree.topLevelItemCount()):
+            group = self.chapter_tree.topLevelItem(index)
+            has_matches = False
+            for row in range(group.childCount()):
+                item = group.child(row)
+                matches = item.text(0).casefold().startswith(prefix)
+                item.setHidden(not matches)
+                has_matches |= matches
+            group.setHidden(not has_matches)
+            if prefix and has_matches:
+                group.setExpanded(True)
+            any_matches |= has_matches
+        if current is not None and current.isHidden():
+            self.chapter_tree.setCurrentItem(None)
+        if self.chapter_tree.currentItem() is None:
+            self._show_word("")
+        if not any_matches:
+            self.detail._set_status("没有匹配的单词")
+
+    def _show_tree_word(self, item, _previous):
+        self._show_word(item.text(0) if item is not None and item.parent() is not None else "")
 
     def _append_words(self):
         dictionary_id = self.textbooks.currentData()
@@ -610,7 +707,6 @@ class VocabularyWorkspace(QSplitter):
         try:
             words = self.store.words(
                 dictionary_id, self.search.text().strip(), last.text() if last else "", self.BATCH_SIZE + 1,
-                chapter=self.chapters.currentData(),
             )
             self._has_next_words = len(words) > self.BATCH_SIZE
             self.words.addItems(words[:self.BATCH_SIZE])
@@ -643,7 +739,6 @@ class VocabularyWorkspace(QSplitter):
         try:
             words = self.store.words_before(
                 dictionary_id, self.search.text().strip(), first.text(), self.BATCH_SIZE + 1,
-                chapter=self.chapters.currentData(),
             )
             self._has_previous_words = len(words) > self.BATCH_SIZE
             self.words.insertItems(0, words[-self.BATCH_SIZE:])
@@ -684,7 +779,7 @@ class VocabularyWorkspace(QSplitter):
             self._show_word(current.text())
 
     def _load_words_near_edge(self, value):
-        if self._loading_words or not self.words.count():
+        if self._loading_words or self.words.isHidden() or not self.words.count():
             return
         scrollbar = self.words.verticalScrollBar()
         margin = max(scrollbar.pageStep() // 3, scrollbar.singleStep() * 3)
@@ -695,9 +790,16 @@ class VocabularyWorkspace(QSplitter):
 
     def _show_word(self, word: str):
         sense_id = None
-        if self.textbooks.currentText() == "《雅思词汇真经》":
+        textbook_name = self.textbooks.currentData(Qt.ItemDataRole.ToolTipRole)
+        if textbook_name in {"雅思词汇真经", "雅思词汇真经-刘洪波"}:
             sense_id = self.detail.word_map.dataset.study_sense(word)
-        self.detail.show_word(word, self.textbooks.currentData(), self.chapters.currentData(), sense_id=sense_id)
+        self.detail.show_word(word, self.textbooks.currentData(), self._selected_chapter(), sense_id=sense_id)
+
+    def _selected_chapter(self):
+        item = self.chapter_tree.currentItem()
+        if item is not None and item.parent() is not None:
+            return item.parent().data(0, Qt.ItemDataRole.UserRole)
+        return None
 
     def _open_related_word(self, word: str, sense_id: str):
         self.detail.stop_playback()
@@ -707,7 +809,7 @@ class VocabularyWorkspace(QSplitter):
             self.word_dialog.detail.play_requested.connect(self.play_requested)
             self.word_dialog.detail.play_requested.connect(self.detail.stop_playback)
             self.detail.play_requested.connect(self.word_dialog.detail.stop_playback)
-        self.word_dialog.open_word(word, sense_id, self.textbooks.currentData(), self.chapters.currentData())
+        self.word_dialog.open_word(word, sense_id, self.textbooks.currentData(), self._selected_chapter())
 
     def stop_playback(self):
         self.detail.stop_playback()

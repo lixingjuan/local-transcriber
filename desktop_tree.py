@@ -1,9 +1,9 @@
 """Shared Codex tree visuals and motion for desktop sidebars."""
 
-from PySide6.QtCore import QByteArray, QPointF, QRect, QRectF, QSize, Qt
+from PySide6.QtCore import QByteArray, QEasingCurve, QPointF, QRect, QRectF, QSize, Qt, QVariantAnimation
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import QPushButton, QStyle, QStyleOptionButton
+from PySide6.QtWidgets import QPushButton, QStyle, QStyledItemDelegate, QStyleOptionButton, QTreeWidget, QTreeWidgetItem
 
 
 TREE_ANIMATION_MS = 220
@@ -62,6 +62,215 @@ def draw_disclosure_chevron(
 def draw_folder_icon(painter: QPainter, rect: QRectF, *, expanded: bool = False) -> None:
     """Render Codex's bundled closed/open folder asset at its native geometry."""
     _FOLDER_RENDERERS[expanded].render(painter, rect)
+
+
+TREE_ANIMATION_ROLE = Qt.ItemDataRole.UserRole + 10
+
+
+class SidebarTreeDelegate(QStyledItemDelegate):
+    def sizeHint(self, option, index) -> QSize:
+        progress = index.data(TREE_ANIMATION_ROLE)
+        height = TREE_ROW_HEIGHT if progress is None else round(TREE_ROW_HEIGHT * float(progress))
+        return QSize(super().sizeHint(option, index).width(), max(0, height))
+
+
+class SidebarTree(QTreeWidget):
+    """Keep row highlights continuous across the disclosure control and title."""
+
+    animation_role = TREE_ANIMATION_ROLE
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setHeaderHidden(True)
+        self.setIndentation(16)
+        self.setRootIsDecorated(False)
+        self.setMouseTracking(True)
+        self.setExpandsOnDoubleClick(False)
+        self.setItemDelegate(SidebarTreeDelegate(self))
+        self._animations: dict[int, QVariantAnimation] = {}
+        self._target_expanded: dict[int, bool] = {}
+        self._hovered_item: QTreeWidgetItem | None = None
+
+    def drawRow(self, painter, option, index):
+        row = option.rect.adjusted(3, 1, -5, -1)
+        row.setLeft(3)
+        row.setRight(self.viewport().width() - 5)
+        selected = self.selectionModel().isSelected(index)
+        item = self.itemFromIndex(index)
+        painter.save()
+        progress = index.data(self.animation_role)
+        if progress is not None:
+            painter.setOpacity(float(progress))
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        draw_tree_row_background(
+            painter, row, selected=selected,
+            hovered=item is self._hovered_item,
+        )
+
+        folder = self.model().hasChildren(index)
+        rtl = self.layoutDirection() == Qt.LayoutDirection.RightToLeft
+        depth = 0
+        parent = index.parent()
+        while parent.isValid():
+            depth += 1
+            parent = parent.parent()
+        leading = row.left() + 8 + depth * self.indentation()
+        if folder:
+            icon_x = row.right() - 23 - depth * self.indentation() if rtl else leading
+            expanded = self._target_expanded.get(id(item), self.isExpanded(index))
+            draw_folder_icon(
+                painter, QRectF(icon_x, row.center().y() - 8, 16, 16), expanded=expanded,
+            )
+
+        # Codex aligns a folder's immediate leaf children with the folder title.
+        # Root leaves use that same title column; deeper levels add one indent.
+        text_depth = depth if folder else max(0, depth - 1)
+        text_leading = row.left() + 32 + text_depth * self.indentation()
+        if rtl:
+            label = QRectF(row.left() + 8, row.top(),
+                           row.right() - 32 - text_depth * self.indentation() - row.left(), row.height())
+        else:
+            label = QRectF(text_leading, row.top(), row.right() - text_leading - 8, row.height())
+        font = QFont(option.font)
+        font.setWeight(QFont.Weight.DemiBold if selected else QFont.Weight.Normal)
+        painter.setFont(font)
+        painter.setPen(TEXT_PRIMARY if selected or folder else QColor("#494949"))
+        trailing = index.siblingAtColumn(1).data()
+        alignment = Qt.AlignmentFlag.AlignRight if rtl else Qt.AlignmentFlag.AlignLeft
+        if trailing:
+            width = painter.fontMetrics().horizontalAdvance(trailing)
+            edge = row.left() + 8 if rtl else row.right() - 8 - width
+            count = QRectF(edge, row.top(), width, row.height())
+            painter.setPen(TEXT_SECONDARY)
+            painter.drawText(count, Qt.AlignmentFlag.AlignCenter, trailing)
+            if rtl:
+                label.setLeft(count.right() + 8)
+            else:
+                label.setRight(count.left() - 8)
+            painter.setPen(TEXT_PRIMARY if selected or folder else QColor("#494949"))
+        title = painter.fontMetrics().elidedText(index.data(), Qt.TextElideMode.ElideRight, max(0, int(label.width())))
+        painter.drawText(label, alignment | Qt.AlignmentFlag.AlignVCenter, title)
+        painter.restore()
+
+    def mouseMoveEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        item = self.itemAt(event.position().toPoint())
+        if item is not self._hovered_item:
+            self._hovered_item = item
+            self.viewport().update()
+        clickable = item is not None and (
+            item.childCount() > 0 or item.data(0, Qt.ItemDataRole.UserRole) is not None
+        )
+        self.viewport().setCursor(
+            Qt.CursorShape.PointingHandCursor if clickable else Qt.CursorShape.ArrowCursor
+        )
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        self._hovered_item = None
+        self.viewport().setCursor(Qt.CursorShape.ArrowCursor)
+        self.viewport().update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        item = self.itemAt(event.position().toPoint())
+        if event.button() == Qt.MouseButton.LeftButton and item is not None and item.childCount():
+            current = self._target_expanded.get(id(item), item.isExpanded())
+            self.set_item_expanded(item, not current, animated=True)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def stop_tree_animations(self) -> None:
+        for animation in self._animations.values():
+            animation.stop()
+            animation.deleteLater()
+        self._animations.clear()
+        self._target_expanded.clear()
+        self._hovered_item = None
+
+    def finish_tree_animations(self) -> None:
+        for animation in list(self._animations.values()):
+            animation.setCurrentTime(animation.duration())
+
+    def set_item_expanded(
+        self, item: QTreeWidgetItem, expanded: bool, *, animated: bool = True,
+    ) -> None:
+        """Toggle a folder with Codex's simultaneous height/opacity transition."""
+        key = id(item)
+        previous = self._animations.pop(key, None)
+        if previous is not None:
+            previous.stop()
+            previous.deleteLater()
+
+        was_expanded = item.isExpanded()
+        if expanded:
+            item.setExpanded(True)
+        descendants = self._visible_descendants(item)
+        current = 1.0 if was_expanded else 0.0
+        if descendants:
+            stored = descendants[0].data(0, self.animation_role)
+            if stored is not None:
+                current = float(stored)
+        target = 1.0 if expanded else 0.0
+        self._target_expanded[key] = expanded
+        self.viewport().update(self.visualItemRect(item))
+
+        if not animated or not descendants or abs(target - current) < 0.001:
+            item.setExpanded(expanded)
+            for child in descendants:
+                child.setData(0, self.animation_role, None)
+                child.setSizeHint(0, QSize())
+            self._target_expanded.pop(key, None)
+            self.doItemsLayout()
+            return
+
+        animation = QVariantAnimation(self)
+        animation.setStartValue(current)
+        animation.setEndValue(target)
+        animation.setDuration(max(1, round(TREE_ANIMATION_MS * abs(target - current))))
+        animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._animations[key] = animation
+
+        def resize_rows(value: float) -> None:
+            fraction = float(value)
+            for child in descendants:
+                child.setData(0, self.animation_role, fraction)
+                child.setSizeHint(0, QSize(-1, max(0, round(TREE_ROW_HEIGHT * fraction))))
+            self.doItemsLayout()
+            self.viewport().update()
+
+        def finish() -> None:
+            if not expanded:
+                item.setExpanded(False)
+            for child in descendants:
+                child.setData(0, self.animation_role, None)
+                child.setSizeHint(0, QSize())
+            self._animations.pop(key, None)
+            self._target_expanded.pop(key, None)
+            self.doItemsLayout()
+            self.viewport().update()
+            animation.deleteLater()
+
+        animation.valueChanged.connect(resize_rows)
+        animation.finished.connect(finish)
+        resize_rows(current)
+        animation.start()
+
+    @staticmethod
+    def _visible_descendants(item: QTreeWidgetItem) -> list[QTreeWidgetItem]:
+        result: list[QTreeWidgetItem] = []
+
+        def collect(parent: QTreeWidgetItem) -> None:
+            for index in range(parent.childCount()):
+                child = parent.child(index)
+                if child.isHidden():
+                    continue
+                result.append(child)
+                if child.isExpanded():
+                    collect(child)
+
+        collect(item)
+        return result
 
 
 class TreeDisclosureButton(QPushButton):

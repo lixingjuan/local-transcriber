@@ -2535,7 +2535,8 @@ class MainWindow(QMainWindow):
             NotesWorkspace(CLOUD_ROOT / "英语笔记") if QApplication.platformName() == "cocoa" else None
         )
         self.vocabulary_workspace = VocabularyWorkspace(
-            VocabularyStore(self.history_store.path.parent / "vocabulary.sqlite3")
+            VocabularyStore(self.history_store.path.parent / "vocabulary.sqlite3"),
+            settings=self.settings,
         )
         self.vocabulary_workspace.play_requested.connect(self.media_player.pause)
         self._workspace_buttons = QButtonGroup(self)

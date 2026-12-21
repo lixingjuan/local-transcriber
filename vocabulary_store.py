@@ -187,6 +187,12 @@ class VocabularyStore:
         with closing(self.connect()) as db:
             return db.execute("SELECT id, name, kind FROM dictionaries ORDER BY id").fetchall()
 
+    def dictionary_word_counts(self) -> dict[int, int]:
+        with closing(self.connect()) as db:
+            return dict(db.execute(
+                "SELECT dictionary_id, COUNT(DISTINCT word) FROM entries GROUP BY dictionary_id"
+            ))
+
     def chapters(self, dictionary_id: int) -> list[str]:
         with closing(self.connect()) as db:
             return [chapter for (chapter,) in db.execute(
@@ -194,6 +200,22 @@ class VocabularyStore:
                 GROUP BY chapter ORDER BY MIN(rowid)""",
                 (dictionary_id,),
             )]
+
+    def chapter_words(self, dictionary_id: int) -> dict[str, list[str]]:
+        """Return distinct words by chapter in first-appearance order."""
+        chapters = {}
+        with closing(self.connect()) as db:
+            for chapter, word in db.execute(
+                """SELECT chapter, word FROM entries WHERE dictionary_id = ?
+                AND EXISTS (SELECT 1 FROM entries WHERE dictionary_id = ? AND chapter <> '')
+                GROUP BY chapter, word ORDER BY MIN(rowid)""",
+                (dictionary_id, dictionary_id),
+            ):
+                chapters.setdefault(chapter, []).append(word)
+        if "" in chapters:
+            unassigned = chapters.pop("")
+            chapters[""] = unassigned
+        return chapters
 
     def words(self, dictionary_id: int, search: str, after: str, limit: int, *, chapter: str | None = None):
         prefix = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
