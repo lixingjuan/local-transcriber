@@ -101,6 +101,7 @@ from PySide6.QtWidgets import (
 )
 
 from desktop_notes import NotesWorkspace
+from desktop_tree import TREE_ANIMATION_MS, TreeDisclosureButton, draw_tree_row_background
 from desktop_vocabulary import VocabularyWorkspace
 from history_store import HistoryStore, TranscriptionRecord
 from vocabulary_store import VocabularyStore
@@ -180,7 +181,7 @@ LIBRARY_DIR = Path(__file__).resolve().parent / "output"
 RECORDINGS_DIR = LIBRARY_DIR / "转写资料"
 CLOUD_ROOT = Path.home() / "Library/Mobile Documents/com~apple~CloudDocs/声迹"
 CLOUD_RECORDINGS_DIR = CLOUD_ROOT / "转写资料"
-SIDEBAR_ANIMATION_MS = 180
+SIDEBAR_ANIMATION_MS = TREE_ANIMATION_MS
 
 
 def relocated_cloud_record_file(path: Path) -> Path:
@@ -1179,6 +1180,7 @@ class HistoryRowDelegate(QStyledItemDelegate):
     metadata_role = Qt.ItemDataRole.UserRole + 1
     group_role = Qt.ItemDataRole.UserRole + 2
     expansion_role = Qt.ItemDataRole.UserRole + 3
+    opacity_role = Qt.ItemDataRole.UserRole + 4
 
     @staticmethod
     def _font(option, role: str) -> QFont:
@@ -1202,12 +1204,17 @@ class HistoryRowDelegate(QStyledItemDelegate):
             return  # The section heading is drawn by its disclosure button.
         painter.save()
         try:
+            opacity = index.data(self.opacity_role)
+            if opacity is not None:
+                painter.setOpacity(float(opacity))
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setClipRect(option.rect)
             row = QRect(option.rect)
             row.setHeight(self._row_height(option, index))
             row.adjust(3, 1, -5, -1)
-            body = row.adjusted(10, 0, -10, 0)
+            # Keep leaf titles aligned beneath the disclosure label while the
+            # highlight still spans the complete clickable row.
+            body = row.adjusted(26, 0, -10, 0)
             display = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
             if not index.data(Qt.ItemDataRole.UserRole):
                 centered = index.data(Qt.ItemDataRole.TextAlignmentRole) == Qt.AlignmentFlag.AlignCenter
@@ -1217,13 +1224,7 @@ class HistoryRowDelegate(QStyledItemDelegate):
 
             selected = bool(option.state & QStyle.StateFlag.State_Selected)
             hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
-            if selected or hovered:
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor("#e3eef9" if selected else "#eef3f7"))
-                painter.drawRoundedRect(row, 6, 6)
-            if selected:
-                painter.setBrush(QColor("#267bc5"))
-                painter.drawRoundedRect(QRect(row.x(), row.y() + 8, 2, row.height() - 16), 1, 1)
+            draw_tree_row_background(painter, row, selected=selected, hovered=hovered)
 
             title = display.partition("\n")[0]
             title_font = self._font(option, "title")
@@ -1232,7 +1233,7 @@ class HistoryRowDelegate(QStyledItemDelegate):
             detail_height = QFontMetrics(detail_font).height()
             top = row.y() + (row.height() - title_height - detail_height - 2) // 2
             self._draw_text(painter, QRect(body.x(), top, body.width(), title_height),
-                            title, title_font, "#163f63" if selected else "#202831")
+                            title, title_font, "#202831")
 
             date_label, duration, note = index.data(self.metadata_role)
             detail = date_label if not note else f"{date_label} · {note}"
@@ -1258,6 +1259,22 @@ class HistoryRowDelegate(QStyledItemDelegate):
         painter.setPen(QColor(color))
         visible = QFontMetrics(font).elidedText(text, Qt.TextElideMode.ElideRight, rect.width())
         painter.drawText(rect, alignment | Qt.AlignmentFlag.AlignVCenter, visible)
+
+
+class InteractiveHistoryList(QListWidget):
+    """Use a pointing cursor only over history rows that respond to clicks."""
+
+    def mouseMoveEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        item = self.itemAt(event.position().toPoint())
+        clickable = item is not None and item.data(Qt.ItemDataRole.UserRole) is not None
+        self.viewport().setCursor(
+            Qt.CursorShape.PointingHandCursor if clickable else Qt.CursorShape.ArrowCursor
+        )
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        self.viewport().setCursor(Qt.CursorShape.ArrowCursor)
+        super().leaveEvent(event)
 
 
 class HistoryLibrary(QWidget):
@@ -1317,7 +1334,7 @@ class HistoryLibrary(QWidget):
         self.source_filter.currentIndexChanged.connect(self._filter_records)
         layout.addWidget(self.source_filter)
 
-        self.record_list = QListWidget()
+        self.record_list = InteractiveHistoryList()
         self.record_list.setObjectName("historyList")
         self.record_list.setAlternatingRowColors(False)
         self.record_list.setMouseTracking(True)
@@ -1401,7 +1418,7 @@ class HistoryLibrary(QWidget):
             heading.setFlags(Qt.ItemFlag.ItemIsEnabled)
             heading.setData(HistoryRowDelegate.group_role, group)
             self.record_list.addItem(heading)
-            toggle = PointerButton()
+            toggle = TreeDisclosureButton(title)
             toggle.setObjectName("historyDisclosure")
             toggle.setAccessibleName(title)
             toggle.setCheckable(True)
@@ -1417,12 +1434,11 @@ class HistoryLibrary(QWidget):
                     selected_item = item
 
             def update_heading(expanded: bool) -> None:
-                toggle.setText(f"{'▾' if expanded else '▸'}  {title}")
                 toggle.setToolTip("收起栏目" if expanded else "展开栏目")
 
             animation = QVariantAnimation(toggle)
             animation.setDuration(SIDEBAR_ANIMATION_MS)
-            animation.setEasingCurve(QEasingCurve.Type.InOutCubic)
+            animation.setEasingCurve(QEasingCurve.Type.OutCubic)
             animation.setStartValue(0.0)
             animation.setEndValue(1.0)
             self._group_animations.append(animation)
@@ -1430,6 +1446,7 @@ class HistoryLibrary(QWidget):
             def resize_rows(fraction: float) -> None:
                 for item in entries:
                     item.setData(HistoryRowDelegate.expansion_role, fraction)
+                    item.setData(HistoryRowDelegate.opacity_role, fraction)
                 self.record_list.doItemsLayout()
 
             def finish_expansion() -> None:
@@ -1450,6 +1467,7 @@ class HistoryLibrary(QWidget):
                 if expanded and not was_running:
                     for item in entries:
                         item.setData(HistoryRowDelegate.expansion_role, 0.0)
+                        item.setData(HistoryRowDelegate.opacity_role, 0.0)
                         item.setHidden(False)
                 animation.setDirection(
                     QVariantAnimation.Direction.Forward if expanded else QVariantAnimation.Direction.Backward
@@ -2302,7 +2320,7 @@ class MainWindow(QMainWindow):
             QToolButton#workspaceButton:checked { background: rgba(45, 114, 160, 28); color: #1c5883; }
             QToolButton#workspaceButton:focus { border-color: #7daed6; }
             QWidget#workspaceRail { border-right: 1px solid rgba(43, 58, 68, 20); }
-            QLabel#notesHeading { color: #343434; font-size: 13px; font-weight: 600; padding-left: 4px; }
+            QLabel#notesHeading { color: #202831; font-size: 17px; font-weight: 600; padding: 0 3px 3px; }
             QPushButton#notesRefresh {
                 background: transparent; color: #626262; border: 1px solid transparent;
                 border-radius: 5px; padding: 3px 6px; font-size: 11px;
@@ -2311,14 +2329,14 @@ class MainWindow(QMainWindow):
             QPushButton#notesRefresh:focus { border-color: #929292; }
             QLineEdit#notesSearch {
                 background: rgba(255,255,255,106); color: #333; border: 1px solid rgba(0,0,0,22);
-                border-radius: 6px; padding: 4px 8px; font-size: 12px;
+                border-radius: 7px; padding: 5px 8px; font-size: 12px;
             }
             QLineEdit#notesSearch:focus { border-color: #929292; }
             QTreeWidget#notesList {
                 background: transparent; border: none; outline: none;
                 color: #292929; font-size: 13px;
             }
-            QTreeWidget#notesList::item { height: 25px; }
+            QTreeWidget#notesList::item { height: 28px; }
             QTextBrowser#notesPreview { background: white; border: none; color: #25272a; font-size: 14px; }
             QLabel#heading { color: #1d1d1f; font-size: 25px; font-weight: 600; }
             QLabel#workspaceHeading { color: #1d1d1f; font-size: 22px; font-weight: 600; }
@@ -2384,12 +2402,9 @@ class MainWindow(QMainWindow):
             QPushButton#historyNewButton:pressed { background: #dceaf5; }
             QPushButton#historyNewButton:disabled { color: #8a949e; background: transparent; }
             QPushButton#historyDisclosure {
-                text-align: left; color: #566373; background: transparent;
-                border: 1px solid transparent; border-radius: 6px; padding: 1px 8px;
-                font-size: 11px; font-weight: 600;
+                text-align: left; color: #303030; background: transparent;
+                border: none; padding: 0;
             }
-            QPushButton#historyDisclosure:hover { background: #eaf0f5; }
-            QPushButton#historyDisclosure:focus { border-color: #7daed6; }
             QLineEdit#historySearch, QComboBox#historyFilter { font-size: 12px; padding-top: 5px; padding-bottom: 5px; }
             QListWidget#historyList { background: transparent; border: none; outline: none; }
             QListWidget#historyList QScrollBar:vertical { width: 8px; background: transparent; margin: 2px 0; }

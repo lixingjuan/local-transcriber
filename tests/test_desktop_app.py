@@ -33,6 +33,7 @@ from desktop_app import (
     TranscriptionWorker,
 )
 from desktop_notes import NotesWorkspace
+from desktop_tree import TREE_ANIMATION_MS
 from history_store import HistoryStore
 from transcribe import TranscriptSegment
 
@@ -276,6 +277,10 @@ class DesktopAppTests(unittest.TestCase):
             button = library.record_list.itemWidget(heading)
             animation = button.findChild(QVariantAnimation)
             episode = row("Long episode")
+            QTest.mouseMove(library.record_list.viewport(), library.record_list.visualItemRect(episode).center())
+            self.assertEqual(
+                library.record_list.viewport().cursor().shape(), Qt.CursorShape.PointingHandCursor
+            )
             full_height = library.record_list.visualItemRect(episode).height()
             QTest.mouseClick(button, Qt.MouseButton.LeftButton)
             animation.setCurrentTime(animation.duration() // 2)
@@ -699,10 +704,13 @@ class DesktopAppTests(unittest.TestCase):
             self.app.processEvents()
             tree = workspace.list
             row = tree.visualItemRect(course)
-            arrow = QPoint(row.left() - tree.indentation() // 2, row.center().y())
-            QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=arrow)
-            self.assertTrue(course.isExpanded())
+            QTest.mouseMove(tree.viewport(), row.center())
+            self.assertEqual(tree.viewport().cursor().shape(), Qt.CursorShape.PointingHandCursor)
             QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=row.center())
+            self.assertTrue(course.isExpanded())
+            QTest.qWait(TREE_ANIMATION_MS + 20)
+            QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=row.center())
+            QTest.qWait(TREE_ANIMATION_MS + 20)
             self.assertFalse(course.isExpanded())
             QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=row.center())
             self.assertTrue(course.isExpanded())

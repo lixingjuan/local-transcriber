@@ -2,11 +2,15 @@
 
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, Qt, QUrl
-from PySide6.QtGui import QColor, QDesktopServices, QFont, QPainter, QPen, QTextCursor, QTextDocument
+from PySide6.QtCore import QEasingCurve, QRectF, QSize, Qt, QUrl, QVariantAnimation
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QPainter, QTextCursor, QTextDocument
 from PySide6.QtWidgets import (
     QHBoxLayout, QLabel, QLineEdit, QPushButton, QSplitter, QTextBrowser,
-    QStyle, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QStyledItemDelegate, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+)
+
+from desktop_tree import (
+    TEXT_PRIMARY, TREE_ANIMATION_MS, TREE_ROW_HEIGHT, draw_folder_icon, draw_tree_row_background,
 )
 
 
@@ -23,55 +27,189 @@ class NotesPreview(QTextBrowser):
         return None
 
 
+NOTES_ANIMATION_ROLE = Qt.ItemDataRole.UserRole + 10
+
+
+class NotesTreeDelegate(QStyledItemDelegate):
+    def sizeHint(self, option, index) -> QSize:
+        progress = index.data(NOTES_ANIMATION_ROLE)
+        height = TREE_ROW_HEIGHT if progress is None else round(TREE_ROW_HEIGHT * float(progress))
+        return QSize(super().sizeHint(option, index).width(), max(0, height))
+
+
 class NotesTree(QTreeWidget):
     """Keep row highlights continuous across the disclosure control and title."""
 
+    animation_role = NOTES_ANIMATION_ROLE
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setItemDelegate(NotesTreeDelegate(self))
+        self._animations: dict[int, QVariantAnimation] = {}
+        self._target_expanded: dict[int, bool] = {}
+        self._hovered_item: QTreeWidgetItem | None = None
+
     def drawRow(self, painter, option, index):
-        state = QStyle.StateFlag
-        row = option.rect.adjusted(0, 1, -3, -1)
+        row = option.rect.adjusted(3, 1, -5, -1)
+        row.setLeft(3)
+        row.setRight(self.viewport().width() - 5)
         selected = self.selectionModel().isSelected(index)
+        item = self.itemFromIndex(index)
         painter.save()
+        progress = index.data(self.animation_role)
+        if progress is not None:
+            painter.setOpacity(float(progress))
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        if selected or option.state & state.State_MouseOver:
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(0, 0, 0, 24 if selected else 10))
-            painter.drawRoundedRect(row, 6, 6)
+        draw_tree_row_background(
+            painter, row, selected=selected,
+            hovered=item is self._hovered_item,
+        )
 
-        if not selected and self.hasFocus() and index == self.currentIndex():
-            painter.setPen(QPen(QColor(0, 0, 0, 56), 1))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRoundedRect(row.adjusted(0, 0, -1, -1), 6, 6)
-
-        cell = self.visualRect(index)
         folder = self.model().hasChildren(index)
         rtl = self.layoutDirection() == Qt.LayoutDirection.RightToLeft
+        depth = 0
+        parent = index.parent()
+        while parent.isValid():
+            depth += 1
+            parent = parent.parent()
+        leading = row.left() + 8 + depth * self.indentation()
         if folder:
-            edge = cell.right() if rtl else cell.left()
-            x = edge + (1 if rtl else -1) * self.indentation() / 2
-            self._draw_chevron(painter, x, row.center().y() + 0.5, self.isExpanded(index), rtl)
+            icon_x = row.right() - 23 - depth * self.indentation() if rtl else leading
+            expanded = self._target_expanded.get(id(item), self.isExpanded(index))
+            draw_folder_icon(
+                painter, QRectF(icon_x, row.center().y() - 8, 16, 16), expanded=expanded,
+            )
 
-        label = cell.intersected(row).adjusted(4, 0, -8, 0)
+        # Codex aligns a folder's immediate leaf children with the folder title.
+        # Root leaves use that same title column; deeper levels add one indent.
+        text_depth = depth if folder else max(0, depth - 1)
+        text_leading = row.left() + 32 + text_depth * self.indentation()
+        if rtl:
+            label = QRectF(row.left() + 8, row.top(),
+                           row.right() - 32 - text_depth * self.indentation() - row.left(), row.height())
+        else:
+            label = QRectF(text_leading, row.top(), row.right() - text_leading - 8, row.height())
         font = QFont(option.font)
-        if folder:
-            font.setWeight(QFont.Weight.Medium)
+        font.setWeight(QFont.Weight.DemiBold if selected else QFont.Weight.Normal)
         painter.setFont(font)
-        painter.setPen(QColor("#303030" if selected or folder else "#494949"))
-        title = painter.fontMetrics().elidedText(index.data(), Qt.TextElideMode.ElideRight, label.width())
+        painter.setPen(TEXT_PRIMARY if selected or folder else QColor("#494949"))
+        title = painter.fontMetrics().elidedText(index.data(), Qt.TextElideMode.ElideRight, int(label.width()))
         alignment = Qt.AlignmentFlag.AlignRight if rtl else Qt.AlignmentFlag.AlignLeft
         painter.drawText(label, alignment | Qt.AlignmentFlag.AlignVCenter, title)
         painter.restore()
 
-    @staticmethod
-    def _draw_chevron(painter, x, y, expanded, rtl):
-        painter.setPen(QPen(QColor("#737373"), 1.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    def mouseMoveEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        item = self.itemAt(event.position().toPoint())
+        if item is not self._hovered_item:
+            self._hovered_item = item
+            self.viewport().update()
+        clickable = item is not None and (
+            item.childCount() > 0 or item.data(0, Qt.ItemDataRole.UserRole) is not None
+        )
+        self.viewport().setCursor(
+            Qt.CursorShape.PointingHandCursor if clickable else Qt.CursorShape.ArrowCursor
+        )
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        self._hovered_item = None
+        self.viewport().setCursor(Qt.CursorShape.ArrowCursor)
+        self.viewport().update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        item = self.itemAt(event.position().toPoint())
+        if event.button() == Qt.MouseButton.LeftButton and item is not None and item.childCount():
+            current = self._target_expanded.get(id(item), item.isExpanded())
+            self.set_item_expanded(item, not current, animated=True)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def stop_tree_animations(self) -> None:
+        for animation in self._animations.values():
+            animation.stop()
+            animation.deleteLater()
+        self._animations.clear()
+        self._target_expanded.clear()
+
+    def set_item_expanded(
+        self, item: QTreeWidgetItem, expanded: bool, *, animated: bool = True,
+    ) -> None:
+        """Toggle a folder with Codex's simultaneous height/opacity transition."""
+        key = id(item)
+        previous = self._animations.pop(key, None)
+        if previous is not None:
+            previous.stop()
+            previous.deleteLater()
+
+        was_expanded = item.isExpanded()
         if expanded:
-            start, tip, end = QPointF(x - 3, y - 1.5), QPointF(x, y + 1.5), QPointF(x + 3, y - 1.5)
-        else:
-            direction = -1 if rtl else 1
-            start = QPointF(x - 1.5 * direction, y - 3)
-            tip = QPointF(x + 1.5 * direction, y)
-            end = QPointF(x - 1.5 * direction, y + 3)
-        painter.drawPolyline([start, tip, end])
+            item.setExpanded(True)
+        descendants = self._visible_descendants(item)
+        current = 1.0 if was_expanded else 0.0
+        if descendants:
+            stored = descendants[0].data(0, self.animation_role)
+            if stored is not None:
+                current = float(stored)
+        target = 1.0 if expanded else 0.0
+        self._target_expanded[key] = expanded
+        self.viewport().update(self.visualItemRect(item))
+
+        if not animated or not descendants or abs(target - current) < 0.001:
+            item.setExpanded(expanded)
+            for child in descendants:
+                child.setData(0, self.animation_role, None)
+                child.setSizeHint(0, QSize())
+            self._target_expanded.pop(key, None)
+            self.doItemsLayout()
+            return
+
+        animation = QVariantAnimation(self)
+        animation.setStartValue(current)
+        animation.setEndValue(target)
+        animation.setDuration(max(1, round(TREE_ANIMATION_MS * abs(target - current))))
+        animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._animations[key] = animation
+
+        def resize_rows(value: float) -> None:
+            fraction = float(value)
+            for child in descendants:
+                child.setData(0, self.animation_role, fraction)
+                child.setSizeHint(0, QSize(-1, max(0, round(TREE_ROW_HEIGHT * fraction))))
+            self.doItemsLayout()
+            self.viewport().update()
+
+        def finish() -> None:
+            if not expanded:
+                item.setExpanded(False)
+            for child in descendants:
+                child.setData(0, self.animation_role, None)
+                child.setSizeHint(0, QSize())
+            self._animations.pop(key, None)
+            self._target_expanded.pop(key, None)
+            self.doItemsLayout()
+            self.viewport().update()
+            animation.deleteLater()
+
+        animation.valueChanged.connect(resize_rows)
+        animation.finished.connect(finish)
+        resize_rows(current)
+        animation.start()
+
+    @staticmethod
+    def _visible_descendants(item: QTreeWidgetItem) -> list[QTreeWidgetItem]:
+        result: list[QTreeWidgetItem] = []
+
+        def collect(parent: QTreeWidgetItem) -> None:
+            for index in range(parent.childCount()):
+                child = parent.child(index)
+                result.append(child)
+                if child.isExpanded():
+                    collect(child)
+
+        collect(item)
+        return result
 
     def count(self) -> int:
         return len(self._file_items())
@@ -110,8 +248,8 @@ class NotesWorkspace(QSplitter):
         sidebar = QWidget()
         sidebar.setMinimumWidth(180)
         sidebar_layout = QVBoxLayout(sidebar)
-        sidebar_layout.setContentsMargins(5, 10, 12, 0)
-        sidebar_layout.setSpacing(8)
+        sidebar_layout.setContentsMargins(10, 12, 8, 6)
+        sidebar_layout.setSpacing(7)
         heading = QLabel("笔记")
         heading.setObjectName("notesHeading")
         refresh = QPushButton("刷新")
@@ -128,11 +266,11 @@ class NotesWorkspace(QSplitter):
         self.list = NotesTree()
         self.list.setObjectName("notesList")
         self.list.setHeaderHidden(True)
-        self.list.setIndentation(13)
+        self.list.setIndentation(16)
+        self.list.setRootIsDecorated(False)
         self.list.setMouseTracking(True)
-        self.list.setUniformRowHeights(True)
+        self.list.setUniformRowHeights(False)
         self.list.setExpandsOnDoubleClick(False)
-        self.list.itemClicked.connect(self._toggle_folder)
         self.list.currentItemChanged.connect(self._select)
         sidebar_layout.addWidget(self.list, 1)
         self.status = QLabel()
@@ -185,6 +323,7 @@ class NotesWorkspace(QSplitter):
         selected = self._selected
         selected_item = None
         expanded = self._expanded_directories()
+        self.list.stop_tree_animations()
         self.list.blockSignals(True)
         try:
             self.list.clear()
@@ -249,10 +388,6 @@ class NotesWorkspace(QSplitter):
                 count += 1
             stack.extend(item.child(index) for index in range(item.childCount()))
         return count
-
-    def _toggle_folder(self, item: QTreeWidgetItem, _column: int) -> None:
-        if item.childCount():
-            item.setExpanded(not item.isExpanded())
 
     def _select(self, item: QTreeWidgetItem | None, _previous: QTreeWidgetItem | None = None) -> None:
         path = item.data(0, Qt.ItemDataRole.UserRole) if item else None
