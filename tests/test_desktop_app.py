@@ -550,27 +550,42 @@ class DesktopAppTests(unittest.TestCase):
         self.assertEqual(INTERNAL_APP_NAME, "本地音视频转文字")
         self.assertFalse(window.windowIcon().isNull())
 
-    @unittest.skipUnless(sys.platform == "darwin" and hasattr(Qt.WindowType, "ExpandedClientAreaHint"),
-                         "requires expanded macOS window chrome")
-    def test_mac_header_keeps_toggle_fixed_and_title_aligned(self):
+    def test_mac_integrates_navigation_with_window_controls(self):
+        expanded_area = getattr(Qt.WindowType, "ExpandedClientAreaHint", None)
+        if self.app.platformName() != "cocoa" or expanded_area is None:
+            self.skipTest("requires expanded Cocoa window chrome")
         window = MainWindow()
         self.addCleanup(window.close)
         window.show()
         self.app.processEvents()
-        background = window.centralWidget()
-        toggle = window.library_toggle.mapTo(background, window.library_toggle.rect().topLeft())
-        if self.app.platformName() == "cocoa":
-            self.assertEqual(background.y(), 0)
-        self.assertTrue(window.windowFlags() & Qt.WindowType.NoTitleBarBackgroundHint)
-        self.assertEqual(window.header_title.mapTo(background, window.header_title.rect().topLeft()).x(),
-                         window.main_area.mapTo(background, window.main_area.rect().topLeft()).x())
+        self.assertFalse(window.windowFlags() & Qt.WindowType.FramelessWindowHint)
+        self.assertTrue(window.windowHandle().flags() & expanded_area)
+        header = window.library_toggle.parentWidget()
+        self.assertEqual(header.objectName(), "macTitleBar")
+        self.assertEqual(header.mapTo(window, header.rect().topLeft()).y(), 0)
+        self.assertIs(window.header_title.parentWidget(), header)
+        self.assertIs(window.task_button.parentWidget(), header)
+        self.assertEqual(window.header_title.mapToGlobal(window.header_title.rect().topLeft()).x(),
+                         window.main_area.mapToGlobal(window.main_area.rect().topLeft()).x())
+
+        window.setGeometry(80, 85, 950, 640)
+        self.app.processEvents()
+        original_geometry = window.geometry()
+        with patch("desktop_app.mac_title_bar_double_click_action", return_value="Maximize"):
+            QTest.mouseDClick(header, Qt.MouseButton.LeftButton)
+            QTest.mouseRelease(header, Qt.MouseButton.LeftButton)
+            self.app.processEvents()
+            self.assertEqual(window.geometry(), window.screen().availableGeometry())
+            QTest.mouseDClick(header, Qt.MouseButton.LeftButton)
+            QTest.mouseRelease(header, Qt.MouseButton.LeftButton)
+            self.app.processEvents()
+            self.assertEqual(window.geometry(), original_geometry)
 
         window.library_toggle.click()
         QTest.qWait(260)
         self.assertTrue(window.library.isHidden())
-        self.assertEqual(window.library_toggle.mapTo(background, window.library_toggle.rect().topLeft()), toggle)
-        self.assertGreater(window.header_title.mapTo(background, window.header_title.rect().topLeft()).x(),
-                           toggle.x() + window.library_toggle.width())
+        self.assertGreater(window.header_title.geometry().left(),
+                           window.library_toggle.geometry().right())
 
     def test_elided_title_adapts_to_available_width(self):
         title = "A very long transcription title that should adapt to the window"

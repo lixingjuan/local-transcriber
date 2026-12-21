@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 from bisect import bisect_right
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from functools import lru_cache
@@ -196,13 +197,190 @@ class SoftBackground(QWidget):
         super().paintEvent(event)
 
 
-class WindowHeader(QWidget):
+class SplitBackground(QWidget):
+    """Leave the sidebar open to the window material and paint the workspace white."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._sidebar_width = 0
+
+    def set_sidebar_width(self, width: int) -> None:
+        if width != self._sidebar_width:
+            self._sidebar_width = width
+            self.update()
+
+    def paintEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(248, 250, 252, 45))
+        workspace = self.rect().adjusted(self._sidebar_width, 0, 0, 0)
+        painter.fillRect(workspace, QColor("#ffffff"))
+        if self._sidebar_width:
+            painter.fillRect(self._sidebar_width, 0, 1, self.height(), QColor("#e9edf0"))
+
+
+@lru_cache(maxsize=1)
+def _mac_objc_runtime() -> ctypes.CDLL:
+    objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+    pointer = ctypes.c_void_p
+    objc.sel_registerName.argtypes = [ctypes.c_char_p]
+    objc.sel_registerName.restype = pointer
+    objc.objc_getClass.argtypes = [ctypes.c_char_p]
+    objc.objc_getClass.restype = pointer
+    return objc
+
+
+def _mac_native_window(widget: QWidget) -> int | None:
+    objc = _mac_objc_runtime()
+    pointer = ctypes.c_void_p
+    send = ctypes.CFUNCTYPE(pointer, pointer, pointer)(("objc_msgSend", objc))
+    # Qt exposes the Cocoa content NSView as the widget's window ID.
+    return send(int(widget.winId()), objc.sel_registerName(b"window"))
+
+
+def mac_title_bar_double_click_action() -> str:
+    objc = _mac_objc_runtime()
+    pointer = ctypes.c_void_p
+    register = objc.sel_registerName
+    get_class = objc.objc_getClass
+
+    send = ctypes.CFUNCTYPE(pointer, pointer, pointer)(("objc_msgSend", objc))
+    make_string = ctypes.CFUNCTYPE(pointer, pointer, pointer, ctypes.c_char_p)(("objc_msgSend", objc))
+    get_string = ctypes.CFUNCTYPE(pointer, pointer, pointer, pointer)(("objc_msgSend", objc))
+    as_utf8 = ctypes.CFUNCTYPE(ctypes.c_char_p, pointer, pointer)(("objc_msgSend", objc))
+    defaults = send(get_class(b"NSUserDefaults"), register(b"standardUserDefaults"))
+    key = make_string(get_class(b"NSString"), register(b"stringWithUTF8String:"), b"AppleActionOnDoubleClick")
+    value = get_string(defaults, register(b"stringForKey:"), key)
+    return (as_utf8(value, register(b"UTF8String")) or b"Zoom").decode("utf-8")
+
+
+class _MacWindowFrame(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double),
+                ("width", ctypes.c_double), ("height", ctypes.c_double)]
+
+
+def _install_mac_sidebar_material(widget: QWidget) -> int | None:
+    objc = _mac_objc_runtime()
+    pointer = ctypes.c_void_p
+    register = objc.sel_registerName
+    send = ctypes.CFUNCTYPE(pointer, pointer, pointer)(("objc_msgSend", objc))
+    set_int = ctypes.CFUNCTYPE(None, pointer, pointer, ctypes.c_long)(("objc_msgSend", objc))
+    add_below = ctypes.CFUNCTYPE(None, pointer, pointer, pointer, ctypes.c_long,
+                                 pointer)(("objc_msgSend", objc))
+    init_frame = ctypes.CFUNCTYPE(pointer, pointer, pointer, _MacWindowFrame)(("objc_msgSend", objc))
+
+    content = int(widget.winId())
+    parent = send(content, register(b"superview"))
+    if not parent:
+        return None
+    material = send(objc.objc_getClass(b"NSVisualEffectView"), register(b"alloc"))
+    frame = _MacWindowFrame(0, 0, widget.width(), widget.height())
+    material = init_frame(material, register(b"initWithFrame:"), frame)
+    if not material:
+        return None
+    set_int(material, register(b"setMaterial:"), 7)  # NSVisualEffectMaterialSidebar
+    set_int(material, register(b"setBlendingMode:"), 0)  # BehindWindow
+    set_int(material, register(b"setAutoresizingMask:"), (1 << 1) | (1 << 4))  # Width, height
+    add_below(parent, register(b"addSubview:positioned:relativeTo:"), material, -1, content)
+    release = ctypes.CFUNCTYPE(None, pointer, pointer)(("objc_msgSend", objc))
+    release(material, register(b"release"))
+    return material
+
+
+def _set_mac_window_frame(widget: QWidget, target: QRect) -> None:
+    native_window = _mac_native_window(widget)
+    if not native_window:
+        widget.setGeometry(target)
+        return
+
+    # AppKit measures Y from the bottom of the primary screen; Qt from the top.
+    primary_bottom = QApplication.primaryScreen().geometry().bottom() + 1
+    frame = _MacWindowFrame(target.x(), primary_bottom - target.bottom() - 1,
+                            target.width(), target.height())
+    objc = _mac_objc_runtime()
+    pointer = ctypes.c_void_p
+    register = objc.sel_registerName
+    send = ctypes.CFUNCTYPE(pointer, pointer, pointer)(("objc_msgSend", objc))
+    get_flag = ctypes.CFUNCTYPE(ctypes.c_bool, pointer, pointer)(("objc_msgSend", objc))
+    workspace = send(objc.objc_getClass(b"NSWorkspace"), register(b"sharedWorkspace"))
+    reduce_motion = get_flag(workspace, register(b"accessibilityDisplayShouldReduceMotion"))
+    set_frame = ctypes.CFUNCTYPE(None, pointer, pointer, _MacWindowFrame,
+                                 ctypes.c_bool, ctypes.c_bool)(("objc_msgSend", objc))
+    set_frame(native_window, register(b"setFrame:display:animate:"), frame, True, not reduce_motion)
+
+
+class MacTitleBar(QWidget):
+    """Navigation over the native window frame, with its own draggable space."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._drag_origin = None
+        self._double_click_pending = False
+        self._fill_geometry: tuple[QRect, QRect] | None = None
+
     def mousePressEvent(self, event) -> None:  # type: ignore[no-untyped-def]
-        handle = self.window().windowHandle()
-        if event.button() == Qt.MouseButton.LeftButton and handle and handle.startSystemMove():
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_origin = event.globalPosition()
             event.accept()
+        else:
+            super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        if self._drag_origin is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            distance = (event.globalPosition() - self._drag_origin).manhattanLength()
+            if distance >= QApplication.startDragDistance():
+                self._drag_origin = None
+                self.window().windowHandle().startSystemMove()
+            event.accept()
+        else:
+            super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mouseReleaseEvent(event)
             return
-        super().mousePressEvent(event)
+        self._drag_origin = None
+        if self._double_click_pending:
+            self._double_click_pending = False
+            self._run_double_click_action()
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        if event.button() != Qt.MouseButton.LeftButton or self.window().isFullScreen():
+            super().mouseDoubleClickEvent(event)
+            return
+
+        self._drag_origin = None
+        self._double_click_pending = True
+        event.accept()
+
+    def _run_double_click_action(self) -> None:
+        window = self.window()
+        action = mac_title_bar_double_click_action()
+        if action == "Minimize":
+            window.showMinimized()
+        elif action in {"Maximize", "Fill"}:
+            self._toggle_fill()
+        elif action == "Zoom":
+            if window.isMaximized():
+                window.showNormal()
+            else:
+                window.showMaximized()
+
+    def _toggle_fill(self) -> None:
+        window = self.window()
+        current = window.geometry()
+        if self._fill_geometry is not None:
+            previous, filled = self._fill_geometry
+            if current == filled:
+                self._fill_geometry = None
+                _set_mac_window_frame(window, previous)
+                return
+
+        # A fill uses the screen work area directly. Cocoa's zoom state can
+        # differ from the actual bounds, especially around the Dock.
+        available = window.screen().availableGeometry()
+        self._fill_geometry = (current, available)
+        _set_mac_window_frame(window, available)
 
 
 class SignalWriter(io.TextIOBase):
@@ -939,9 +1117,9 @@ class LinkImportDialog(QDialog):
         self.error_label.setVisible(bool(value) and not valid)
 
 
-def sidebar_icon() -> QIcon:
+def sidebar_icon(*, integrated: bool = False) -> QIcon:
     icon = QIcon()
-    for state, color in ((QIcon.State.Off, "#526273"), (QIcon.State.On, "#216da9")):
+    for state, color in ((QIcon.State.Off, "#526273"), (QIcon.State.On, "#394b5a" if integrated else "#216da9")):
         pixmap = QPixmap(36, 36)
         pixmap.setDevicePixelRatio(2)
         pixmap.fill(Qt.GlobalColor.transparent)
@@ -1436,10 +1614,13 @@ class MainWindow(QMainWindow):
         # display name in Finder, the Dock, or menus.
         self.setWindowTitle("" if sys.platform == "darwin" else APP_DISPLAY_NAME)
         expanded_area = getattr(Qt.WindowType, "ExpandedClientAreaHint", None)
-        self._integrated_header = sys.platform == "darwin" and expanded_area is not None
-        if self._integrated_header:
+        self._integrated_mac_title_bar = QApplication.platformName() == "cocoa" and expanded_area is not None
+        if self._integrated_mac_title_bar:
             self.setWindowFlags(self.windowFlags() | expanded_area | Qt.WindowType.NoTitleBarBackgroundHint)
             self.setAttribute(Qt.WidgetAttribute.WA_ContentsMarginsRespectsSafeArea, False)
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+            self.setProperty("macSplitBackground", True)
+            self._mac_sidebar_material = None
         icon_path = (
             Path(__file__).resolve().parent / "macos" / "assets" / "AppIcon.png"
         )
@@ -1461,12 +1642,12 @@ class MainWindow(QMainWindow):
         self.open_result_action = file_menu.addAction("打开已有转写…", self.open_existing_result)
         self.open_result_action.setShortcut(QKeySequence.StandardKey.Open)
 
-        central = SoftBackground()
-        if self._integrated_header:
+        central = SplitBackground() if self._integrated_mac_title_bar else SoftBackground()
+        if self._integrated_mac_title_bar:
             central.setAttribute(Qt.WidgetAttribute.WA_ContentsMarginsRespectsSafeArea, False)
         self.setCentralWidget(central)
         outer = QVBoxLayout(central)
-        outer.setContentsMargins(16, 0 if self._integrated_header else 14, 16, 14)
+        outer.setContentsMargins(16, 0 if self._integrated_mac_title_bar else 14, 16, 14)
 
         self.library_splitter = QSplitter(Qt.Orientation.Horizontal)
         self.library_splitter.setChildrenCollapsible(False)
@@ -1492,7 +1673,7 @@ class MainWindow(QMainWindow):
         navigation = QHBoxLayout()
         self.library_toggle = PointerButton()
         self.library_toggle.setObjectName("sidebarToggle")
-        self.library_toggle.setIcon(sidebar_icon())
+        self.library_toggle.setIcon(sidebar_icon(integrated=self._integrated_mac_title_bar))
         self.library_toggle.setIconSize(QSize(18, 18))
         self.library_toggle.setFixedSize(34, 32)
         self.library_toggle.setCheckable(True)
@@ -1508,27 +1689,25 @@ class MainWindow(QMainWindow):
         self.header_title = ElidedLabel()
         self.header_title.setObjectName("sourceName")
         self.header_title.setTextFormat(Qt.TextFormat.PlainText)
-        if self._integrated_header:
-            header = WindowHeader()
-            header.setFixedHeight(36)
-            header_layout = QHBoxLayout(header)
-            # Reserve space for the native traffic lights, in Qt logical pixels.
-            header_layout.setContentsMargins(60, 0, 0, 0)
-            header_layout.setSpacing(0)
-            header_layout.addWidget(self.library_toggle)
+        navigation.addWidget(self.library_toggle)
+        if self._integrated_mac_title_bar:
+            header = MacTitleBar()
+            header.setObjectName("macTitleBar")
+            header.setFixedHeight(34)
+            header.setLayout(navigation)
+            # The header starts 16 points inside the window; leave room for traffic lights.
+            navigation.setContentsMargins(60, 0, 0, 0)
+            navigation.setSpacing(0)
             self._header_title_inset = QWidget()
-            header_layout.addWidget(self._header_title_inset)
-            header_layout.addWidget(self.header_title, 1)
+            navigation.addWidget(self._header_title_inset)
+            self.header_title.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
             outer.insertWidget(0, header)
             self.main_area.installEventFilter(self)
-            self._align_header_title()
+            self._align_mac_title()
         else:
-            navigation.addWidget(self.library_toggle)
-            navigation.addWidget(self.header_title, 1)
-        if self._integrated_header:
-            navigation.addStretch()
+            main_layout.addLayout(navigation)
+        navigation.addWidget(self.header_title, 1)
         navigation.addWidget(self.task_button)
-        main_layout.addLayout(navigation)
 
         self.page_stack = QStackedWidget()
         self.page_stack.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
@@ -2027,6 +2206,12 @@ class MainWindow(QMainWindow):
         self.setStyleSheet(
             """
             QMainWindow { background: #fafaf9; }
+            QMainWindow[macSplitBackground="true"] { background: transparent; }
+            QWidget#macTitleBar QPushButton#sidebarToggle { background: transparent; }
+            QWidget#macTitleBar QPushButton#sidebarToggle:hover { background: #e6f0f8; }
+            QWidget#macTitleBar QPushButton#softButton:disabled {
+                color: #64707b; background: transparent; border-color: transparent;
+            }
             QLabel#heading { color: #1d1d1f; font-size: 25px; font-weight: 600; }
             QLabel#workspaceHeading { color: #1d1d1f; font-size: 22px; font-weight: 600; }
             QLabel#secondaryText { color: #696c72; font-size: 12px; }
@@ -2223,12 +2408,54 @@ class MainWindow(QMainWindow):
 
     def showEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         super().showEvent(event)
+        if QApplication.platformName() == "cocoa":
+            self._hide_mac_title_bar_separator()
+            if self._integrated_mac_title_bar:
+                if self._mac_sidebar_material is None:
+                    self._mac_sidebar_material = _install_mac_sidebar_material(self)
+                QTimer.singleShot(0, self, self._resize_mac_sidebar_material)
         self._update_home_layout()
+
+    def eventFilter(self, watched, event) -> bool:
+        if watched is getattr(self, "main_area", None) and event.type() == QEvent.Type.Move:
+            self._align_mac_title()
+        return super().eventFilter(watched, event)
+
+    def _align_mac_title(self) -> None:
+        navigation = self.library_toggle.parentWidget().layout()
+        toggle_end = navigation.contentsMargins().left() + self.library_toggle.width()
+        self._header_title_inset.setFixedWidth(max(10, self.main_area.x() - toggle_end))
+        central = self.centralWidget()
+        sidebar_width = self.library_splitter.x() + self.main_area.x() if self.main_area.x() else 0
+        central.set_sidebar_width(sidebar_width)
+
+    def _hide_mac_title_bar_separator(self) -> None:
+        objc = _mac_objc_runtime()
+        pointer = ctypes.c_void_p
+        selector = objc.sel_registerName
+        window = _mac_native_window(self)
+        set_separator = selector(b"setTitlebarSeparatorStyle:")
+        responds = ctypes.CFUNCTYPE(ctypes.c_bool, pointer, pointer, pointer)(("objc_msgSend", objc))
+        if window and responds(window, selector(b"respondsToSelector:"), set_separator):
+            set_style = ctypes.CFUNCTYPE(None, pointer, pointer, ctypes.c_long)(("objc_msgSend", objc))
+            no_separator = 1  # NSTitlebarSeparatorStyleNone
+            set_style(window, set_separator, no_separator)
 
     def resizeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         super().resizeEvent(event)
+        self._resize_mac_sidebar_material()
         if hasattr(self, "control_panel"):
             self._update_home_layout()
+
+    def _resize_mac_sidebar_material(self) -> None:
+        material = getattr(self, "_mac_sidebar_material", None)
+        if material is None:
+            return
+        objc = _mac_objc_runtime()
+        pointer = ctypes.c_void_p
+        set_frame = ctypes.CFUNCTYPE(None, pointer, pointer, _MacWindowFrame)(("objc_msgSend", objc))
+        frame = _MacWindowFrame(0, 0, self.width(), self.height())
+        set_frame(material, objc.sel_registerName(b"setFrame:"), frame)
 
     def _update_home_layout(self) -> None:
         available_width = self.page_stack.contentsRect().width()
@@ -2236,16 +2463,6 @@ class MainWindow(QMainWindow):
             width = min(760, available_width)
             self.initial_content.setFixedWidth(width)
             self.control_panel.setFixedWidth(width)
-
-    def eventFilter(self, watched, event) -> bool:
-        if watched is getattr(self, "main_area", None) and event.type() == QEvent.Type.Move:
-            self._align_header_title()
-        return super().eventFilter(watched, event)
-
-    def _align_header_title(self) -> None:
-        layout = self.library_toggle.parentWidget().layout()
-        edge = layout.contentsMargins().left() + self.library_toggle.width()
-        self._header_title_inset.setFixedWidth(max(8, self.main_area.x() - edge))
 
     @Slot()
     def _toggle_library(self) -> None:
