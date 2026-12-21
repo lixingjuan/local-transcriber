@@ -208,6 +208,21 @@ class VocabularyStore:
                 )
             ]
 
+    def words_before(
+        self, dictionary_id: int, search: str, before: str, limit: int, *, chapter: str | None = None
+    ):
+        """Return the words immediately before *before*, in display order."""
+        prefix = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        with closing(self.connect()) as db:
+            rows = db.execute(
+                r"""SELECT DISTINCT word FROM entries
+                WHERE dictionary_id = ? AND word < ? AND word LIKE ? ESCAPE '\'
+                AND (? IS NULL OR chapter = ?)
+                ORDER BY word DESC LIMIT ?""",
+                (dictionary_id, before, prefix, chapter, chapter, limit),
+            ).fetchall()
+        return [word for (word,) in reversed(rows)]
+
     def regional_ipa(self, dictionary_id, word):
         values = dict(zip(("英音", "美音"), SAMPLE_IPA.get(word, ())))
         with closing(self.connect()) as db:

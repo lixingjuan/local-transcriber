@@ -67,6 +67,36 @@ python desktop_app.py
 结果阅读页都可以打开记录列表并快速切换；移除记录只会删除本地索引，不会
 删除音视频或转写结果文件。
 
+### 背单词 · 联想图谱
+
+「背单词」左侧是「单词课本」。已导入的《雅思词汇真经》会排在首位，并在打开时默认选中。
+选中单词后，释义下方的「词典」区域显示「联想图谱」。可以切换义项，查看 WordNet 收录的
+同义词、近义词、反义词、派生词和多词短语。点击相关词会打开单词详情弹窗，右下角可拖动调整大小。
+在弹窗的图谱里继续点击词条，会在同一个弹窗中更新释义和图谱。点「返回上一词」可回到之前的义项。
+《雅思词汇真经》的首批十词补充数据保存在 [ielts_graph_pilot.json](vocabulary_data/ielts_graph_pilot.json)。
+这些补充按 WordNet 义项挂载，试点词在课本里默认打开对应义项。「常见搭配」和来源随应用离线读取。
+
+图谱在本机查询。首次使用时，从 [Open English WordNet 发行页](https://github.com/globalwordnet/english-wordnet/releases)
+下载英文标准版的 WN-LMF XML（`.xml.gz`），在项目根目录运行：
+
+```bash
+python wordnet_graph.py "/完整路径/english-wordnet-2026.xml.gz"
+```
+
+如需图谱节点优先显示中文，再下载 [汉语开放词网 1.1](https://github.com/bond-lab/cow/releases/tag/v1.1)
+的 `cow-1.1.tar.xz`，一并建立索引：
+
+```bash
+python wordnet_graph.py "/完整路径/english-wordnet-2026.xml.gz" --chinese "/完整路径/cow-1.1.tar.xz"
+```
+
+以跨语言义项编号 ILI 匹配简体中文释义或对应中文词，未匹配时显示该义项的英文释义。
+中文数据来自 Shan Wang 和 Francis Bond 等维护的汉语开放词网，采用其 [WordNet 风格许可](https://github.com/bond-lab/cow/releases/tag/v1.1)。
+
+索引保存在 `downloads/wordnet-graph.sqlite3`。词汇关系来自 Open English WordNet 社区，
+基于 Princeton WordNet，按 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 使用。
+声迹将原始数据转换为供词汇图谱查询的本地索引。
+
 ### BBC Learning English
 
 在 Mac 首页打开「BBC · 6 Minute English」或「BBC · Real Easy English」，选择节目并点击「加入听读」。
