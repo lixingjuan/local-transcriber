@@ -27,6 +27,7 @@ from PySide6.QtCore import (
     QEvent,
     QEasingCurve,
     QObject,
+    QPoint,
     QPointF,
     QPropertyAnimation,
     QRect,
@@ -52,6 +53,7 @@ from PySide6.QtGui import (
     QIcon,
     QKeySequence,
     QPainter,
+    QPainterPath,
     QPalette,
     QPen,
     QPixmap,
@@ -61,6 +63,7 @@ from PySide6.QtGui import (
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
     QApplication,
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -90,10 +93,12 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QStyle,
     QStyledItemDelegate,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
+from desktop_notes import NotesWorkspace
 from history_store import HistoryStore, TranscriptionRecord
 from mac_translation import CloudTranslationSync, MacTranslation, TranslationCache, supported as mac_translation_supported
 from bbc_learning import (
@@ -1133,6 +1138,32 @@ def sidebar_icon(*, integrated: bool = False) -> QIcon:
     return icon
 
 
+def workspace_icon(workspace: str) -> QIcon:
+    icon = QIcon()
+    for state, color in ((QIcon.State.Off, "#536270"), (QIcon.State.On, "#1c5883")):
+        pixmap = QPixmap(40, 40)
+        pixmap.setDevicePixelRatio(2)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(QColor(color), 1.4)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        if workspace == "notes":
+            painter.drawRoundedRect(QRectF(4, 2.5, 12, 15), 2, 2)
+            painter.drawLine(QPointF(7, 7), QPointF(13, 7))
+            painter.drawLine(QPointF(7, 10.5), QPointF(12, 10.5))
+        else:
+            arch = QPainterPath(QPointF(3.5, 12))
+            arch.cubicTo(3.5, 1.5, 16.5, 1.5, 16.5, 12)
+            painter.drawPath(arch)
+            painter.drawRoundedRect(QRectF(3, 10.5, 3.5, 6), 1.5, 1.5)
+            painter.drawRoundedRect(QRectF(13.5, 10.5, 3.5, 6), 1.5, 1.5)
+        painter.end()
+        icon.addPixmap(pixmap, QIcon.Mode.Normal, state)
+    return icon
+
+
 class HistoryRowDelegate(QStyledItemDelegate):
     """Give titles and metadata separate space even when titles are long."""
 
@@ -1647,7 +1678,10 @@ class MainWindow(QMainWindow):
             central.setAttribute(Qt.WidgetAttribute.WA_ContentsMarginsRespectsSafeArea, False)
         self.setCentralWidget(central)
         outer = QVBoxLayout(central)
-        outer.setContentsMargins(16, 0 if self._integrated_mac_title_bar else 14, 16, 14)
+        if self._integrated_mac_title_bar:
+            outer.setContentsMargins(0, 0, 16, 14)
+        else:
+            outer.setContentsMargins(16, 14, 16, 14)
 
         self.library_splitter = QSplitter(Qt.Orientation.Horizontal)
         self.library_splitter.setChildrenCollapsible(False)
@@ -1668,7 +1702,6 @@ class MainWindow(QMainWindow):
         self.library_splitter.addWidget(self.main_area)
         self.library_splitter.setStretchFactor(1, 1)
         self.library_splitter.setSizes([self._library_width, 850])
-        outer.addWidget(self.library_splitter, 1)
 
         navigation = QHBoxLayout()
         self.library_toggle = PointerButton()
@@ -1695,19 +1728,21 @@ class MainWindow(QMainWindow):
             header.setObjectName("macTitleBar")
             header.setFixedHeight(34)
             header.setLayout(navigation)
-            # The header starts 16 points inside the window; leave room for traffic lights.
-            navigation.setContentsMargins(60, 0, 0, 0)
+            navigation.setContentsMargins(76, 0, 0, 0)
             navigation.setSpacing(0)
             self._header_title_inset = QWidget()
             navigation.addWidget(self._header_title_inset)
             self.header_title.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
             outer.insertWidget(0, header)
             self.main_area.installEventFilter(self)
-            self._align_mac_title()
         else:
             main_layout.addLayout(navigation)
         navigation.addWidget(self.header_title, 1)
         navigation.addWidget(self.task_button)
+        if QApplication.platformName() == "cocoa":
+            self._build_workspace_navigation(outer)
+        else:
+            outer.addWidget(self.library_splitter, 1)
 
         self.page_stack = QStackedWidget()
         self.page_stack.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
@@ -2212,6 +2247,18 @@ class MainWindow(QMainWindow):
             QWidget#macTitleBar QPushButton#softButton:disabled {
                 color: #64707b; background: transparent; border-color: transparent;
             }
+            QToolButton#workspaceButton {
+                background: transparent; color: #536270; border: 1px solid transparent;
+                border-radius: 9px; font-size: 11px; padding: 3px 0;
+            }
+            QToolButton#workspaceButton:hover { background: rgba(32, 73, 100, 13); }
+            QToolButton#workspaceButton:checked { background: rgba(45, 114, 160, 28); color: #1c5883; }
+            QToolButton#workspaceButton:focus { border-color: #7daed6; }
+            QWidget#workspaceRail { border-right: 1px solid rgba(43, 58, 68, 20); }
+            QListWidget#notesList { background: transparent; border: none; outline: none; }
+            QListWidget#notesList::item { padding: 8px; border-radius: 6px; }
+            QListWidget#notesList::item:selected { background: #e6f0f8; color: #173c59; }
+            QTextBrowser#notesPreview { background: white; border: none; color: #25272a; font-size: 14px; }
             QLabel#heading { color: #1d1d1f; font-size: 25px; font-weight: 600; }
             QLabel#workspaceHeading { color: #1d1d1f; font-size: 22px; font-weight: 600; }
             QLabel#secondaryText { color: #696c72; font-size: 12px; }
@@ -2406,6 +2453,58 @@ class MainWindow(QMainWindow):
             """
         )
 
+    def _build_workspace_navigation(self, outer: QVBoxLayout) -> None:
+        self._workspace_stack = QStackedWidget()
+        self._notes_workspace = NotesWorkspace(CLOUD_ROOT / "英语笔记")
+        self._workspace_buttons = QButtonGroup(self)
+        rail = QWidget()
+        rail.setObjectName("workspaceRail")
+        rail.setFixedWidth(58)
+        layout = QVBoxLayout(rail)
+        layout.setContentsMargins(7, 8, 7, 0)
+        layout.setSpacing(5)
+        for key, label, page in (
+            ("notes", "笔记", self._notes_workspace),
+            ("listening", "听力", self.library_splitter),
+        ):
+            self._workspace_stack.addWidget(page)
+            button = QToolButton()
+            button.setObjectName("workspaceButton")
+            button.setProperty("workspace", key)
+            button.setText(label)
+            button.setToolTip(label)
+            button.setAccessibleName(label)
+            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            button.setIcon(workspace_icon(key))
+            button.setIconSize(QSize(19, 19))
+            button.setFixedSize(44, 44)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setCheckable(True)
+            self._workspace_buttons.addButton(button, self._workspace_stack.indexOf(page))
+            layout.addWidget(button)
+        layout.addStretch()
+        workspaces = QHBoxLayout()
+        workspaces.setContentsMargins(0, 0, 0, 0)
+        workspaces.setSpacing(8)
+        workspaces.addWidget(rail)
+        workspaces.addWidget(self._workspace_stack, 1)
+        outer.addLayout(workspaces, 1)
+        self._workspace_buttons.idClicked.connect(self._workspace_stack.setCurrentIndex)
+        self._workspace_stack.currentChanged.connect(self._workspace_changed)
+        self._notes_workspace.detail.installEventFilter(self)
+        self._workspace_stack.setCurrentWidget(self.library_splitter)
+
+    def _workspace_changed(self, index: int) -> None:
+        self._workspace_buttons.button(index).setChecked(True)
+        listening = self._workspace_stack.currentWidget() is self.library_splitter
+        self.library_toggle.setVisible(listening)
+        self.header_title.setVisible(listening)
+        self.task_button.setVisible(listening)
+        if not listening:
+            self._notes_workspace.ensure_loaded()
+        if self._integrated_mac_title_bar:
+            self._align_mac_title()
+
     def showEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         super().showEvent(event)
         if QApplication.platformName() == "cocoa":
@@ -2417,16 +2516,23 @@ class MainWindow(QMainWindow):
         self._update_home_layout()
 
     def eventFilter(self, watched, event) -> bool:
-        if watched is getattr(self, "main_area", None) and event.type() == QEvent.Type.Move:
-            self._align_mac_title()
+        if (
+            event.type() == QEvent.Type.Move
+            and getattr(self, "_integrated_mac_title_bar", False)
+            and hasattr(self, "_notes_workspace")
+        ):
+            if watched in (self.main_area, self._notes_workspace.detail):
+                self._align_mac_title()
         return super().eventFilter(watched, event)
 
     def _align_mac_title(self) -> None:
         navigation = self.library_toggle.parentWidget().layout()
         toggle_end = navigation.contentsMargins().left() + self.library_toggle.width()
-        self._header_title_inset.setFixedWidth(max(10, self.main_area.x() - toggle_end))
         central = self.centralWidget()
-        sidebar_width = self.library_splitter.x() + self.main_area.x() if self.main_area.x() else 0
+        listening = self._workspace_stack.currentWidget() is self.library_splitter
+        detail = self.main_area if listening else self._notes_workspace.detail
+        sidebar_width = detail.mapTo(central, QPoint()).x()
+        self._header_title_inset.setFixedWidth(max(10, sidebar_width - toggle_end) if listening else 0)
         central.set_sidebar_width(sidebar_width)
 
     def _hide_mac_title_bar_separator(self) -> None:
@@ -2940,6 +3046,8 @@ class MainWindow(QMainWindow):
             return
         try:
             self._open_existing_result_path(Path(result_file))
+            if hasattr(self, "_workspace_stack"):
+                self._workspace_stack.setCurrentWidget(self.library_splitter)
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             QMessageBox.critical(self, "无法打开转写结果", str(exc))
 
@@ -4050,6 +4158,7 @@ def main() -> int:
     app.setApplicationName(INTERNAL_APP_NAME)
     app.setApplicationDisplayName(APP_DISPLAY_NAME)
     window = MainWindow()
+    window.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
     if len(sys.argv) > 1:
         initial_source = sys.argv[1]
         if is_url(initial_source) or Path(initial_source).expanduser().is_file():

@@ -587,6 +587,44 @@ class DesktopAppTests(unittest.TestCase):
         self.assertGreater(window.header_title.geometry().left(),
                            window.library_toggle.geometry().right())
 
+    def test_mac_switches_between_listening_and_shared_notes(self):
+        if self.app.platformName() != "cocoa":
+            self.skipTest("requires the Mac workspace rail")
+        with tempfile.TemporaryDirectory() as directory:
+            cloud = Path(directory)
+            notes = cloud / "英语笔记"
+            notes.mkdir()
+            (notes / "听写.md").write_text("# 听写\n\n今天的例句。", encoding="utf-8")
+            (notes / "语法.md").write_text("# 语法", encoding="utf-8")
+            with patch("desktop_app.CLOUD_ROOT", cloud):
+                window = MainWindow(HistoryStore(cloud / "history.json"))
+                window.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+                self.addCleanup(QCoreApplication.sendPostedEvents, None, QEvent.Type.DeferredDelete)
+                self.addCleanup(window.close)
+                window.show()
+                self.app.processEvents()
+                listening_page = window.page_stack.currentWidget()
+                stack = window._workspace_stack
+                self.assertIs(stack.currentWidget(), window.library_splitter)
+
+                window._workspace_buttons.button(0).click()
+                library = window._notes_workspace
+                self.assertIs(stack.currentWidget(), library)
+                self.assertTrue(window.task_button.isHidden())
+                self.assertEqual(library.list.count(), 2)
+                library.search.setText("听写")
+                self.assertEqual(library.list.count(), 1)
+                library.list.setCurrentRow(0)
+                self.assertIn("今天的例句。", library.preview.toPlainText())
+
+                window._workspace_buttons.button(1).click()
+                self.assertIs(stack.currentWidget(), window.library_splitter)
+                self.assertIs(window.page_stack.currentWidget(), listening_page)
+                self.assertFalse(window.task_button.isHidden())
+                window._workspace_buttons.button(0).click()
+                self.assertEqual(library.search.text(), "听写")
+                self.assertIn("今天的例句。", library.preview.toPlainText())
+
     def test_elided_title_adapts_to_available_width(self):
         title = "A very long transcription title that should adapt to the window"
         label = ElidedLabel(title)
