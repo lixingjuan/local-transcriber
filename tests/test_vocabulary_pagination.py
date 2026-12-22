@@ -20,6 +20,7 @@ from collocation_service import (
 )
 from desktop_collocations import CollocationGroup, CollocationPane, CollocationTranslation
 from desktop_vocabulary import ExtensionDisplayDialog, VocabularyWorkspace, WordDetail, WordDetailDialog
+from dictionary_article import article_document
 from vocabulary_context import VocabularyContext, WordDetailRequest
 from vocabulary_store import VocabularyStore
 from wordnet_graph import Collocation, WordNetGraph
@@ -44,6 +45,15 @@ class VocabularyPaginationTests(unittest.TestCase):
                 ((dictionary_id, f"word-{index:04d}") for index in range(1_205)),
             )
         self.dictionary_id = dictionary_id
+
+    def test_dictionary_article_is_fully_expanded_without_nested_scrolling(self):
+        document = article_document(
+            '<div class="sameRoot"><div class="derivativeSent">example</div></div>', {}
+        )
+        self.assertIn("overflow:hidden!important", document)
+        self.assertIn(".derivativeSent,.sameRootSent{display:block!important", document)
+        self.assertIn("node.getBoundingClientRect().bottom - top", document)
+        self.assertNotIn("addEventListener('click'", document)
 
     def test_builtin_book_keeps_chapter_occurrences_outside_sqlite(self):
         workspace = VocabularyWorkspace(self.context)

@@ -8,6 +8,7 @@ import re
 from secrets import token_urlsafe
 from pathlib import Path
 
+from PySide6.QtCore import Qt
 from PySide6.QtWebView import QWebView, QWebViewSettings
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 
@@ -65,26 +66,20 @@ const icon = (node, name) => { if (node && icons[name]) node.src = icons[name]; 
 for (const tree of document.querySelectorAll('.etymologyTree')) {
   const rows = [...tree.querySelectorAll('.treePart')];
   icon(rows.at(-1)?.querySelector('.treeIcon'), 'min-oval.png');
-  rows.slice(0,-1).forEach((row,i) => {
-    row.querySelector('.treePartCon')?.addEventListener('click', () => {
-      const closing = !rows[i+1].hidden;
-      for (const child of rows.slice(i+1)) {
-        child.hidden = closing;
-        icon(child.querySelector('.treeIcon'), child === rows.at(-1) ? 'min-oval.png' : 'tree-close.png');
-      }
-      icon(row.querySelector('.treeIcon'), closing ? 'tree-open.png' : 'tree-close.png');
-    });
-  });
 }
-for (const group of document.querySelectorAll('.sameRoot')) {
-  const example = group.querySelector('.derivativeSent,.sameRootSent');
-  if (!example) continue;
-  const active = example.matches('.derivativeSent') ? 'activeDeriv' : 'activeSameWord';
-  group.querySelector('.nameBox')?.addEventListener('click', () => {
-    icon(group.querySelector('.expandIcon'), example.classList.toggle(active) ? 'yellow-open.png' : 'grey-close.png');
-  });
-}
-new ResizeObserver(() => {document.title = String(document.body.offsetHeight + 8);}).observe(document.body);
+const reportHeight = () => {
+  const top = document.body.getBoundingClientRect().top;
+  const nodes = [document.body, ...document.body.querySelectorAll('*')];
+  const contentHeight = nodes.reduce(
+    (height, node) => Math.max(height, node.getBoundingClientRect().bottom - top), 40
+  );
+  const height = Math.ceil(contentHeight + 8);
+  const value = String(height);
+  if (document.title !== value) document.title = value;
+};
+new ResizeObserver(reportHeight).observe(document.body);
+new MutationObserver(reportHeight).observe(document.body, {subtree:true, childList:true, attributes:true});
+addEventListener('load', reportHeight);
 """
 
 
@@ -99,7 +94,10 @@ def article_document(content, assets):
     return (f"""<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy"
             content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; script-src 'nonce-{nonce}'; base-uri 'none'; form-action 'none'">
             <style>body{{margin:0;font:15px -apple-system,sans-serif;color:#303136;overflow-wrap:anywhere;display:flow-root}}
-            {''.join(parser.styles)} [hidden]{{display:none!important}}</style>"""
+            {''.join(parser.styles)}
+            html,body{{min-height:0!important;height:auto!important;overflow:hidden!important;overscroll-behavior:none!important}}
+            .derivativeSent,.sameRootSent{{display:block!important;max-height:none!important;height:auto!important;overflow:visible!important}}
+            [hidden]{{display:block!important}}</style>"""
             + "".join(parser.parts) + f'<script nonce="{nonce}">const icons={icons};{INTERACTION}</script>')
 
 
@@ -108,6 +106,10 @@ class DictionaryArticle(QWidget):
         super().__init__()
         self.assets = book.assets()
         self.web = QWebView()
+        # Dictionary articles are part of the detail page, not independent
+        # browser panes. Let the native window system deliver all pointer and
+        # trackpad input to the containing WordDetail scroll area.
+        self.web.setFlag(Qt.WindowType.WindowTransparentForInput, True)
         settings = self.web.settings()
         for attr in ("AllowFileAccess", "LocalContentCanAccessFileUrls", "LocalStorageEnabled"):
             settings.setAttribute(getattr(QWebViewSettings.WebAttribute, attr), False)
@@ -115,12 +117,13 @@ class DictionaryArticle(QWidget):
         self.web.titleChanged.connect(self._resize_article)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(QWidget.createWindowContainer(self.web, self))
+        self.container = QWidget.createWindowContainer(self.web, self)
+        layout.addWidget(self.container)
         self.setFixedHeight(180)
 
     def _resize_article(self, title):
         if title.isascii() and title.isdigit() and len(title) < 9:
-            self.setFixedHeight(max(40, min(32000, int(title))))
+            self.setFixedHeight(max(40, min(16_777_215, int(title))))
 
     def set_content(self, content):
         if content:
