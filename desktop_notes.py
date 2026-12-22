@@ -3,12 +3,13 @@
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QUrl
-from PySide6.QtGui import QDesktopServices, QTextCursor, QTextDocument
+from PySide6.QtGui import QDesktopServices, QImage, QTextCursor, QTextDocument
 from PySide6.QtWidgets import (
-    QHBoxLayout, QLabel, QLineEdit, QPushButton, QSplitter, QTextBrowser,
+    QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton, QSplitter, QTextBrowser,
     QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
+from desktop_epub import EPUBBook, EPUBError, read_epub
 from desktop_tree import SidebarTree
 
 
@@ -16,13 +17,33 @@ class NotesPreview(QTextBrowser):
     def __init__(self, root: Path) -> None:
         super().__init__()
         self.root = root.resolve()
+        self._epub_resources: dict[str, QImage] = {}
         self.setOpenLinks(False)
+        self.anchorClicked.connect(self._open_anchor)
+
+    def set_epub(self, book: EPUBBook) -> None:
+        self._epub_resources = {
+            name: image for name, data in book.resources.items()
+            if not (image := QImage.fromData(data)).isNull()
+        }
+        self.document().setBaseUrl(QUrl())
+        self.setHtml(book.html)
+        self.moveCursor(QTextCursor.MoveOperation.Start)
+
+    def clear_epub(self) -> None:
+        self._epub_resources.clear()
 
     def loadResource(self, resource_type, url):  # type: ignore[no-untyped-def]
+        if url.scheme() == "epub-resource":
+            return self._epub_resources.get(url.toString())
         resolved = self.document().baseUrl().resolved(url)
         if resolved.isLocalFile() and Path(resolved.toLocalFile()).resolve().is_relative_to(self.root):
             return super().loadResource(resource_type, resolved)
         return None
+
+    def _open_anchor(self, url: QUrl) -> None:
+        if not url.scheme() and url.hasFragment():
+            self.scrollToAnchor(url.fragment())
 
 
 class NotesTree(SidebarTree):
@@ -100,8 +121,14 @@ class NotesWorkspace(QSplitter):
         self.open_file = QPushButton("用系统应用打开")
         self.open_file.setObjectName("historyNewButton")
         self.open_file.clicked.connect(self._open_selected)
+        self.contents = QPushButton("目录")
+        self.contents.setObjectName("historyNewButton")
+        self.contents.setVisible(False)
+        self.contents_menu = QMenu(self.contents)
+        self.contents.setMenu(self.contents_menu)
         top = QHBoxLayout()
         top.addWidget(self.title, 1)
+        top.addWidget(self.contents, alignment=Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
         top.addWidget(self.open_file, alignment=Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
         detail_layout.addLayout(top)
         self.preview = NotesPreview(self.root)
@@ -206,10 +233,15 @@ class NotesWorkspace(QSplitter):
             return
         self._selected = path
         self.open_file.setVisible(path is not None)
+        self.contents.setVisible(False)
+        self.contents_menu.clear()
+        self.preview.clear_epub()
         self.title.setText(path.stem if path else "笔记")
         self.title.show()
         if path is None:
             self.preview.setPlainText("从左侧选择一份笔记开始阅读。")
+        elif path.suffix.casefold() == ".epub":
+            self._show_epub(path)
         elif path.suffix.casefold() not in {".md", ".markdown"}:
             self.preview.setPlainText("点击「用系统应用打开」阅读这份电子书或 PDF。")
         else:
@@ -225,6 +257,20 @@ class NotesWorkspace(QSplitter):
             first_line = content.lstrip().partition("\n")[0].strip()
             if first_line.removeprefix("# ") == path.stem and first_line.startswith("# "):
                 self.title.hide()
+
+    def _show_epub(self, path: Path) -> None:
+        try:
+            book = read_epub(path)
+        except (EPUBError, OSError) as exc:
+            self.preview.setPlainText(f"暂时无法读取这本 EPUB。\n\n{exc}")
+            return
+        self.title.setText(book.title)
+        self.preview.set_epub(book)
+        for entry in book.toc:
+            label = f"{'　' * min(entry.depth, 6)}{entry.title}"
+            action = self.contents_menu.addAction(label)
+            action.triggered.connect(lambda _checked=False, anchor=entry.anchor: self.preview.scrollToAnchor(anchor))
+        self.contents.setVisible(bool(book.toc))
 
     def _open_selected(self) -> None:
         if self._selected is not None and not QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._selected))):
