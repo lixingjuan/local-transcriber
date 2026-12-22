@@ -3,10 +3,12 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 from xml.etree.ElementTree import ParseError
 
-from wordnet_graph import WordNetGraph, _study_index, build_index
+from wordnet_graph import (
+    COLLOCATION_DATA, WordNetGraph, build_index, format_collocation_report,
+    validate_collocations,
+)
 
 
 FIXTURE = b"""<LexicalResource><Lexicon>
@@ -87,6 +89,11 @@ class WordNetGraphTests(unittest.TestCase):
         })
         self.assertEqual(self.graph.senses("missing"), [])
 
+    def test_search_words_returns_prefix_matches_with_exact_match_first(self):
+        self.assertEqual(self.graph.search_words("bank"), ["bank", "banking"])
+        self.assertEqual(self.graph.search_words("fin"), ["financial institution"])
+        self.assertEqual(self.graph.search_words("   "), [])
+
     def test_chinese_gloss_uses_target_ili_and_falls_back_to_english(self):
         chinese = self.source.parent / "cow.xml"
         chinese.write_text(CHINESE_FIXTURE, encoding="utf-8")
@@ -107,19 +114,118 @@ class WordNetGraphTests(unittest.TestCase):
             build_index(self.source, self.destination)
         self.assertEqual(len(self.graph.senses("bank")), 2)
 
-    def test_study_collocation_is_limited_to_its_sense_and_resolves_in_lookup(self):
-        study = self.source.parent / "study.json"
+    def test_collocation_is_stored_separately_and_limited_to_its_sense(self):
+        collocations = self.source.parent / "collocations.jsonl"
         source = "https://example.com/usage"
-        study.write_text(json.dumps({"bank": {
-            "sense": "bank-finance",
-            "source": source,
-            "collocations": {"bank branch": "银行分行"},
-        }}), encoding="utf-8")
-        _study_index.cache_clear()
-        self.addCleanup(_study_index.cache_clear)
-        with patch("wordnet_graph.STUDY_DATA", study):
-            self.assertEqual(self.graph.study_sense(" BANK "), "bank-finance")
-            self.assertNotIn("collocation", self.graph.relations("bank-river"))
-            word, target, gloss = self.graph.relations("bank-finance")["collocation"][0]
-            self.assertEqual(self.graph.senses(word), [(target, "phrase", gloss)])
-            self.assertEqual(self.graph.study_sources(target), [source])
+        collocations.write_text(json.dumps({
+            "text": "bank branch",
+            "translation_zh": "银行分行",
+            "pattern_type": "noun_noun",
+            "frequency_band": "high",
+            "targets": [{
+                "lemma": "bank", "sense_source_key": "bank-finance", "role": "head",
+            }],
+            "examples": [{
+                "text_en": "The bank branch closes at five.",
+                "translation_zh": "这家银行分行五点关门。",
+                "status": "reviewed",
+                "source": {
+                    "name": "Example", "url": "https://example.com/sentence/1",
+                    "record_key": "1",
+                },
+            }],
+            "sources": [{"name": "Usage", "url": source}],
+            "status": "reviewed",
+        }) + "\n", encoding="utf-8")
+        build_index(self.source, self.destination, collocations=collocations)
+        graph = WordNetGraph(self.destination)
+
+        self.assertNotIn("collocation", graph.relations("bank-finance"))
+        self.assertEqual(graph.collocations("bank", "bank-river"), [])
+        self.assertEqual(len(graph.collocations("bank")), 1)
+        result = graph.collocations(" BANK ", "bank-finance")
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0].text, "bank branch")
+        self.assertEqual(result[0].translation, "银行分行")
+        self.assertEqual(result[0].example, "The bank branch closes at five.")
+        self.assertEqual(set(result[0].sources), {source, "https://example.com/sentence/1"})
+
+        matches = graph.search_collocations("bank br")
+        self.assertEqual(len(matches), 1)
+        headword, match = matches[0]
+        self.assertEqual(headword, "bank")
+        self.assertEqual(match.text, "bank branch")
+        self.assertEqual(match.translation, "银行分行")
+
+    def test_bundled_collocations_pass_structure_validation(self):
+        report = validate_collocations(COLLOCATION_DATA)
+
+        self.assertEqual(report.total, 30)
+        self.assertEqual(report.headwords, 10)
+        self.assertEqual(report.with_translation, 30)
+        self.assertEqual(report.with_sense, 30)
+        self.assertEqual(report.with_sources, 30)
+        self.assertEqual(report.with_examples, 30)
+        self.assertEqual(report.with_frequency, 0)
+        self.assertEqual(report.with_register, 0)
+        self.assertEqual(report.with_license, 0)
+        self.assertEqual(report.with_redistributable_source, 0)
+        self.assertEqual(report.statuses, (("pilot", 30),))
+        self.assertEqual(report.errors, ())
+        self.assertIn("搭配数量：30", format_collocation_report(report))
+
+    def test_validation_reports_duplicate_enums_and_unknown_sense(self):
+        source = self.source.parent / "invalid-collocations.jsonl"
+        valid = {
+            "text": "bank branch", "translation_zh": "银行分行",
+            "pattern_type": "noun_noun", "status": "reviewed",
+            "targets": [{"lemma": "bank", "sense_source_key": "missing-sense"}],
+            "sources": [{"name": "Usage", "url": "https://example.com"}],
+        }
+        invalid = dict(valid, pattern_type="mystery", status="ready")
+        published = dict(
+            valid, text="bank office", status="published",
+            targets=[{"lemma": "bank", "sense_source_key": "bank-finance"}],
+        )
+        source.write_text(
+            "\n".join((json.dumps(valid), json.dumps(invalid), json.dumps(published))) + "\n",
+            encoding="utf-8",
+        )
+        with self.graph._connect() as db:
+            report = validate_collocations(source, db)
+
+        messages = {item.message for item in report.errors}
+        self.assertTrue(any("不存在的义项" in message for message in messages))
+        self.assertTrue(any("重复" in message for message in messages))
+        self.assertTrue(any("未知搭配类型" in message for message in messages))
+        self.assertTrue(any("未知审核状态" in message for message in messages))
+        self.assertTrue(any("published 数据缺少" in message for message in messages))
+
+    def test_published_data_accepts_catalogued_tatoeba_source(self):
+        source = self.source.parent / "published-collocations.jsonl"
+        source.write_text(json.dumps({
+            "text": "bank branch", "translation_zh": "银行分行",
+            "pattern_type": "noun_noun", "status": "published",
+            "frequency_band": "high", "register": "neutral",
+            "targets": [{"lemma": "bank", "sense_source_key": "bank-finance"}],
+            "examples": [{
+                "text_en": "The bank branch closes at five.",
+                "translation_zh": "这家银行分行五点关门。", "status": "reviewed",
+                "source": {
+                    "source_key": "tatoeba_cc_by",
+                    "url": "https://tatoeba.org/en/sentences/show/123",
+                    "record_key": "123",
+                },
+            }],
+            "sources": [{
+                "source_key": "tatoeba_cc_by",
+                "url": "https://tatoeba.org/en/sentences/show/123",
+                "record_key": "123",
+            }],
+        }) + "\n", encoding="utf-8")
+        with self.graph._connect() as db:
+            report = validate_collocations(source, db)
+
+        self.assertEqual(report.errors, ())
+        self.assertEqual(report.with_license, 1)
+        self.assertEqual(report.with_redistributable_source, 1)

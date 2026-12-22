@@ -101,9 +101,14 @@ from PySide6.QtWidgets import (
 )
 
 from desktop_notes import NotesWorkspace
-from desktop_tree import TREE_ANIMATION_MS, TreeDisclosureButton, draw_tree_row_background
+from desktop_dictionary import DictionaryLookupWorkspace
+from desktop_tree import (
+    SIDEBAR_LAYOUT_MARGINS, SIDEBAR_LAYOUT_SPACING, TREE_ANIMATION_MS,
+    TreeDisclosureButton, draw_tree_row_background,
+)
 from desktop_vocabulary import VocabularyWorkspace
 from history_store import HistoryStore, TranscriptionRecord
+from vocabulary_context import VocabularyContext
 from vocabulary_store import VocabularyStore
 from transcript_marks import SelectableSubtitles, subtitle_excerpt, utf16_length
 from mac_translation import CloudTranslationSync, MacTranslation, TranslationCache, supported as mac_translation_supported
@@ -223,10 +228,11 @@ class SplitBackground(QWidget):
     def paintEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         painter = QPainter(self)
         painter.fillRect(self.rect(), QColor(248, 250, 252, 45))
-        workspace = self.rect().adjusted(self._sidebar_width, 0, 0, 0)
-        painter.fillRect(workspace, QColor("#ffffff"))
-        if self._sidebar_width:
-            painter.fillRect(self._sidebar_width, 0, 1, self.height(), QColor("#e9edf0"))
+        if self._sidebar_width < self.width():
+            workspace = self.rect().adjusted(self._sidebar_width, 0, 0, 0)
+            painter.fillRect(workspace, QColor("#ffffff"))
+            if self._sidebar_width:
+                painter.fillRect(self._sidebar_width, 0, 1, self.height(), QColor("#e9edf0"))
 
 
 @lru_cache(maxsize=1)
@@ -1163,6 +1169,9 @@ def workspace_icon(workspace: str) -> QIcon:
             painter.drawRoundedRect(QRectF(3, 4, 14, 12), 2, 2)
             painter.drawLine(QPointF(6.5, 8), QPointF(13.5, 8))
             painter.drawLine(QPointF(6.5, 12), QPointF(11, 12))
+        elif workspace == "dictionary":
+            painter.drawEllipse(QRectF(3, 3, 10.5, 10.5))
+            painter.drawLine(QPointF(12, 12), QPointF(17, 17))
         else:
             arch = QPainterPath(QPointF(3.5, 12))
             arch.cubicTo(3.5, 1.5, 16.5, 1.5, 16.5, 12)
@@ -1292,8 +1301,8 @@ class HistoryLibrary(QWidget):
         self._search_collapsed_groups: set[str] = set()
         self._group_animations: list[QVariantAnimation] = []
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 12, 8, 6)
-        layout.setSpacing(7)
+        layout.setContentsMargins(*SIDEBAR_LAYOUT_MARGINS)
+        layout.setSpacing(SIDEBAR_LAYOUT_SPACING)
         title = QLabel("转写记录")
         title.setObjectName("historyHeading")
         self.new_transcription_button = PointerButton("新建转写")
@@ -2531,16 +2540,25 @@ class MainWindow(QMainWindow):
 
     def _build_workspace_navigation(self, outer: QVBoxLayout) -> None:
         self._workspace_stack = QStackedWidget()
+        self._workspace_stack.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
+        self._compact_vocabulary = False
+        self._wide_workspace_width = self.width()
         self._notes_workspace = (
             NotesWorkspace(CLOUD_ROOT / "英语笔记") if QApplication.platformName() == "cocoa" else None
         )
-        self.vocabulary_workspace = VocabularyWorkspace(
-            VocabularyStore(self.history_store.path.parent / "vocabulary.sqlite3"),
-            settings=self.settings,
+        self.vocabulary_context = VocabularyContext(
+            VocabularyStore(self.history_store.path.parent / "vocabulary.sqlite3"), self.settings,
         )
+        self.vocabulary_workspace = VocabularyWorkspace(self.vocabulary_context)
         self.vocabulary_workspace.play_requested.connect(self.media_player.pause)
+        self.vocabulary_workspace.lookup_mode_changed.connect(self._sync_workspace_width)
+        self.dictionary_workspace = DictionaryLookupWorkspace(
+            self.vocabulary_context, translator=self.vocabulary_workspace.collocation_translation,
+        )
+        self.vocabulary_workspace.register_detail(self.dictionary_workspace.detail)
+        self.dictionary_workspace.play_requested.connect(self.media_player.pause)
         self._workspace_buttons = QButtonGroup(self)
-        rail = QWidget()
+        rail = self._workspace_rail = QWidget()
         rail.setObjectName("workspaceRail")
         rail.setFixedWidth(58)
         layout = QVBoxLayout(rail)
@@ -2550,6 +2568,7 @@ class MainWindow(QMainWindow):
             ("notes", "笔记", self._notes_workspace),
             ("listening", "听力", self.library_splitter),
             ("vocabulary", "背单词", self.vocabulary_workspace),
+            ("dictionary", "查词", self.dictionary_workspace),
         ):
             if page is None:
                 continue
@@ -2571,7 +2590,7 @@ class MainWindow(QMainWindow):
         layout.addStretch()
         workspaces = QHBoxLayout()
         workspaces.setContentsMargins(0, 0, 0, 0)
-        workspaces.setSpacing(8)
+        workspaces.setSpacing(0)
         workspaces.addWidget(rail)
         workspaces.addWidget(self._workspace_stack, 1)
         outer.addLayout(workspaces, 1)
@@ -2580,6 +2599,7 @@ class MainWindow(QMainWindow):
         if self._notes_workspace is not None:
             self._notes_workspace.detail.installEventFilter(self)
         self.vocabulary_workspace.detail.installEventFilter(self)
+        self.dictionary_workspace.detail.installEventFilter(self)
         self._workspace_stack.setCurrentWidget(self.library_splitter)
         self._workspace_buttons.button(self._workspace_stack.currentIndex()).setChecked(True)
 
@@ -2594,8 +2614,42 @@ class MainWindow(QMainWindow):
             self.vocabulary_workspace.ensure_loaded()
         else:
             self.vocabulary_workspace.stop_playback()
+        if page is self.dictionary_workspace:
+            self.dictionary_workspace.ensure_loaded()
+        else:
+            self.dictionary_workspace.stop_playback()
         if page is self._notes_workspace:
             self._notes_workspace.ensure_loaded()
+        self._sync_workspace_width()
+        if self._integrated_mac_title_bar:
+            self._align_mac_title()
+
+    def _sync_workspace_width(self) -> None:
+        compact = (
+            self._workspace_stack.currentWidget() is self.vocabulary_workspace
+            and self.vocabulary_workspace.uses_external_lookup()
+        )
+        if compact == self._compact_vocabulary:
+            return
+        self._compact_vocabulary = compact
+        can_resize = not (self.isMaximized() or self.isFullScreen())
+        geometry = self.geometry()
+        if compact:
+            if can_resize:
+                self._wide_workspace_width = geometry.width()
+            margins = self.centralWidget().layout().contentsMargins()
+            chrome_width = self._workspace_rail.width() + margins.left() + margins.right()
+            list_width = self.vocabulary_workspace.detail_split_sizes[0]
+            min_list_width = self.vocabulary_workspace.widget(0).minimumWidth()
+            self.setMinimumWidth(chrome_width + min_list_width)
+            if can_resize:
+                geometry.setWidth(chrome_width + max(list_width, min_list_width))
+                self.setGeometry(geometry)
+        else:
+            self.setMinimumWidth(900)
+            if can_resize:
+                geometry.setWidth(self._wide_workspace_width)
+                self.setGeometry(geometry)
         if self._integrated_mac_title_bar:
             self._align_mac_title()
 
@@ -2615,7 +2669,10 @@ class MainWindow(QMainWindow):
             and getattr(self, "_integrated_mac_title_bar", False)
             and hasattr(self, "_notes_workspace")
         ):
-            if watched in (self.main_area, self._notes_workspace.detail, self.vocabulary_workspace.detail):
+            if watched in (
+                self.main_area, self._notes_workspace.detail, self.vocabulary_workspace.detail,
+                self.dictionary_workspace.detail,
+            ):
                 self._align_mac_title()
         return super().eventFilter(watched, event)
 
@@ -2626,7 +2683,7 @@ class MainWindow(QMainWindow):
         page = self._workspace_stack.currentWidget()
         listening = page is self.library_splitter
         detail = self.main_area if listening else page.detail
-        sidebar_width = detail.mapTo(central, QPoint()).x()
+        sidebar_width = central.width() if self._compact_vocabulary else detail.mapTo(central, QPoint()).x()
         self._header_title_inset.setFixedWidth(max(10, sidebar_width - toggle_end) if listening else 0)
         central.set_sidebar_width(sidebar_width)
 
@@ -2645,6 +2702,8 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         super().resizeEvent(event)
         self._resize_mac_sidebar_material()
+        if getattr(self, "_compact_vocabulary", False) and self._integrated_mac_title_bar:
+            self.centralWidget().set_sidebar_width(self.centralWidget().width())
         if hasattr(self, "control_panel"):
             self._update_home_layout()
 
@@ -4384,6 +4443,7 @@ class MainWindow(QMainWindow):
         self.cloud_translation_timer.stop()
         self._cloud_translation_repeat.clear()
         self.mac_translation.close()
+        self.vocabulary_workspace.collocation_translation.close()
         self._save_playback_position()
         self.media_player.stop()
         self._save_ui_state()

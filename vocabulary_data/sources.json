@@ -1,0 +1,112 @@
+{
+  "englishcue_collocations": {
+    "name": "EnglishCue",
+    "homepage": "https://englishcue.app/datasets/english-collocations",
+    "license": "CC BY 4.0",
+    "license_url": "https://creativecommons.org/licenses/by/4.0/",
+    "attribution": "EnglishCue",
+    "redistributable": true
+  },
+  "oxford3000_collocations": {
+    "name": "Oxford3000_Vocab（GPT-4 生成）",
+    "homepage": "https://github.com/ciwga/Oxford3000_Vocab",
+    "license": "MIT（仓库标注）",
+    "license_url": "https://github.com/ciwga/Oxford3000_Vocab/blob/main/LICENSE",
+    "attribution": "ciwga/Oxford3000_Vocab",
+    "redistributable": false
+  },
+  "open_english_wordnet": {
+    "name": "Open English WordNet",
+    "homepage": "https://en-word.net/",
+    "license": "CC BY 4.0",
+    "license_url": "https://creativecommons.org/licenses/by/4.0/",
+    "attribution": "Open English WordNet contributors",
+    "redistributable": true
+  },
+  "english_wiktionary_kaikki": {
+    "name": "English Wiktionary via Kaikki/Wiktextract",
+    "homepage": "https://kaikki.org/dictionary/English/",
+    "license": "CC BY-SA 4.0 / GFDL",
+    "license_url": "https://en.wiktionary.org/wiki/Wiktionary:Copyrights",
+    "attribution": "English Wiktionary contributors; machine-readable extraction by Wiktextract",
+    "redistributable": true,
+    "share_alike": true
+  },
+  "tatoeba_cc_by": {
+    "name": "Tatoeba",
+    "homepage": "https://tatoeba.org/",
+    "license": "CC BY 2.0 FR",
+    "license_url": "https://creativecommons.org/licenses/by/2.0/fr/",
+    "attribution": "Tatoeba contributors",
+    "redistributable": true
+  },
+  "tatoeba_cc0": {
+    "name": "Tatoeba CC0 sentences",
+    "homepage": "https://tatoeba.org/en/downloads",
+    "license": "CC0 1.0",
+    "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+    "attribution": "Tatoeba contributors",
+    "redistributable": true
+  },
+  "shengji_authored_examples": {
+    "name": "声迹项目原创例句",
+    "homepage": "https://github.com/lixingjuan/local-transcriber",
+    "license": "Project-authored",
+    "license_url": "",
+    "attribution": "声迹项目",
+    "redistributable": true
+  },
+  "oanc_2026_09_25": {
+    "name": "Open American National Corpus",
+    "homepage": "https://anc.org/data/oanc/",
+    "license": "Open use and redistribution, including commercial development",
+    "license_url": "https://anc.org/data/oanc/download/",
+    "attribution": "American National Corpus project",
+    "redistributable": true
+  },
+  "cambridge_dictionary_pilot": {
+    "name": "Cambridge Dictionary",
+    "homepage": "https://dictionary.cambridge.org/",
+    "license": "",
+    "license_url": "",
+    "attribution": "",
+    "redistributable": false,
+    "pilot_only": true
+  },
+  "cambridge_excerpt_pilot": {
+    "name": "Cambridge University Press excerpt",
+    "homepage": "https://www.cambridge.org/",
+    "license": "",
+    "license_url": "",
+    "attribution": "",
+    "redistributable": false,
+    "pilot_only": true
+  },
+  "atlantis_press_pilot": {
+    "name": "Atlantis Press article",
+    "homepage": "https://www.atlantis-press.com/",
+    "license": "",
+    "license_url": "",
+    "attribution": "",
+    "redistributable": false,
+    "pilot_only": true
+  },
+  "collins_dictionary_pilot": {
+    "name": "Collins Dictionary",
+    "homepage": "https://www.collinsdictionary.com/",
+    "license": "",
+    "license_url": "",
+    "attribution": "",
+    "redistributable": false,
+    "pilot_only": true
+  },
+  "eijiro_dictionary_pilot": {
+    "name": "Eijiro English Dictionary mirror",
+    "homepage": "https://tkgally.github.io/eex-dict/",
+    "license": "",
+    "license_url": "",
+    "attribution": "",
+    "redistributable": false,
+    "pilot_only": true
+  }
+}

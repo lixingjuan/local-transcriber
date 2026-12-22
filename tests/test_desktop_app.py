@@ -70,6 +70,25 @@ class DesktopAppTests(unittest.TestCase):
             self.assertIs(restored._workspace_stack.currentWidget(), restored.vocabulary_workspace)
             self.assertEqual(restored.geometry(), first.geometry())
 
+    def test_dictionary_is_a_top_level_workspace_and_restores_selection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            settings_path = str(Path(directory) / "settings.ini")
+            first = MainWindow(settings=QSettings(settings_path, QSettings.Format.IniFormat))
+            dictionary = next(
+                button for button in first._workspace_buttons.buttons()
+                if button.property("workspace") == "dictionary"
+            )
+
+            dictionary.click()
+            first.close()
+
+            restored = MainWindow(
+                settings=QSettings(settings_path, QSettings.Format.IniFormat)
+            )
+            self.addCleanup(restored.close)
+            self.assertIs(restored._workspace_stack.currentWidget(), restored.dictionary_workspace)
+            self.assertEqual(dictionary.text(), "查词")
+
     def test_restores_maximized_window_state(self):
         with tempfile.TemporaryDirectory() as directory:
             settings_path = str(Path(directory) / "settings.ini")

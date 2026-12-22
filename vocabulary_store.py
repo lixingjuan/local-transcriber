@@ -7,11 +7,30 @@ import gzip
 import json
 import sqlite3
 from contextlib import closing
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
+from wordnet_graph import word_key
+
 
 DATA = Path(__file__).resolve().parent / "vocabulary_data"
+
+
+class Textbook:
+    """Read-only bundled book. Lists preserve each occurrence in source order."""
+
+    def __init__(self, path: Path):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        self.id = data["id"]
+        self.title = data["title"]
+        titles = {chapter["id"]: chapter["title"] for chapter in data.get("chapters", [])}
+        self.by_chapter = {title: [] for title in titles.values()}
+        self.by_word = {}
+        for entry in data["entries"]:
+            chapter = titles[entry["chapterId"]] if "chapterId" in entry else ""
+            self.by_chapter.setdefault(chapter, []).append(entry)
+            self.by_word.setdefault(entry["term"].casefold(), []).append(entry)
 
 
 def curated_recordings():
@@ -101,6 +120,15 @@ def _entries(path: Path):
                 yield word, "   ".join(phonetics), meaning, _recordings(sounds), regional, ""
 
 
+@dataclass(frozen=True)
+class PersonalCollocation:
+    id: int
+    text: str
+    translation: str
+    example: str
+    source: str
+
+
 class VocabularyStore:
     def __init__(self, path: Path):
         self.path = path
@@ -128,6 +156,15 @@ class VocabularyStore:
                     url TEXT NOT NULL, filename TEXT NOT NULL,
                     accent TEXT NOT NULL, note TEXT NOT NULL,
                     PRIMARY KEY (word, dictionary_id, url, note)
+                ) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS personal_collocations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    headword TEXT NOT NULL, normalized TEXT NOT NULL, text TEXT NOT NULL,
+                    translation TEXT NOT NULL, example TEXT NOT NULL, source TEXT NOT NULL,
+                    UNIQUE (headword, normalized)
+                );
+                CREATE TABLE IF NOT EXISTS collocation_translations (
+                    text TEXT PRIMARY KEY, translation TEXT NOT NULL
                 ) WITHOUT ROWID;
             """)
             chapter_column = "SELECT 1 FROM pragma_table_info('entries') WHERE name = 'chapter'"
@@ -187,11 +224,148 @@ class VocabularyStore:
         with closing(self.connect()) as db:
             return db.execute("SELECT id, name, kind FROM dictionaries ORDER BY id").fetchall()
 
+    def sample_definitions(self, word):
+        with closing(self.connect()) as db:
+            return db.execute(
+                """SELECT DISTINCT d.name, e.phonetic, e.meaning FROM entries e
+                   JOIN dictionaries d ON d.id = e.dictionary_id
+                   WHERE d.name IN ('ECDICT 精选', 'Wiktionary 精选') AND e.word = ?
+                   ORDER BY d.id""", (word,)
+            ).fetchall()
+
+    def global_details(self, word: str):
+        """Return all locally imported definitions and recordings for one word."""
+        with closing(self.connect()) as db:
+            entries = db.execute(
+                """SELECT DISTINCT d.name, e.phonetic, e.meaning
+                   FROM entries e JOIN dictionaries d ON d.id = e.dictionary_id
+                   WHERE e.word = ? COLLATE NOCASE
+                   ORDER BY d.id, e.rowid""",
+                (word,),
+            ).fetchall()
+            recordings = db.execute(
+                """SELECT DISTINCT r.url, r.filename, r.accent, r.note
+                   FROM recordings r JOIN dictionaries d ON d.id = r.dictionary_id
+                   WHERE r.word = ? COLLATE NOCASE
+                   ORDER BY d.id, r.accent, r.note""",
+                (word,),
+            ).fetchall()
+        local = local_recordings(word)
+        filenames = {row[1].casefold() for row in local}
+        return entries, local + [row for row in recordings if row[1].casefold() not in filenames]
+
     def dictionary_word_counts(self) -> dict[int, int]:
         with closing(self.connect()) as db:
             return dict(db.execute(
                 "SELECT dictionary_id, COUNT(DISTINCT word) FROM entries GROUP BY dictionary_id"
             ))
+
+    def distinct_words(self, dictionary_id: int) -> list[str]:
+        with closing(self.connect()) as db:
+            return [word for (word,) in db.execute(
+                "SELECT DISTINCT word FROM entries WHERE dictionary_id = ?", (dictionary_id,)
+            )]
+
+    def personal_collocation_headwords(self) -> set[str]:
+        with closing(self.connect()) as db:
+            return {word for (word,) in db.execute("SELECT DISTINCT headword FROM personal_collocations")}
+
+    def personal_collocations(self, word: str) -> list[PersonalCollocation]:
+        with closing(self.connect()) as db:
+            return [PersonalCollocation(*row) for row in db.execute(
+                """SELECT id, text, translation, example, source
+                   FROM personal_collocations WHERE headword = ? ORDER BY id""",
+                (word_key(word),),
+            )]
+
+    def search_personal_collocations(self, query: str, limit: int) -> list[tuple[str, PersonalCollocation]]:
+        prefix = word_key(query).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        with closing(self.connect()) as db:
+            return [
+                (headword, PersonalCollocation(identifier, text, translation, example, source))
+                for headword, identifier, text, translation, example, source in db.execute(
+                    r"""SELECT headword, id, text, translation, example, source
+                        FROM personal_collocations WHERE normalized LIKE ? ESCAPE '\'
+                        ORDER BY normalized = ? DESC, normalized, id LIMIT ?""",
+                    (prefix, word_key(query), limit),
+                )
+            ]
+
+    def search_personal_collocation_headwords(self, query: str, limit: int) -> list[str]:
+        prefix = word_key(query).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        with closing(self.connect()) as db:
+            return [word for (word,) in db.execute(
+                r"""SELECT headword FROM personal_collocations
+                    WHERE headword LIKE ? ESCAPE '\' GROUP BY headword
+                    ORDER BY headword = ? DESC, headword LIMIT ?""",
+                (prefix, word_key(query), limit),
+            )]
+
+    def search_dictionary_words(self, query: str, limit: int) -> list[tuple[str, tuple[str, ...]]]:
+        prefix = word_key(query).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        with closing(self.connect()) as db:
+            rows = db.execute(
+                r"""SELECT e.word, GROUP_CONCAT(DISTINCT d.name)
+                    FROM entries e JOIN dictionaries d ON d.id = e.dictionary_id
+                    WHERE e.word LIKE ? ESCAPE '\' COLLATE NOCASE
+                    GROUP BY e.word COLLATE NOCASE
+                    ORDER BY LOWER(e.word) = ? DESC, LOWER(e.word), e.word LIMIT ?""",
+                (prefix, word_key(query), limit),
+            ).fetchall()
+        return [(word, tuple(filter(None, (sources or "").split(",")))) for word, sources in rows]
+
+    def save_personal_collocation(
+        self, word: str, text: str, translation: str = "", example: str = "", source: str = "",
+        *, entry_id: int | None = None,
+    ) -> None:
+        headword = word_key(word)
+        text = " ".join(text.split())
+        normalized = word_key(text)
+        if not headword or not normalized:
+            raise ValueError("请输入英文词组。")
+        values = (normalized, text, translation.strip(), example.strip(), source.strip())
+        with closing(self.connect()) as db, db:
+            try:
+                if entry_id is None:
+                    db.execute(
+                        """INSERT INTO personal_collocations
+                           (headword, normalized, text, translation, example, source)
+                           VALUES (?, ?, ?, ?, ?, ?)""",
+                        (headword, *values),
+                    )
+                else:
+                    updated = db.execute(
+                        """UPDATE personal_collocations SET normalized=?, text=?, translation=?, example=?, source=?
+                           WHERE headword=? AND id=?""",
+                        (*values, headword, entry_id),
+                    )
+                    if not updated.rowcount:
+                        raise ValueError("这条搭配已被删除。")
+            except sqlite3.IntegrityError as error:
+                raise ValueError("这个单词下已经保存过这条搭配。") from error
+
+    def delete_personal_collocation(self, word: str, entry_id: int) -> None:
+        with closing(self.connect()) as db, db:
+            db.execute("DELETE FROM personal_collocations WHERE headword = ? AND id = ?", (word_key(word), entry_id))
+
+    def collocation_translations(self, phrases: list[str]) -> dict[str, str]:
+        if not phrases:
+            return {}
+        translations = {}
+        with closing(self.connect()) as db:
+            for offset in range(0, len(phrases), 500):
+                group = phrases[offset:offset + 500]
+                placeholders = ", ".join("?" for _ in group)
+                translations.update(db.execute(
+                    f"SELECT text, translation FROM collocation_translations WHERE text IN ({placeholders})", group,
+                ))
+        return translations
+
+    def save_collocation_translations(self, translations: dict[str, str]) -> None:
+        with closing(self.connect()) as db, db:
+            db.executemany(
+                "INSERT OR REPLACE INTO collocation_translations VALUES (?, ?)", translations.items(),
+            )
 
     def chapters(self, dictionary_id: int) -> list[str]:
         with closing(self.connect()) as db:
@@ -266,14 +440,19 @@ class VocabularyStore:
                 "SELECT DISTINCT url, filename, accent, note FROM recordings WHERE word = ? AND dictionary_id = ? ORDER BY accent, note",
                 (word, dictionary_id),
             ).fetchall()
-        local = []
-        for row in curated_recordings():
-            if entries and row["word"] == word:
-                file = DATA / "audio" / row["filename"]
-                if file.is_file():
-                    local.append((file.as_uri(), file.name, row["accent"], row["credit"]))
+        local = local_recordings(word) if entries else []
         names = {row[1].casefold() for row in local}
         return entries, local + [r for r in recordings if r[1].casefold() not in names]
+
+
+def local_recordings(word):
+    local = []
+    for row in curated_recordings():
+        if row["word"] == word:
+            file = DATA / "audio" / row["filename"]
+            if file.is_file():
+                local.append((file.as_uri(), file.name, row["accent"], row["credit"]))
+    return local
 
 
 def pronunciation_credit(filename: str) -> str:

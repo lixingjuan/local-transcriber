@@ -1,97 +1,19 @@
 {
   "reckless": {
     "sense": "oewn-reckless__5.00.00.bold.00",
-    "source": "https://dictionary.cambridge.org/dictionary/english/reckless",
-    "collocations": {
-      "reckless driving": "鲁莽驾驶",
-      "reckless spending": "不计后果地花钱",
-      "reckless disregard": "全然不顾"
-    },
     "relations": [
       {"relation": "antonym", "word": "cautious", "sense": "oewn-cautious__3.00.00..", "gloss": "行事谨慎的", "source": "https://dictionary.cambridge.org/us/thesaurus/reckless"},
       {"relation": "antonym", "word": "careful", "sense": "oewn-careful__3.00.00..", "gloss": "小心的", "source": "https://dictionary.cambridge.org/us/thesaurus/reckless"},
       {"relation": "derivation", "word": "recklessly", "sense": "oewn-recklessly__4.02.00..", "gloss": "不计后果地", "source": "https://en.wiktionary.org/wiki/reckless#Derived_terms"}
     ]
   },
-  "abandon": {
-    "sense": "oewn-abandon__2.31.01..",
-    "source": "https://assets.cambridge.org/97805211/22504/excerpt/9780521122504_excerpt.pdf",
-    "collocations": {
-      "abandon a plan": "放弃计划",
-      "abandon an idea": "打消念头",
-      "abandon a claim": "放弃主张或索赔"
-    }
-  },
-  "improve": {
-    "sense": "oewn-improve__2.30.01..",
-    "source": "https://www.atlantis-press.com/article/125911419.pdf#page=4",
-    "collocations": {
-      "improve quality": "提高质量",
-      "improve performance": "改善表现",
-      "improve efficiency": "提高效率"
-    }
-  },
-  "impact": {
-    "sense": "oewn-impact__1.19.00..",
-    "source": "https://dictionary.cambridge.org/dictionary/english/impact",
-    "collocations": {
-      "have an impact on": "对……产生影响",
-      "environmental impact": "对环境的影响",
-      "economic impact": "对经济的影响"
-    }
-  },
-  "consequence": {
-    "sense": "oewn-consequence__1.19.00..",
-    "source": "https://dictionary.cambridge.org/dictionary/english/consequence",
-    "collocations": {
-      "serious consequences": "严重后果",
-      "unintended consequences": "意料之外的后果",
-      "as a consequence of": "由于……的结果"
-    }
-  },
-  "sustainable": {
-    "sense": "oewn-sustainable__3.01.00..",
-    "source": "https://www.collinsdictionary.com/dictionary/english/sustainable",
-    "collocations": {
-      "sustainable development": "可持续发展",
-      "sustainable growth": "可持续增长",
-      "in a sustainable way": "以可持续的方式"
-    }
-  },
-  "assess": {
-    "sense": "oewn-assess__2.31.00..",
-    "source": "https://dictionary.cambridge.org/us/dictionary/english/assess",
-    "collocations": {
-      "assess the impact": "评估影响",
-      "assess the damage": "评估受损程度",
-      "assess someone's ability": "评估某人的能力"
-    }
-  },
-  "conduct": {
-    "sense": "oewn-conduct__2.41.00..",
-    "source": "https://dictionary.cambridge.org/us/dictionary/english/conduct",
-    "collocations": {
-      "conduct a survey": "开展调查",
-      "conduct research": "开展研究",
-      "conduct an investigation": "展开调查"
-    }
-  },
-  "maintain": {
-    "sense": "oewn-maintain__2.42.00..",
-    "source": "https://tkgally.github.io/eex-dict/w/maintain.html",
-    "collocations": {
-      "maintain standards": "维持标准",
-      "maintain contact": "保持联系",
-      "maintain a balance": "维持平衡"
-    }
-  },
-  "reduce": {
-    "sense": "oewn-reduce__2.30.00..",
-    "source": "https://dictionary.cambridge.org/dictionary/english/reduce",
-    "collocations": {
-      "reduce costs": "降低成本",
-      "reduce emissions": "减少排放",
-      "reduce the risk of": "降低……的风险"
-    }
-  }
+  "abandon": {"sense": "oewn-abandon__2.31.01.."},
+  "improve": {"sense": "oewn-improve__2.30.01.."},
+  "impact": {"sense": "oewn-impact__1.19.00.."},
+  "consequence": {"sense": "oewn-consequence__1.19.00.."},
+  "sustainable": {"sense": "oewn-sustainable__3.01.00.."},
+  "assess": {"sense": "oewn-assess__2.31.00.."},
+  "conduct": {"sense": "oewn-conduct__2.41.00.."},
+  "maintain": {"sense": "oewn-maintain__2.42.00.."},
+  "reduce": {"sense": "oewn-reduce__2.30.00.."}
 }

@@ -8,6 +8,8 @@ from PySide6.QtWidgets import QPushButton, QStyle, QStyledItemDelegate, QStyleOp
 
 TREE_ANIMATION_MS = 220
 TREE_ROW_HEIGHT = 28
+SIDEBAR_LAYOUT_MARGINS = (0, 12, 0, 6)
+SIDEBAR_LAYOUT_SPACING = 7
 ROW_RADIUS = 10
 ROW_HOVER = QColor(0, 0, 0, 13)
 ROW_SELECTED = QColor(0, 0, 0, 20)
