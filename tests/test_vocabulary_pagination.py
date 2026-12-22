@@ -20,7 +20,7 @@ from collocation_service import (
 )
 from desktop_collocations import CollocationGroup, CollocationPane, CollocationTranslation
 from desktop_vocabulary import ExtensionDisplayDialog, VocabularyWorkspace, WordDetail, WordDetailDialog
-from dictionary_article import article_document
+from dictionary_article import DictionaryArticle, article_document
 from vocabulary_context import VocabularyContext, WordDetailRequest
 from vocabulary_store import VocabularyStore
 from wordnet_graph import Collocation, WordNetGraph
@@ -50,10 +50,23 @@ class VocabularyPaginationTests(unittest.TestCase):
         document = article_document(
             '<div class="sameRoot"><div class="derivativeSent">example</div></div>', {}
         )
-        self.assertIn("overflow:hidden!important", document)
         self.assertIn(".derivativeSent,.sameRootSent{display:block!important", document)
-        self.assertIn("node.getBoundingClientRect().bottom - top", document)
-        self.assertNotIn("addEventListener('click'", document)
+        self.assertNotIn("<script", document)
+
+        book = Mock(assets=Mock(return_value={}))
+        article = DictionaryArticle(book)
+        self.addCleanup(article.close)
+        article.resize(400, 40)
+        article.show()
+        article.set_content("".join(f"<p>line {index}</p>" for index in range(30)))
+        QApplication.processEvents()
+        QApplication.processEvents()
+        self.assertGreater(article.article.height(), 180)
+        self.assertTrue(article.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents))
+        self.assertTrue(article.article.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents))
+        self.assertEqual(
+            article.article.verticalScrollBarPolicy(), Qt.ScrollBarPolicy.ScrollBarAlwaysOff,
+        )
 
     def test_builtin_book_keeps_chapter_occurrences_outside_sqlite(self):
         workspace = VocabularyWorkspace(self.context)

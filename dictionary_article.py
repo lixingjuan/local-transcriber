@@ -3,14 +3,14 @@
 from base64 import b64encode
 from html import escape
 from html.parser import HTMLParser
-import json
+from math import ceil
 import re
-from secrets import token_urlsafe
 from pathlib import Path
 
-from PySide6.QtCore import Qt
-from PySide6.QtWebView import QWebView, QWebViewSettings
-from PySide6.QtWidgets import QVBoxLayout, QWidget
+from PySide6.QtCore import QTimer, Qt
+from PySide6.QtWidgets import (
+    QAbstractScrollArea, QFrame, QSizePolicy, QTextBrowser, QVBoxLayout, QWidget,
+)
 
 
 TAGS = set("div p span b strong i em a ul ol li table tr td th thead tbody h1 h2 h3 h4 h5 br hr img sub sup small blockquote details summary dl dt dd".split())
@@ -61,70 +61,69 @@ class ArticleHTML(HTMLParser):
             self.parts.append(escape(data))
 
 
-INTERACTION = """
-const icon = (node, name) => { if (node && icons[name]) node.src = icons[name]; };
-for (const tree of document.querySelectorAll('.etymologyTree')) {
-  const rows = [...tree.querySelectorAll('.treePart')];
-  icon(rows.at(-1)?.querySelector('.treeIcon'), 'min-oval.png');
-}
-const reportHeight = () => {
-  const top = document.body.getBoundingClientRect().top;
-  const nodes = [document.body, ...document.body.querySelectorAll('*')];
-  const contentHeight = nodes.reduce(
-    (height, node) => Math.max(height, node.getBoundingClientRect().bottom - top), 40
-  );
-  const height = Math.ceil(contentHeight + 8);
-  const value = String(height);
-  if (document.title !== value) document.title = value;
-};
-new ResizeObserver(reportHeight).observe(document.body);
-new MutationObserver(reportHeight).observe(document.body, {subtree:true, childList:true, attributes:true});
-addEventListener('load', reportHeight);
-"""
-
-
 def article_document(content, assets):
     parser = ArticleHTML(assets)
     parser.feed(content)
     parser.close()
-    for name in ("min-oval.png", "tree-open.png", "tree-close.png", "yellow-open.png", "grey-close.png"):
-        parser.image(name)
-    nonce = token_urlsafe(18)
-    icons = json.dumps(parser.icons).replace("<", r"\u003c")
-    return (f"""<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy"
-            content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; script-src 'nonce-{nonce}'; base-uri 'none'; form-action 'none'">
-            <style>body{{margin:0;font:15px -apple-system,sans-serif;color:#303136;overflow-wrap:anywhere;display:flow-root}}
+    return (f"""<!doctype html><html><head><meta charset="utf-8">
+            <style>body{{margin:0;font:15px sans-serif;color:#303136;overflow-wrap:anywhere}}
             {''.join(parser.styles)}
-            html,body{{min-height:0!important;height:auto!important;overflow:hidden!important;overscroll-behavior:none!important}}
             .derivativeSent,.sameRootSent{{display:block!important;max-height:none!important;height:auto!important;overflow:visible!important}}
-            [hidden]{{display:block!important}}</style>"""
-            + "".join(parser.parts) + f'<script nonce="{nonce}">const icons={icons};{INTERACTION}</script>')
+            </style></head><body>""" + "".join(parser.parts) + "</body></html>")
+
+
+class ExpandingArticleView(QTextBrowser):
+    """Static rich text that expands to its document instead of scrolling."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setSizeAdjustPolicy(QAbstractScrollArea.SizeAdjustPolicy.AdjustIgnored)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
+        # Skip this child during hit testing so wheel and trackpad gestures go
+        # straight to the one scroll area owned by WordDetail.
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.viewport().setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.document().setDocumentMargin(0)
+        self.document().documentLayout().documentSizeChanged.connect(self._queue_height_update)
+        self.setFixedHeight(40)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if event.oldSize().width() != event.size().width():
+            self._queue_height_update()
+
+    def set_document(self, document):
+        self.setHtml(document)
+        self._queue_height_update()
+
+    def _queue_height_update(self, *_args):
+        QTimer.singleShot(0, self._update_height)
+
+    def _update_height(self):
+        width = max(1, self.viewport().width())
+        self.document().setTextWidth(width)
+        height = max(40, min(16_777_215, ceil(self.document().size().height())))
+        if self.height() != height:
+            self.setFixedHeight(height)
 
 
 class DictionaryArticle(QWidget):
     def __init__(self, book):
         super().__init__()
+        # The whole article is display-only. Excluding its wrapper as well as
+        # its text viewport from hit testing prevents either layer from ever
+        # becoming the wheel target.
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.assets = book.assets()
-        self.web = QWebView()
-        # Dictionary articles are part of the detail page, not independent
-        # browser panes. Let the native window system deliver all pointer and
-        # trackpad input to the containing WordDetail scroll area.
-        self.web.setFlag(Qt.WindowType.WindowTransparentForInput, True)
-        settings = self.web.settings()
-        for attr in ("AllowFileAccess", "LocalContentCanAccessFileUrls", "LocalStorageEnabled"):
-            settings.setAttribute(getattr(QWebViewSettings.WebAttribute, attr), False)
-        settings.setAttribute(QWebViewSettings.WebAttribute.JavaScriptEnabled, True)
-        self.web.titleChanged.connect(self._resize_article)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        self.container = QWidget.createWindowContainer(self.web, self)
-        layout.addWidget(self.container)
-        self.setFixedHeight(180)
-
-    def _resize_article(self, title):
-        if title.isascii() and title.isdigit() and len(title) < 9:
-            self.setFixedHeight(max(40, min(16_777_215, int(title))))
+        self.article = ExpandingArticleView(self)
+        layout.addWidget(self.article)
 
     def set_content(self, content):
         if content:
-            self.web.loadHtml(article_document(content, self.assets))
+            self.article.set_document(article_document(content, self.assets))
