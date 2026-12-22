@@ -4,6 +4,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -12,6 +13,7 @@ from PySide6.QtWidgets import QApplication
 
 from desktop_epub import EPUBError, read_epub
 from desktop_notes import NotesWorkspace
+from mac_translation import TranslationCache
 
 
 PNG = base64.b64decode(
@@ -30,7 +32,7 @@ def write_epub(path: Path) -> None:
         "OPS/book.opf": """
             <package xmlns="http://www.idpf.org/2007/opf" version="3.0">
               <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
-                <dc:title>Continuous Reader</dc:title>
+                <dc:title>Continuous Reader</dc:title><dc:language>en</dc:language>
               </metadata>
               <manifest>
                 <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
@@ -80,6 +82,7 @@ class DesktopEPUBTests(unittest.TestCase):
             book = read_epub(path)
 
             self.assertEqual(book.title, "Continuous Reader")
+            self.assertEqual(book.language, "en")
             self.assertEqual([entry.title for entry in book.toc], ["Opening", "Ending"])
             self.assertEqual(book.toc[0].anchor, "chapter-0--opening")
             self.assertLess(book.html.index("Chapter One"), book.html.index("Chapter Two"))
@@ -87,6 +90,12 @@ class DesktopEPUBTests(unittest.TestCase):
             self.assertNotIn("do not render", book.html)
             self.assertEqual(len(book.resources), 1)
             self.assertIn('src="epub-resource:/0"', book.html)
+            self.assertEqual([segment.text for segment in book.segments], [
+                "Chapter One", "Hello reader.", "Chapter Two", "The end.",
+            ])
+            translated = book.render({"1": "你好，读者。"})
+            self.assertIn("你好，读者。", translated)
+            self.assertNotIn("shengji-translation", translated)
 
     def test_rejects_non_epub_zip(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -114,6 +123,52 @@ class DesktopEPUBTests(unittest.TestCase):
             self.assertIn("Chapter Two", workspace.preview.toPlainText())
             self.assertEqual([action.text() for action in workspace.contents_menu.actions()], ["Opening", "Ending"])
             self.assertFalse(workspace.contents.isHidden())
+
+    def test_book_translation_caches_batches_and_continues_missing_segments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_epub(root / "book.epub")
+            workspace = NotesWorkspace(root)
+            workspace.translation_cache = TranslationCache(root / "cache")
+            workspace.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            self.addCleanup(self.app.sendPostedEvents, None, QEvent.Type.DeferredDelete)
+            self.addCleanup(workspace.close)
+
+            with patch("desktop_notes.mac_translation_supported", return_value=True):
+                workspace.refresh()
+                workspace.list.setCurrentRow(0)
+                with patch.object(workspace.mac_translation, "start") as start:
+                    workspace.translate_book.click()
+                request = start.call_args.args[0]
+                self.assertEqual(len(request["segments"]), 4)
+                self.assertEqual(workspace.translate_book.text(), "取消翻译")
+
+                workspace._receive_translation_batch({"0": "第一章", "1": "你好，读者。"})
+                cache_path = workspace._book_translation_path
+                self.assertIsNotNone(cache_path)
+                self.assertEqual(workspace.translation_cache.read(cache_path), {
+                    "0": "第一章", "1": "你好，读者。",
+                })
+                self.assertIn("你好，读者。", workspace.preview.toPlainText())
+                workspace._finish_translation("已取消翻译。")
+                self.assertEqual(workspace.translate_book.text(), "继续翻译")
+                self.assertEqual(workspace.translation_status.text(), "已取消翻译。")
+
+                workspace._select(None)
+                workspace._select(workspace.list.item(0))
+                self.assertIn("你好，读者。", workspace.preview.toPlainText())
+                workspace.toggle_translations.click()
+                self.assertNotIn("你好，读者。", workspace.preview.toPlainText())
+                workspace.toggle_translations.click()
+
+                with patch.object(workspace.mac_translation, "start") as resume:
+                    workspace.translate_book.click()
+                remaining = resume.call_args.args[0]["segments"]
+                self.assertEqual([item["index"] for item in remaining], [2, 3])
+
+                with patch.object(workspace.mac_translation, "cancel") as cancel:
+                    workspace.translate_book.click()
+                cancel.assert_called_once_with()
 
 
 if __name__ == "__main__":

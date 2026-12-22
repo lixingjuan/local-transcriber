@@ -28,11 +28,34 @@ class EPUBTOCEntry:
 
 
 @dataclass(frozen=True)
+class EPUBSegment:
+    index: int
+    text: str
+
+
+@dataclass(frozen=True)
 class EPUBBook:
     title: str
-    html: str
+    language: str | None
+    html_template: str
     toc: tuple[EPUBTOCEntry, ...]
     resources: dict[str, bytes]
+    segments: tuple[EPUBSegment, ...]
+
+    @property
+    def html(self) -> str:
+        return self.render({})
+
+    def render(self, translations: dict[str, str], *, show_translations: bool = True) -> str:
+        result = self.html_template
+        for segment in self.segments:
+            translation = translations.get(str(segment.index), "").strip() if show_translations else ""
+            rendered = (
+                f'<div class="translation">{html.escape(translation)}</div>'
+                if translation else ""
+            )
+            result = result.replace(_translation_marker(segment.index), rendered)
+        return result
 
 
 def _local_name(value: str) -> str:
@@ -110,9 +133,12 @@ def read_epub(path: Path) -> EPUBBook:
         package = archive.xml(package_path)
         metadata = next((element for element in package if _local_name(element.tag) == "metadata"), None)
         title = ""
+        language = None
         if metadata is not None:
             title = next((_clean_text(element) for element in metadata
                           if _local_name(element.tag) == "title" and _clean_text(element)), "")
+            language = next((_clean_text(element) for element in metadata
+                             if _local_name(element.tag) == "language" and _clean_text(element)), None)
         title = title or path.stem
 
         manifest: dict[str, tuple[str, str, str]] = {}
@@ -144,6 +170,7 @@ def read_epub(path: Path) -> EPUBBook:
         chapter_index = {chapter_path: index for index, chapter_path in enumerate(chapter_paths)}
         resources: dict[str, bytes] = {}
         resource_paths: dict[str, str] = {}
+        segments: list[EPUBSegment] = []
         fallback_toc: list[EPUBTOCEntry] = []
         chapter_html: list[str] = []
 
@@ -161,7 +188,7 @@ def read_epub(path: Path) -> EPUBBook:
             fallback_toc.append(EPUBTOCEntry(chapter_title, f"chapter-{index}", 0))
             rendered = "".join(
                 _render_element(child, chapter_path, index, chapter_index, archive, manifest,
-                                resources, resource_paths)
+                                resources, resource_paths, segments)
                 for child in body
             )
             if body.text and body.text.strip():
@@ -180,6 +207,7 @@ def read_epub(path: Path) -> EPUBBook:
             section { margin: 0 auto 44px; max-width: 760px; }
             h1, h2, h3 { margin-top: 1.4em; margin-bottom: .65em; }
             p { margin: .7em 0; }
+            .translation { color: #64707a; margin: -.25em 0 .95em; }
             blockquote { color: #58616a; margin-left: 1.5em; }
             img { max-width: 100%; }
             hr { margin: 2em 0; }
@@ -188,7 +216,8 @@ def read_epub(path: Path) -> EPUBBook:
             "<!doctype html><html><head><meta charset=\"utf-8\"><style>" + stylesheet
             + "</style></head><body>" + "".join(chapter_html) + "</body></html>"
         )
-        return EPUBBook(title=title, html=document_html, toc=toc, resources=resources)
+        return EPUBBook(title=title, language=language, html_template=document_html, toc=toc,
+                        resources=resources, segments=tuple(segments))
     finally:
         archive.close()
 
@@ -200,6 +229,11 @@ _ALLOWED_TAGS = {
     "tr", "u", "ul",
 }
 _SKIPPED_TAGS = {"audio", "canvas", "iframe", "object", "script", "style", "svg", "video"}
+_TRANSLATABLE_TAGS = {"figcaption", "h1", "h2", "h3", "h4", "h5", "h6", "li", "p", "td", "th"}
+
+
+def _translation_marker(index: int) -> str:
+    return f"<!--shengji-translation-{index}-->"
 
 
 def _render_element(
@@ -211,12 +245,14 @@ def _render_element(
     manifest: dict[str, tuple[str, str, str]],
     resources: dict[str, bytes],
     resource_paths: dict[str, str],
+    segments: list[EPUBSegment],
 ) -> str:
     tag = _local_name(element.tag)
     if tag in _SKIPPED_TAGS:
         return html.escape(element.tail or "")
     content = html.escape(element.text or "") + "".join(
-        _render_element(child, document_path, chapter, chapter_index, archive, manifest, resources, resource_paths)
+        _render_element(child, document_path, chapter, chapter_index, archive, manifest,
+                        resources, resource_paths, segments)
         for child in element
     )
     if tag not in _ALLOWED_TAGS:
@@ -249,7 +285,19 @@ def _render_element(
     if tag in {"br", "hr", "img"}:
         rendered = f"<{tag}{attribute_text}>"
     else:
-        rendered = f"<{tag}{attribute_text}>{content}</{tag}>"
+        marker = ""
+        has_nested_segment = any(
+            descendant is not element and _local_name(descendant.tag) in _TRANSLATABLE_TAGS
+            for descendant in element.iter()
+        )
+        if tag in _TRANSLATABLE_TAGS and not has_nested_segment and (text := _clean_text(element)):
+            segment = EPUBSegment(len(segments), text)
+            segments.append(segment)
+            marker = _translation_marker(segment.index)
+        if tag in {"li", "td", "th"}:
+            rendered = f"<{tag}{attribute_text}>{content}{marker}</{tag}>"
+        else:
+            rendered = f"<{tag}{attribute_text}>{content}</{tag}>{marker}"
     return rendered + html.escape(element.tail or "")
 
 

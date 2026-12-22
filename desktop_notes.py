@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import QStandardPaths, Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QImage, QTextCursor, QTextDocument
 from PySide6.QtWidgets import (
     QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton, QSplitter, QTextBrowser,
@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
 
 from desktop_epub import EPUBBook, EPUBError, read_epub
 from desktop_tree import SidebarTree
+from mac_translation import MacTranslation, TranslationCache, supported as mac_translation_supported
 
 
 class NotesPreview(QTextBrowser):
@@ -21,13 +22,15 @@ class NotesPreview(QTextBrowser):
         self.setOpenLinks(False)
         self.anchorClicked.connect(self._open_anchor)
 
-    def set_epub(self, book: EPUBBook) -> None:
+    def set_epub(
+        self, book: EPUBBook, translations: dict[str, str] | None = None, *, show_translations: bool = True,
+    ) -> None:
         self._epub_resources = {
             name: image for name, data in book.resources.items()
             if not (image := QImage.fromData(data)).isNull()
         }
         self.document().setBaseUrl(QUrl())
-        self.setHtml(book.html)
+        self.setHtml(book.render(translations or {}, show_translations=show_translations))
         self.moveCursor(QTextCursor.MoveOperation.Start)
 
     def clear_epub(self) -> None:
@@ -81,6 +84,20 @@ class NotesWorkspace(QSplitter):
         self.root = root.resolve()
         self._paths: list[Path] | None = None
         self._selected: Path | None = None
+        data_root = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation))
+        self.translation_cache = TranslationCache(data_root / "Translations" / "EPUB")
+        self.mac_translation = MacTranslation(self)
+        self.mac_translation.status_changed.connect(self._set_translation_status)
+        self.mac_translation.batch_ready.connect(self._receive_translation_batch)
+        self.mac_translation.finished.connect(self._finish_translation)
+        self._book: EPUBBook | None = None
+        self._book_translation_path: Path | None = None
+        self._book_translations: dict[str, str] = {}
+        self._show_translations = True
+        self._translation_path: Path | None = None
+        self._translation_pending: set[str] = set()
+        self._translation_total = 0
+        self._translation_cache_failed = False
         self.setChildrenCollapsible(False)
 
         sidebar = QWidget()
@@ -126,11 +143,26 @@ class NotesWorkspace(QSplitter):
         self.contents.setVisible(False)
         self.contents_menu = QMenu(self.contents)
         self.contents.setMenu(self.contents_menu)
+        self.translate_book = QPushButton("翻译本书")
+        self.translate_book.setObjectName("historyNewButton")
+        self.translate_book.clicked.connect(self._translate_book)
+        self.translate_book.setVisible(False)
+        self.toggle_translations = QPushButton("隐藏译文")
+        self.toggle_translations.setObjectName("historyNewButton")
+        self.toggle_translations.clicked.connect(self._toggle_translations)
+        self.toggle_translations.setVisible(False)
         top = QHBoxLayout()
         top.addWidget(self.title, 1)
         top.addWidget(self.contents, alignment=Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
+        top.addWidget(self.translate_book, alignment=Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
+        top.addWidget(self.toggle_translations, alignment=Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
         top.addWidget(self.open_file, alignment=Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
         detail_layout.addLayout(top)
+        self.translation_status = QLabel()
+        self.translation_status.setObjectName("secondaryText")
+        self.translation_status.setWordWrap(True)
+        self.translation_status.setVisible(False)
+        detail_layout.addWidget(self.translation_status)
         self.preview = NotesPreview(self.root)
         self.preview.setObjectName("notesPreview")
         detail_layout.addWidget(self.preview, 1)
@@ -231,10 +263,19 @@ class NotesWorkspace(QSplitter):
         path = item.data(0, Qt.ItemDataRole.UserRole) if item else None
         if path is None and item is not None:
             return
+        if path != self._selected and self._translation_path is not None:
+            self.mac_translation.cancel()
         self._selected = path
         self.open_file.setVisible(path is not None)
         self.contents.setVisible(False)
         self.contents_menu.clear()
+        self._book = None
+        self._book_translation_path = None
+        self._book_translations = {}
+        self._show_translations = True
+        self.translate_book.setVisible(False)
+        self.toggle_translations.setVisible(False)
+        self.translation_status.setVisible(False)
         self.preview.clear_epub()
         self.title.setText(path.stem if path else "笔记")
         self.title.show()
@@ -265,13 +306,130 @@ class NotesWorkspace(QSplitter):
             self.preview.setPlainText(f"暂时无法读取这本 EPUB。\n\n{exc}")
             return
         self.title.setText(book.title)
-        self.preview.set_epub(book)
+        self._book = book
+        items = [{"start": segment.index, "end": segment.index, "text": segment.text}
+                 for segment in book.segments]
+        self._book_translation_path = self.translation_cache.path_for(items)
+        valid_keys = {str(segment.index) for segment in book.segments}
+        self._book_translations = {
+            key: text for key, text in self.translation_cache.read(self._book_translation_path).items()
+            if key in valid_keys
+        }
+        self.preview.set_epub(book, self._book_translations)
         for entry in book.toc:
             label = f"{'　' * min(entry.depth, 6)}{entry.title}"
             action = self.contents_menu.addAction(label)
             action.triggered.connect(lambda _checked=False, anchor=entry.anchor: self.preview.scrollToAnchor(anchor))
         self.contents.setVisible(bool(book.toc))
+        self._update_translation_controls()
+
+    def _translate_book(self) -> None:
+        book = self._book
+        path = self._book_translation_path
+        if book is None or path is None or not mac_translation_supported():
+            return
+        if self._translation_path is not None:
+            if self._translation_path == path:
+                self.mac_translation.cancel()
+            return
+        pending = [
+            {"index": segment.index, "text": segment.text}
+            for segment in book.segments if not self._book_translations.get(str(segment.index), "").strip()
+        ]
+        if not pending:
+            return
+        self._translation_path = path
+        self._translation_pending = {str(item["index"]) for item in pending}
+        self._translation_total = len(pending)
+        self._translation_cache_failed = False
+        self._set_translation_status("正在准备系统翻译…")
+        self._update_translation_controls()
+        self.mac_translation.start({
+            "sourceLanguage": book.language,
+            "sample": " ".join(segment.text for segment in book.segments[:24]),
+            "segments": pending,
+        })
+
+    def _receive_translation_batch(self, translations: dict[str, str]) -> None:
+        path = self._translation_path
+        if path is None:
+            return
+        received = {
+            key: text.strip() for key, text in translations.items()
+            if key in self._translation_pending and isinstance(text, str) and text.strip()
+        }
+        if not received:
+            return
+        cached = self.translation_cache.read(path)
+        new_entries = {key: text for key, text in received.items() if key not in cached}
+        try:
+            if new_entries:
+                self.translation_cache.write(path, new_entries)
+        except OSError:
+            self._translation_cache_failed = True
+        self._translation_pending.difference_update(received)
+        if path == self._book_translation_path:
+            self._book_translations.update(received)
+            self._render_current_book()
+        completed = self._translation_total - len(self._translation_pending)
+        self._set_translation_status(f"正在翻译 {completed} / {self._translation_total} 段…")
+        self._update_translation_controls()
+
+    def _finish_translation(self, error: str) -> None:
+        active_path = self._translation_path
+        message = error or ("部分段落未返回译文，可以继续翻译。" if self._translation_pending else "已翻译为简体中文。")
+        if self._translation_cache_failed:
+            message += " 部分译文未能保存到本地。"
+        self._translation_path = None
+        self._translation_pending.clear()
+        if active_path == self._book_translation_path:
+            self.translation_status.setText(message)
+            self.translation_status.setVisible(bool(message))
+        self._update_translation_controls()
+
+    def _set_translation_status(self, text: str) -> None:
+        if self._translation_path == self._book_translation_path:
+            self.translation_status.setText(text)
+            self.translation_status.setVisible(bool(text))
+
+    def _toggle_translations(self) -> None:
+        self._show_translations = not self._show_translations
+        self._render_current_book()
+        self._update_translation_controls()
+
+    def _render_current_book(self) -> None:
+        if self._book is None:
+            return
+        bar = self.preview.verticalScrollBar()
+        ratio = bar.value() / bar.maximum() if bar.maximum() else 0
+        self.preview.set_epub(self._book, self._book_translations, show_translations=self._show_translations)
+        bar.setValue(round(ratio * bar.maximum()))
+
+    def _update_translation_controls(self) -> None:
+        book = self._book
+        path = self._book_translation_path
+        supported = mac_translation_supported()
+        available = supported and book is not None and bool(book.segments)
+        matching_job = path is not None and path == self._translation_path
+        missing = bool(book) and any(
+            not self._book_translations.get(str(segment.index), "").strip() for segment in book.segments
+        )
+        self.translate_book.setVisible(available and (missing or matching_job))
+        self.translate_book.setEnabled(self._translation_path is None or matching_job)
+        if matching_job:
+            self.translate_book.setText("取消翻译")
+        elif self._book_translations and missing:
+            self.translate_book.setText("继续翻译")
+        else:
+            self.translate_book.setText("翻译本书")
+        has_translations = bool(self._book_translations)
+        self.toggle_translations.setVisible(available and has_translations)
+        self.toggle_translations.setText("隐藏译文" if self._show_translations else "显示译文")
 
     def _open_selected(self) -> None:
         if self._selected is not None and not QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._selected))):
             self.status.setText("无法打开文件，请确认文件已下载并装有对应的阅读应用。")
+
+    def closeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        self.mac_translation.close()
+        super().closeEvent(event)

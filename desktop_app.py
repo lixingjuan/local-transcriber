@@ -4443,6 +4443,8 @@ class MainWindow(QMainWindow):
         self.cloud_translation_timer.stop()
         self._cloud_translation_repeat.clear()
         self.mac_translation.close()
+        if self._notes_workspace is not None:
+            self._notes_workspace.mac_translation.close()
         self.vocabulary_workspace.collocation_translation.close()
         self._save_playback_position()
         self.media_player.stop()
