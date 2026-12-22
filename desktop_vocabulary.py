@@ -4,17 +4,20 @@ from pathlib import Path
 import csv
 import sqlite3
 
-from PySide6.QtCore import QObject, QPointF, QProcess, QRunnable, QSettings, Qt, QThreadPool, QTimer, QUrl, Signal
+from PySide6.QtCore import QObject, QPointF, QProcess, QRunnable, QSettings, QSize, Qt, QThreadPool, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QFileDialog, QFrame, QHeaderView, QHBoxLayout, QLabel, QLineEdit,
-    QListWidget, QMessageBox, QPushButton, QScrollArea, QSizeGrip,
+    QComboBox, QDialog, QFileDialog, QFrame, QHeaderView, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
+    QListWidget, QMessageBox, QPushButton, QScrollArea, QSizeGrip, QSizePolicy,
     QSplitter, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from desktop_tree import SidebarTree
 from desktop_wordnet import VocabularyComboBox, WordNetPane
+from dictionary_article import DictionaryArticle
+from eudic_etymology import EtymologyDictionary
+from eudic_wordmap import EudicWordMap
 from vocabulary_store import VocabularyStore, pronunciation_credit
 
 
@@ -104,6 +107,77 @@ class DictionaryImport(QRunnable):
             self.signals.finished.emit(dictionary_id, "")
 
 
+class ExtensionImport(QRunnable):
+    def __init__(self, path, directory, title):
+        super().__init__()
+        self.path = path
+        self.directory = directory
+        self.title = title
+        self.signals = ImportSignals()
+
+    def run(self):
+        try:
+            graph = EudicWordMap(self.path)
+            try:
+                graph.word_count()
+            except ValueError:
+                result = EtymologyDictionary.import_file(self.path, self.directory, self.title)
+            else:
+                result = graph
+        except (ValueError, OSError, sqlite3.Error) as error:
+            self.signals.finished.emit(None, str(error))
+        else:
+            self.signals.finished.emit(result, "")
+
+
+class DictionarySectionToggle(QPushButton):
+    """Compact, consistently sized disclosure heading independent of native styles."""
+
+    def __init__(self, title: str):
+        super().__init__(title)
+        self.setObjectName("vocabDictionaryToggle")
+        self.setCheckable(True)
+        self.setChecked(True)
+        self.setFlat(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        font = self.font()
+        font.setPointSize(15)
+        font.setBold(True)
+        self.setFont(font)
+
+    def sizeHint(self):
+        metrics = self.fontMetrics()
+        return QSize(metrics.horizontalAdvance(self.text()) + 34, max(32, metrics.height() + 10))
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        ink = QColor("#4a5669" if self.underMouse() else "#303238")
+        pen = QPen(ink, 1.6)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        x, y = 5.0, self.height() / 2
+        if self.isChecked():
+            points = (QPointF(x, y - 2), QPointF(x + 4, y + 2), QPointF(x + 8, y - 2))
+        else:
+            points = (QPointF(x + 2, y - 4), QPointF(x + 6, y), QPointF(x + 2, y + 4))
+        painter.drawPolyline(QPolygonF(points))
+        painter.setFont(self.font())
+        painter.drawText(
+            self.rect().adjusted(22, 0, -4, 0),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            self.text(),
+        )
+        if self.hasFocus():
+            focus_pen = QPen(QColor("#aeb4bf"), 1)
+            focus_pen.setStyle(Qt.PenStyle.DotLine)
+            painter.setPen(focus_pen)
+            painter.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 4, 4)
+        painter.end()
+
+
 class WordDetail(QScrollArea):
     play_requested = Signal()
 
@@ -127,7 +201,13 @@ class WordDetail(QScrollArea):
         font.setPointSize(26)
         font.setBold(True)
         self.heading.setFont(font)
-        right.addWidget(self.heading)
+        heading_row = QHBoxLayout()
+        heading_row.addWidget(self.heading, 1)
+        self.extension_button = QPushButton("导入扩充词典…")
+        self.extension_button.setObjectName("vocabSmallAction")
+        heading_row.addWidget(self.extension_button, 0, Qt.AlignmentFlag.AlignTop)
+        right.addLayout(heading_row)
+
         accents = QHBoxLayout()
         self.accent_buttons = {}
         self.accent_indices = {}
@@ -186,9 +266,20 @@ class WordDetail(QScrollArea):
         self.meaning.setAccessibleName("单词释义")
         definition_layout.addWidget(self.meaning)
         right.addWidget(self.definition_card)
-        self.word_map = WordNetPane()
+        self.dictionary_sections = QWidget()
+        self.dictionary_sections.setObjectName("vocabDictionarySections")
+        dictionary_layout = QVBoxLayout(self.dictionary_sections)
+        dictionary_layout.setContentsMargins(0, 10, 0, 0)
+        dictionary_layout.setSpacing(5)
+        self.extensions = {}
+        self.current_word = ""
+        self.word_map = WordNetPane(show_heading=False)
+
         self.word_map.sense_changed.connect(self._show_wordnet_definition)
-        right.addWidget(self.word_map)
+        self.graph_toggle = self._dictionary_toggle("联想图谱", self.word_map)
+        dictionary_layout.addWidget(self.graph_toggle)
+        dictionary_layout.addWidget(self.word_map)
+        right.addWidget(self.dictionary_sections)
         right.addStretch()
         self.sources = QLabel(
             '<a style="color:#8a8c94;text-decoration:none" href="https://github.com/skywind3000/ECDICT">ECDICT</a>'
@@ -211,19 +302,68 @@ class WordDetail(QScrollArea):
         self.status.setText(message)
         self.status.setVisible(bool(message))
 
+    def _dictionary_toggle(self, title, body):
+        toggle = DictionarySectionToggle(title)
+        toggle.setAccessibleName(f"{title}，点击收起")
+        toggle.toggled.connect(
+            lambda expanded, button=toggle, section=body:
+            self._toggle_dictionary_section(button, section, expanded)
+        )
+        return toggle
+
+    @staticmethod
+    def _toggle_dictionary_section(toggle, section, expanded):
+        section.setVisible(expanded)
+        toggle.setAccessibleName(f"{toggle.text()}，点击{'收起' if expanded else '展开'}")
+        toggle.update()
+
+    def add_extension(self, book):
+        layout = self.dictionary_sections.layout()
+        if book.path in self.extensions:
+            _, toggle, body = self.extensions[book.path]
+            toggle.setText(book.title)
+            body.assets = book.assets()
+        else:
+            body = DictionaryArticle(book)
+            toggle = self._dictionary_toggle(book.title, body)
+            layout.insertWidget(2, toggle)
+            layout.insertWidget(3, body)
+        self.extensions[book.path] = book, toggle, body
+        self._refresh_extension(book, toggle, body)
+
+    def _refresh_extension(self, book, toggle, body):
+        content = book.lookup(self.current_word) if self.current_word else ""
+        body.set_content(content)
+        toggle.setVisible(bool(content))
+        body.setVisible(bool(content) and toggle.isChecked())
+
     def _show_wordnet_definition(self):
         if self.wordnet_fallback:
             sense = self.word_map.senses.currentData()
             self.meaning.setText(sense[1] if sense and sense[1] else "暂无释义")
 
+    def set_graph_word(self, word, sense_id=None):
+        graph = self.word_map.eudic_wordmap
+        if graph is not None:
+            try:
+                present = bool(word and graph.senses(word))
+            except (OSError, ValueError):
+                present = True  # The graph pane displays its load error.
+            self.graph_toggle.setVisible(present)
+            self.word_map.setVisible(present and self.graph_toggle.isChecked())
+        self.word_map.set_word(word, sense_id)
+
     def show_word(self, word: str, dictionary_id, chapter=None, *, sense_id=None, lookup=False):
         self.stop_playback()
         self.wordnet_fallback = False
         self.recordings.clear()
+        self.current_word = word
+        for extension in self.extensions.values():
+            self._refresh_extension(*extension)
         self.heading.setText(word or "背单词")
         self.definition_card.setVisible(bool(word))
-        self.word_map.set_word(word, sense_id)
-        self.word_map.setVisible(bool(word))
+        self.set_graph_word(word, sense_id)
+        self.dictionary_sections.setVisible(bool(word))
         self.verticalScrollBar().setValue(0)
         self.accent_indices.clear()
         for button in self.accent_buttons.values():
@@ -507,6 +647,11 @@ class VocabularyWorkspace(QSplitter):
         self.addWidget(sidebar)
 
         self.detail = WordDetail(store)
+        self.extension_directory = self.store.path.parent / (self.store.path.name + ".dictionaries")
+        self.extension_import = None
+        self.detail.extension_button.clicked.connect(self._choose_extension)
+        for cache in sorted(self.extension_directory.glob("*.sqlite")):
+            self.detail.add_extension(EtymologyDictionary(cache))
         self.detail.play_requested.connect(self.play_requested)
         self.detail.word_map.related_word_requested.connect(self._open_related_word)
         self.addWidget(self.detail)
@@ -523,7 +668,70 @@ class VocabularyWorkspace(QSplitter):
         self.chapter_tree.currentItemChanged.connect(self._show_tree_word)
         self.words.currentTextChanged.connect(self._show_word)
         self.words.verticalScrollBar().valueChanged.connect(self._load_words_near_edge)
+        saved_path = settings.value("vocabulary/wordmapPath", "", type=str) if settings is not None else ""
+        project = Path(__file__).resolve().parent
+        old_path = project.parent / "en_wordmap.eudic"
+        candidates = [
+            project / "vocabulary_data" / "local" / "en_wordmap.eudic",
+            project / "downloads" / "en_wordmap.eudic",
+            old_path,
+        ]
+        if saved_path and Path(saved_path).expanduser().resolve() != old_path:
+            candidates.insert(0, Path(saved_path).expanduser())
+        self.graph_title = settings.value("vocabulary/wordmapTitle", "欧路联想图谱", type=str) if settings is not None else "欧路联想图谱"
+        for path in candidates:
+            if path.is_file():
+                self._set_wordmap(EudicWordMap(path))
+                break
         self._show_word("")
+
+    def _set_wordmap(self, wordmap):
+        for detail in self._details():
+            detail.word_map.eudic_wordmap = wordmap
+            detail.graph_toggle.setText(self.graph_title)
+            detail.graph_toggle.setAccessibleName(self.graph_title)
+            detail.set_graph_word(detail.current_word)
+
+    def _details(self):
+        yield self.detail
+        if self.word_dialog is not None:
+            yield self.word_dialog.detail
+
+    def _choose_extension(self):
+        if self.extension_import is not None:
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "导入扩充词典", "", "欧路词典 (*.eudic)")
+        if not path:
+            return
+        source = Path(path)
+        default = "欧路联想图谱" if source.stem == "en_wordmap" else {"cigen_en_new": "英语词根词缀记忆词典"}.get(source.stem, source.stem)
+        title, ok = QInputDialog.getText(self, "导入扩充词典", "词典名称", text=default)
+        if not ok:
+            return
+        self.extension_import = ExtensionImport(source, self.extension_directory, title.strip() or default)
+        for detail in self._details():
+            detail.extension_button.setEnabled(False)
+            detail.extension_button.setText("正在导入…")
+        self.extension_import.signals.finished.connect(self._extension_finished, Qt.ConnectionType.QueuedConnection)
+        QThreadPool.globalInstance().start(self.extension_import)
+
+    def _extension_finished(self, result, error):
+        title = self.extension_import.title
+        self.extension_import = None
+        for detail in self._details():
+            detail.extension_button.setEnabled(True)
+            detail.extension_button.setText("导入扩充词典…")
+        if error:
+            QMessageBox.warning(self, "扩充词典导入失败", error)
+        elif isinstance(result, EudicWordMap):
+            self.graph_title = title
+            if self.settings is not None:
+                self.settings.setValue("vocabulary/wordmapPath", str(result.path))
+                self.settings.setValue("vocabulary/wordmapTitle", title)
+            self._set_wordmap(result)
+        else:
+            for detail in self._details():
+                detail.add_extension(result)
 
     def _schedule_filter(self, _text):
         self.filter_timer.start()
@@ -805,7 +1013,13 @@ class VocabularyWorkspace(QSplitter):
         self.detail.stop_playback()
         if self.word_dialog is None:
             self.word_dialog = WordDetailDialog(self.store, self)
+            self.word_dialog.detail.extension_button.clicked.connect(self._choose_extension)
+            self.word_dialog.detail.extension_button.setEnabled(self.extension_import is None)
+            for book, _, _ in self.detail.extensions.values():
+                self.word_dialog.detail.add_extension(book)
             self.word_dialog.detail.word_map.dataset = self.detail.word_map.dataset
+            if self.detail.word_map.eudic_wordmap is not None:
+                self._set_wordmap(self.detail.word_map.eudic_wordmap)
             self.word_dialog.detail.play_requested.connect(self.play_requested)
             self.word_dialog.detail.play_requested.connect(self.detail.stop_playback)
             self.detail.play_requested.connect(self.word_dialog.detail.stop_playback)

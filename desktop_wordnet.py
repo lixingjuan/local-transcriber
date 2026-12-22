@@ -18,7 +18,9 @@ RELATIONS = (
     ("antonym", "反义词", "#8a6462", "#f4eeee", "#cdb4b2"),
     ("derivation", "派生词", "#4d7163", "#eaf1ed", "#a9c1b6"),
     ("phrase", "词汇短语", "#4f6c82", "#eaf0f5", "#aebfd0"),
-    ("collocation", "常见搭配", "#526773", "#eaf0ef", "#aabfbf"),
+    ("family", "词族", "#287858", "#e5f4ec", "#a9cdb8"),
+    ("spelling", "形近词", "#755493", "#f3ebf9", "#ccb6e0"),
+    ("collocation", "搭配", "#226b96", "#e7f2fd", "#a9cce3"),
 )
 PARTS_OF_SPEECH = {"n": "名词", "v": "动词", "a": "形容词", "s": "形容词", "r": "副词", "phrase": "搭配"}
 POS_ABBREVIATIONS = {"n": "n.", "v": "v.", "a": "adj.", "s": "adj.", "r": "adv."}
@@ -71,9 +73,10 @@ class WordNetPane(QWidget):
     back_requested = Signal()
     sense_changed = Signal()
 
-    def __init__(self, dataset=None):
+    def __init__(self, dataset=None, *, show_heading=True):
         super().__init__()
         self.dataset = dataset if dataset is not None else WordNetGraph()
+        self.eudic_wordmap = None
         self.word = ""
         self.sense_id = None
         self.targets = {}
@@ -82,15 +85,16 @@ class WordNetPane(QWidget):
         self.setObjectName("vocabMapCard")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 14, 0, 4)
+        layout.setContentsMargins(0, 4 if not show_heading else 14, 0, 4)
         layout.setSpacing(9)
         controls = QHBoxLayout()
-        dictionary = QLabel("词典")
-        dictionary.setObjectName("vocabSecondary")
-        controls.addWidget(dictionary)
-        heading = QLabel("联想图谱")
-        heading.setObjectName("vocabSectionHeading")
-        controls.addWidget(heading)
+        if show_heading:
+            dictionary = QLabel("词典")
+            dictionary.setObjectName("vocabSecondary")
+            controls.addWidget(dictionary)
+            heading = QLabel("联想图谱")
+            heading.setObjectName("vocabSectionHeading")
+            controls.addWidget(heading)
         controls.addStretch()
         self.back = QPushButton("‹  返回上一词")
         self.back.setObjectName("vocabSmallAction")
@@ -148,6 +152,8 @@ class WordNetPane(QWidget):
     def _follow(self, target: str):
         word = self.targets.get(target)
         if word:
+            if self.eudic_wordmap is not None:
+                word = self.eudic_wordmap.target_word(target) or word
             self.related_word_requested.emit(word, target)
 
     def _load_senses(self):
@@ -156,7 +162,13 @@ class WordNetPane(QWidget):
         message = "从左侧选择单词"
         if self.word:
             message = f"WordNet 暂未收录「{self.word}」"
-            if not self.dataset.path.is_file():
+            if self.eudic_wordmap is not None:
+                message = f"欧路联想图谱暂未收录「{self.word}」"
+                try:
+                    senses = self.eudic_wordmap.senses(self.word)
+                except (OSError, ValueError):
+                    message = "无法读取欧路图谱词库，请重新选择文件。"
+            elif not self.dataset.path.is_file():
                 message = "词汇图谱需要本地 WordNet 索引。可按项目 README 的步骤安装，单词释义仍可查看。"
             else:
                 try:
@@ -189,14 +201,15 @@ class WordNetPane(QWidget):
             return
         sense, definition, pos = data
         try:
-            self.groups = self.dataset.relations(sense)
+            graph = self.eudic_wordmap or self.dataset
+            self.groups = graph.relations(sense)
         except (OSError, sqlite3.Error):
             self.definition.setText("无法读取此义项的词汇关系")
             self.definition.show()
         else:
             self.definition.setText(definition if self.groups else f"{definition}\n暂无可展示的词汇关系")
             self.definition.setVisible(pos != "phrase" and (not self.groups or self.senses.count() == 1))
-            sources = self.dataset.study_sources(sense)
+            sources = self.dataset.study_sources(sense) if self.eudic_wordmap is None else ()
             if sources:
                 links = [
                     f'<a style="color:#696b73" href="{escape(url)}">来源{i}</a>'
@@ -243,7 +256,8 @@ class WordNetPane(QWidget):
         self._shape(root, "#435269", diameter / 2)
         caption_font = QFont(font)
         caption_font.setPointSizeF(max(10, caption_font.pointSizeF() - 1))
-        pos = POS_ABBREVIATIONS.get(self.senses.currentData()[2], "")
+        part_of_speech = self.senses.currentData()[2]
+        pos = part_of_speech if self.eudic_wordmap is not None else POS_ABBREVIATIONS.get(part_of_speech, "")
         self._label(self.word, root.translated(0, -7 if pos else 0), root_font, "#ffffff")
         if pos:
             self._label(pos, root.translated(0, 12), caption_font, "#dce2ec")
