@@ -12,7 +12,7 @@ import tempfile
 import zlib
 
 from eudic_wordmap import _read_block, _ZLIB_HEADER
-from wordnet_graph import word_key
+from word_utils import word_key
 
 
 BLOCK = 16384
@@ -83,7 +83,10 @@ class EtymologyDictionary:
         previous = -1
         while pos + ROW.size <= len(data):
             offset, start, size = ROW.unpack_from(data, pos)
-            if start + size > total or not size or offset <= previous:
+            # Empty records may share a name offset with the next entry.
+            if start + size > total or offset < previous:
+                break
+            if rows and offset == previous and rows[-1][2] != 0:
                 break
             rows.append((offset, start, size))
             pos += ROW.size
@@ -96,6 +99,8 @@ class EtymologyDictionary:
             raise ValueError("词典索引不完整。")
         for index, (offset, start, size) in enumerate(rows):
             end = rows[index + 1][0] if index + 1 < len(rows) else names_size
+            if size == 0:
+                continue
             word = data[pos + offset:pos + end].decode("utf-8")
             db.execute("INSERT INTO entries VALUES (?, ?, ?)", (word_key(word), start, size))
         resources(data, db, pos + names_size)

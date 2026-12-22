@@ -1,0 +1,11 @@
+{
+  "id": "ielts-zhenjing",
+  "title": "雅思词汇真经",
+  "source_file": "ielts-zhenjing.json",
+  "source_sha256": "f366c6ce774af201692370201dd12205b11a9fdab55d6966020cb6016f3c611f",
+  "schema_version": 2,
+  "entry_count": 3632,
+  "distinct_word_count": 3592,
+  "chapter_count": 22,
+  "generated_file": "ielts-zhenjing.library.sqlite"
+}

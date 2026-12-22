@@ -1,4 +1,5 @@
 import os
+import csv
 import sqlite3
 import tempfile
 import unittest
@@ -10,20 +11,15 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QProcess, QSettings, Qt, QTimer
 from PySide6.QtWidgets import (
-    QApplication, QDialogButtonBox, QFrame, QLabel, QLineEdit, QMessageBox, QPushButton,
+    QApplication, QDialogButtonBox, QFrame, QLabel,
 )
 from PySide6.QtTest import QTest
 
-from collocation_service import (
-    CollocationItem, CollocationService, PersonalCollocationProvider, ProviderResult,
-    WordNetCollocationProvider,
-)
-from desktop_collocations import CollocationGroup, CollocationPane, CollocationTranslation
 from desktop_vocabulary import ExtensionDisplayDialog, VocabularyWorkspace, WordDetail, WordDetailDialog
 from dictionary_article import DictionaryArticle, article_document
+from dictionary_library import DictionaryLibrary, convert_ecdict_csv
 from vocabulary_context import VocabularyContext, WordDetailRequest
 from vocabulary_store import VocabularyStore
-from wordnet_graph import Collocation, WordNetGraph
 
 
 class VocabularyPaginationTests(unittest.TestCase):
@@ -47,10 +43,18 @@ class VocabularyPaginationTests(unittest.TestCase):
         self.dictionary_id = dictionary_id
 
     def test_dictionary_article_is_fully_expanded_without_nested_scrolling(self):
+        source_style = b".nameBox { display:flex; transform:rotate(30deg) }"
         document = article_document(
-            '<div class="sameRoot"><div class="derivativeSent">example</div></div>', {}
+            '<link rel="stylesheet" href="eures://source.css">'
+            '<div class="sameRoot"><div class="nameBox">'
+            '<img class="expandIcon" src="eures://open.png"><p class="name">derived</p>'
+            '</div><div class="derivativeSent">example</div></div>',
+            {"source.css": source_style, "open.png": b"not needed"},
         )
-        self.assertIn(".derivativeSent,.sameRootSent{display:block!important", document)
+        self.assertIn("display:flex", document)
+        self.assertIn("transform:rotate", document)
+        self.assertIn(".derivativeSent, .sameRootSent { display: block !important; }", document)
+        self.assertNotIn("<img", document)
         self.assertNotIn("<script", document)
 
         book = Mock(assets=Mock(return_value={}))
@@ -88,6 +92,41 @@ class VocabularyPaginationTests(unittest.TestCase):
                     f"《{workspace.book.title}》",
                     {label.text() for label in workspace.detail.findChildren(QLabel)},
                 )
+
+    def test_primary_library_is_default_and_textbook_uses_its_detail(self):
+        source = Path(self.temporary_directory.name) / "ecdict.csv"
+        fields = (
+            "word", "phonetic", "definition", "translation", "pos", "collins", "oxford",
+            "tag", "bnc", "frq", "exchange", "detail", "audio",
+        )
+        with source.open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=fields)
+            writer.writeheader()
+            for word, translation in (("atmosphere", "大气"), ("structure", "结构")):
+                writer.writerow({field: "" for field in fields} | {
+                    "word": word, "translation": translation,
+                })
+        target = Path(self.temporary_directory.name) / "ecdict-basic.sqlite"
+        convert_ecdict_csv(source, target)
+        context = VocabularyContext(self.store, primary_library=DictionaryLibrary(target))
+        workspace = VocabularyWorkspace(context)
+        self.addCleanup(workspace.close)
+        workspace.detail._next_accent = Mock()
+
+        workspace.ensure_loaded()
+
+        self.assertEqual(workspace.textbooks.currentText(), "ECDICT 基础版（2 词）")
+        self.assertEqual([workspace.words.item(i).text() for i in range(workspace.words.count())],
+                         ["atmosphere", "structure"])
+        ielts = workspace.textbooks.findData("ielts-zhenjing")
+        workspace.textbooks.setCurrentIndex(ielts)
+        first = workspace.chapter_tree.topLevelItem(0).child(0)
+        workspace.chapter_tree.setCurrentItem(first)
+        self.assertEqual(workspace.detail.current_request, WordDetailRequest(
+            word="atmosphere", autoplay=True,
+        ))
+        self.assertIn("ECDICT 基础版", workspace.detail.meaning.text())
+        self.assertIn("大气", workspace.detail.meaning.text())
 
     def test_store_returns_previous_page_in_display_order(self):
         words = self.store.words_before(self.dictionary_id, "", "word-0610", 3)
@@ -313,159 +352,17 @@ class VocabularyPaginationTests(unittest.TestCase):
         self.assertEqual(words.call_count, 1)
         self.assertEqual(words.call_args.args[1], "wor")
 
-    def test_collocation_dictionary_is_a_separate_view(self):
-        path = Path(self.temporary_directory.name) / "dictionary.sqlite3"
-        path.touch()
-        dataset = Mock()
-        dataset.path = path
-        dataset.collocations.return_value = [Collocation(
-            "make a decision", "作出决定", "verb_noun", "neutral", "high",
-            "We need to make a decision.", "我们需要作出决定。",
-            ("https://github.com/ciwga/Oxford3000_Vocab",),
-        )]
-        service = CollocationService(self.store, [WordNetCollocationProvider(dataset)])
-        pane = CollocationPane(service)
-        self.addCleanup(pane.close)
-        pane.show()
-        pane.set_word("decision", "decision-sense")
-        QApplication.processEvents()
-        pane.set_word("decision", "alternate-sense")
-        pane.set_word("decision", "decision-sense")
-        QApplication.processEvents()
-
-        dataset.collocations.assert_called_with("decision", "decision-sense")
-        texts = {label.text() for label in pane.findChildren(QLabel)}
-        self.assertFalse(any(label.objectName() == "vocabCollocationGroup" for label in pane.findChildren(QLabel)))
-        self.assertIn("make a decision", texts)
-        self.assertIn("作出决定", texts)
-        self.assertIn("We need to make a decision.", texts)
-        self.assertIn("我们需要作出决定。", texts)
-        rows = [frame for frame in pane.findChildren(QFrame) if frame.objectName() == "vocabCollocationRow"]
-        self.assertEqual(len(rows), 1)
-        self.assertFalse(any(frame.objectName() == "vocabCollocationCard" for frame in pane.findChildren(QFrame)))
-        self.assertFalse(any("Oxford3000_Vocab" in text for text in texts))
-
+    def test_word_map_is_the_only_related_word_view(self):
         detail = WordDetail(self.context)
         self.addCleanup(detail.close)
-        self.assertFalse(hasattr(detail, "dictionary_tabs"))
-        dictionary_layout = detail.dictionary_sections.layout()
-        self.assertLess(dictionary_layout.indexOf(detail.word_map), dictionary_layout.indexOf(detail.collocations))
         self.assertEqual(detail.graph_toggle.text(), "联想图谱")
-        self.assertEqual(detail.collocation_toggle.text(), "搭配与例句")
-        self.assertLessEqual(detail.graph_toggle.sizeHint().height(), 40)
         self.assertTrue(detail.graph_toggle.isChecked())
+        self.assertFalse(hasattr(detail, "collocations"))
+        self.assertFalse(hasattr(detail, "collocation_toggle"))
         detail.graph_toggle.click()
         self.assertTrue(detail.word_map.isHidden())
-        self.assertFalse(detail.graph_toggle.isChecked())
         detail.graph_toggle.click()
         self.assertFalse(detail.word_map.isHidden())
-        self.assertNotIn("释义", {label.text() for label in detail.findChildren(QLabel)})
-        pronunciation_layout = detail.pronunciation_details.layout()
-        self.assertEqual(
-            pronunciation_layout.indexOf(detail.definition_card),
-            pronunciation_layout.indexOf(detail.phonetic) + 1,
-        )
-        detail.collocation_toggle.click()
-        self.assertTrue(detail.collocations.isHidden())
-        self.assertIs(dictionary_layout.parentWidget(), detail.dictionary_sections)
-
-    def test_graph_sense_selection_does_not_filter_collocations(self):
-        detail = WordDetail(self.context)
-        self.addCleanup(detail.close)
-        with patch.object(detail.collocations, "set_word") as set_collocation_word:
-            detail.show_request(WordDetailRequest(
-                word="decision", sense_id="decision-sense",
-                focused_collocation="make a decision",
-            ))
-            set_collocation_word.assert_called_with(
-                "decision", focused_collocation="make a decision",
-            )
-            set_collocation_word.reset_mock()
-
-            detail.word_map.sense_changed.emit()
-
-            set_collocation_word.assert_not_called()
-
-    def test_collocation_groups_limit_rows_and_keep_a_focused_phrase_visible(self):
-        provider = Mock()
-        provider.load.return_value = ProviderResult(tuple(
-            CollocationItem(
-                f"sample phrase {index:02d}", pattern="adj", source_id="oxford",
-                source_title="测试搭配词典", source_order=index,
-            )
-            for index in range(15)
-        ))
-        provider.headwords.return_value = {"sample"}
-        pane = CollocationPane(CollocationService(self.store, [provider]))
-        self.addCleanup(pane.close)
-        pane.show()
-
-        pane.set_word("sample", focused_collocation="sample phrase 14")
-        QApplication.processEvents()
-
-        group, = pane.findChildren(CollocationGroup)
-        self.assertEqual(len(group.rows), 11)
-        self.assertIsNotNone(group.focused_row())
-        self.assertEqual(group.more.text(), "显示其余 4 条")
-        group.more.click()
-        self.assertEqual(len(group.rows), 15)
-        self.assertEqual(group.more.text(), "收起到前 10 条")
-        group.more.click()
-        self.assertEqual(len(group.rows), 11)
-        group.toggle.click()
-        self.assertTrue(group.body.isHidden())
-
-    def test_personal_collocation_can_be_saved_edited_and_deleted_without_graph_index(self):
-        with closing(self.store.connect()) as db, db:
-            other_book = db.execute(
-                "INSERT INTO dictionaries(name, kind) VALUES (?, ?)", ("另一本课本", "csv")
-            ).lastrowid
-            db.execute(
-                "INSERT INTO entries(dictionary_id, word, phonetic, meaning) VALUES (?, 'WORD-0000', '', '')",
-                (other_book,),
-            )
-        workspace = VocabularyWorkspace(self.context)
-        self.addCleanup(workspace.close)
-        pane = workspace.detail.collocations
-        pane.service.providers = [
-            PersonalCollocationProvider(self.store),
-            WordNetCollocationProvider(WordNetGraph(Path(self.temporary_directory.name) / "missing.sqlite3")),
-        ]
-        workspace.show()
-        with patch.object(workspace.detail, "_next_accent"):
-            workspace._refresh_textbooks()
-        self.assertEqual(pane.word, "word-0000")
-
-        def save_dialog(text, translation=""):
-            dialog = QApplication.activeModalWidget()
-            fields = dialog.findChildren(QLineEdit)
-            fields[0].setText(text)
-            fields[1].setText(translation)
-            dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Save).click()
-
-        QTimer.singleShot(0, lambda: save_dialog("  sample   phrase "))
-        workspace.detail.add_collocation_button.click()
-        saved, = self.store.personal_collocations(" WORD-0000 ")
-        self.assertEqual(saved.text, "sample phrase")
-        self.assertIn("1/1,205", workspace.collocation_coverage.text())
-        self.assertIn("我的搭配", {label.text() for label in pane.findChildren(QLabel)})
-        with self.assertRaises(ValueError):
-            self.store.save_personal_collocation("word-0000", "Sample Phrase")
-
-        with patch.object(workspace.detail, "_next_accent"):
-            workspace.textbooks.setCurrentIndex(workspace.textbooks.findData(other_book))
-        self.assertIn("1/1", workspace.collocation_coverage.text())
-        self.assertIn("我的搭配", {label.text() for label in pane.findChildren(QLabel)})
-
-        QTimer.singleShot(0, lambda: save_dialog("updated phrase", "更新"))
-        next(button for button in pane.findChildren(QPushButton) if button.text() == "编辑").click()
-        updated, = VocabularyStore(self.store.path).personal_collocations("word-0000")
-        self.assertEqual((updated.text, updated.translation), ("updated phrase", "更新"))
-
-        with patch("desktop_collocations.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
-            next(button for button in pane.findChildren(QPushButton) if button.text() == "删除").click()
-        self.assertEqual(self.store.personal_collocations("word-0000"), [])
-        self.assertTrue(workspace.collocation_coverage.isHidden())
 
     def test_lookup_button_opens_eudic_with_the_current_phrase(self):
         detail = WordDetail(self.context)
@@ -504,35 +401,6 @@ class VocabularyPaginationTests(unittest.TestCase):
         QTest.mouseDClick(popup.detail.heading, Qt.MouseButton.LeftButton)
         self.assertEqual(clipboard.text(), "carbon dioxide")
 
-    def test_long_personal_collocation_wraps_without_clipping_actions(self):
-        phrase = "A rigid education system may limit students' creativity and independent thinking."
-        meaning = "僵化的教育体系可能限制学生的创造力和独立思考能力。"
-        self.store.save_personal_collocation("rigid", phrase, meaning)
-        popup = WordDetailDialog(self.context, None)
-        self.addCleanup(popup.close)
-        pane = popup.detail.collocations
-        pane.service.providers = [
-            PersonalCollocationProvider(self.store),
-            WordNetCollocationProvider(WordNetGraph(Path(self.temporary_directory.name) / "missing.sqlite3")),
-        ]
-        popup.open_word("rigid", None, None, None)
-        for width in (380, 660):
-            with self.subTest(width=width):
-                popup.resize(width, 420)
-                QApplication.processEvents()
-                row = pane.findChild(QFrame, "vocabCollocationRow")
-                expression = row.findChild(QLabel, "vocabCollocationExpression")
-                translation = row.findChild(QLabel, "vocabCollocationTranslation")
-                self.assertEqual(popup.detail.horizontalScrollBar().maximum(), 0)
-                self.assertEqual(expression.width(), translation.width())
-                self.assertGreaterEqual(translation.y(), expression.geometry().bottom())
-                self.assertGreater(expression.height(), expression.fontMetrics().height())
-                self.assertLessEqual(translation.height(), 3 * translation.fontMetrics().height())
-                for button in [popup.detail.add_collocation_button, *row.findChildren(QPushButton)]:
-                    self.assertGreaterEqual(button.width(), button.sizeHint().width())
-                    right = button.mapTo(popup.detail.viewport(), button.rect().bottomRight()).x()
-                    self.assertLess(right, popup.detail.viewport().width())
-
     def test_right_detail_can_shrink_with_a_long_word_title(self):
         workspace = VocabularyWorkspace(self.context)
         self.addCleanup(workspace.close)
@@ -546,9 +414,10 @@ class VocabularyPaginationTests(unittest.TestCase):
         self.assertEqual(detail.width(), 280)
         self.assertGreater(detail.heading.height(), detail.heading.fontMetrics().height())
         self.assertEqual(detail.horizontalScrollBar().maximum(), 0)
-        for button in (detail.dictionary_button, detail.add_collocation_button):
-            right = button.mapTo(detail.viewport(), button.rect().topRight()).x()
-            self.assertLess(right, detail.viewport().width())
+        right = detail.dictionary_button.mapTo(
+            detail.viewport(), detail.dictionary_button.rect().topRight()
+        ).x()
+        self.assertLess(right, detail.viewport().width())
 
     def test_external_lookup_requires_click_or_enter_and_remembers_mode(self):
         settings = QSettings(str(Path(self.temporary_directory.name) / "mode.ini"), QSettings.Format.IniFormat)
@@ -597,48 +466,6 @@ class VocabularyPaginationTests(unittest.TestCase):
             workspace.external_lookup.click()
             self.assertFalse(workspace.detail.isHidden())
             self.assertEqual(workspace.detail.heading.text(), "carbon dioxide")
-
-    def test_system_translation_only_fills_missing_chinese_and_reuses_local_results(self):
-        self.store.save_personal_collocation("rigid", "rigid plastic", "硬质塑料", source="我的记录来源")
-        self.store.save_personal_collocation("rigid", "a rigid structure")
-        self.store.save_personal_collocation("structure", "a rigid structure")
-        path = Path(self.temporary_directory.name) / "missing.sqlite3"
-        detail = WordDetail(self.context)
-        self.addCleanup(detail.close)
-        translator = CollocationTranslation(self.store, detail)
-        service = CollocationService(self.store, [
-            PersonalCollocationProvider(self.store), WordNetCollocationProvider(WordNetGraph(path)),
-        ])
-        pane = CollocationPane(service, translator=translator)
-        self.addCleanup(pane.close)
-        with (
-            patch("desktop_collocations.mac_translation_supported", return_value=True),
-            patch.object(translator.engine, "start") as start,
-        ):
-            pane.show()
-            pane.set_word("rigid")
-            self.assertFalse(pane.translation_button.isHidden())
-            texts = {label.text() for label in pane.findChildren(QLabel)}
-            self.assertFalse(any("我的记录来源" in text for text in texts))
-            pane.translation_button.click()
-            start.assert_called_once_with({
-                "sourceLanguage": "en", "sample": "a rigid structure",
-                "segments": [{"index": 0, "text": "a rigid structure"}],
-            })
-            self.assertFalse(pane.translation_button.isEnabled())
-            pane.set_word("structure")
-            translator.engine.batch_ready.emit({"0": "刚性结构", "7": "忽略"})
-            translator.engine.finished.emit("")
-            self.assertTrue(pane.translation_button.isHidden())
-            self.assertIn("刚性结构", {label.text() for label in pane.findChildren(QLabel)})
-            self.assertEqual(self.store.collocation_translations(["a rigid structure"]), {
-                "a rigid structure": "刚性结构",
-            })
-            pane.set_word("rigid")
-            texts = {label.text() for label in pane.findChildren(QLabel)}
-            self.assertTrue({"硬质塑料", "刚性结构"} <= texts)
-            self.assertFalse(any("系统翻译" in text for text in texts))
-
 
 if __name__ == "__main__":
     unittest.main()

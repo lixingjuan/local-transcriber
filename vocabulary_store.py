@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
-from wordnet_graph import word_key
+from word_utils import word_key
 
 
 DATA = Path(__file__).resolve().parent / "vocabulary_data"
@@ -120,15 +120,6 @@ def _entries(path: Path):
                 yield word, "   ".join(phonetics), meaning, _recordings(sounds), regional, ""
 
 
-@dataclass(frozen=True)
-class PersonalCollocation:
-    id: int
-    text: str
-    translation: str
-    example: str
-    source: str
-
-
 class VocabularyStore:
     def __init__(self, path: Path):
         self.path = path
@@ -156,15 +147,6 @@ class VocabularyStore:
                     url TEXT NOT NULL, filename TEXT NOT NULL,
                     accent TEXT NOT NULL, note TEXT NOT NULL,
                     PRIMARY KEY (word, dictionary_id, url, note)
-                ) WITHOUT ROWID;
-                CREATE TABLE IF NOT EXISTS personal_collocations (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    headword TEXT NOT NULL, normalized TEXT NOT NULL, text TEXT NOT NULL,
-                    translation TEXT NOT NULL, example TEXT NOT NULL, source TEXT NOT NULL,
-                    UNIQUE (headword, normalized)
-                );
-                CREATE TABLE IF NOT EXISTS collocation_translations (
-                    text TEXT PRIMARY KEY, translation TEXT NOT NULL
                 ) WITHOUT ROWID;
             """)
             chapter_column = "SELECT 1 FROM pragma_table_info('entries') WHERE name = 'chapter'"
@@ -210,28 +192,9 @@ class VocabularyStore:
             raise ValueError("这个文件没有可导入的英文词条和释义。")
         return dictionary_id
 
-    def install_samples(self):
-        with closing(self.connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            db.execute("CREATE TABLE IF NOT EXISTS vocabulary_samples (name TEXT PRIMARY KEY)")
-            for name in ("ECDICT", "Wiktionary"):
-                if db.execute("SELECT 1 FROM vocabulary_samples WHERE name=?", (name,)).fetchone():
-                    continue
-                self._import_entries(db, DATA / f"{name}.csv", f"{name} 精选", "csv")
-                db.execute("INSERT INTO vocabulary_samples VALUES (?)", (name,))
-
     def dictionaries(self):
         with closing(self.connect()) as db:
             return db.execute("SELECT id, name, kind FROM dictionaries ORDER BY id").fetchall()
-
-    def sample_definitions(self, word):
-        with closing(self.connect()) as db:
-            return db.execute(
-                """SELECT DISTINCT d.name, e.phonetic, e.meaning FROM entries e
-                   JOIN dictionaries d ON d.id = e.dictionary_id
-                   WHERE d.name IN ('ECDICT 精选', 'Wiktionary 精选') AND e.word = ?
-                   ORDER BY d.id""", (word,)
-            ).fetchall()
 
     def global_details(self, word: str):
         """Return all locally imported definitions and recordings for one word."""
@@ -266,41 +229,6 @@ class VocabularyStore:
                 "SELECT DISTINCT word FROM entries WHERE dictionary_id = ?", (dictionary_id,)
             )]
 
-    def personal_collocation_headwords(self) -> set[str]:
-        with closing(self.connect()) as db:
-            return {word for (word,) in db.execute("SELECT DISTINCT headword FROM personal_collocations")}
-
-    def personal_collocations(self, word: str) -> list[PersonalCollocation]:
-        with closing(self.connect()) as db:
-            return [PersonalCollocation(*row) for row in db.execute(
-                """SELECT id, text, translation, example, source
-                   FROM personal_collocations WHERE headword = ? ORDER BY id""",
-                (word_key(word),),
-            )]
-
-    def search_personal_collocations(self, query: str, limit: int) -> list[tuple[str, PersonalCollocation]]:
-        prefix = word_key(query).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-        with closing(self.connect()) as db:
-            return [
-                (headword, PersonalCollocation(identifier, text, translation, example, source))
-                for headword, identifier, text, translation, example, source in db.execute(
-                    r"""SELECT headword, id, text, translation, example, source
-                        FROM personal_collocations WHERE normalized LIKE ? ESCAPE '\'
-                        ORDER BY normalized = ? DESC, normalized, id LIMIT ?""",
-                    (prefix, word_key(query), limit),
-                )
-            ]
-
-    def search_personal_collocation_headwords(self, query: str, limit: int) -> list[str]:
-        prefix = word_key(query).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-        with closing(self.connect()) as db:
-            return [word for (word,) in db.execute(
-                r"""SELECT headword FROM personal_collocations
-                    WHERE headword LIKE ? ESCAPE '\' GROUP BY headword
-                    ORDER BY headword = ? DESC, headword LIMIT ?""",
-                (prefix, word_key(query), limit),
-            )]
-
     def search_dictionary_words(self, query: str, limit: int) -> list[tuple[str, tuple[str, ...]]]:
         prefix = word_key(query).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
         with closing(self.connect()) as db:
@@ -313,59 +241,6 @@ class VocabularyStore:
                 (prefix, word_key(query), limit),
             ).fetchall()
         return [(word, tuple(filter(None, (sources or "").split(",")))) for word, sources in rows]
-
-    def save_personal_collocation(
-        self, word: str, text: str, translation: str = "", example: str = "", source: str = "",
-        *, entry_id: int | None = None,
-    ) -> None:
-        headword = word_key(word)
-        text = " ".join(text.split())
-        normalized = word_key(text)
-        if not headword or not normalized:
-            raise ValueError("请输入英文词组。")
-        values = (normalized, text, translation.strip(), example.strip(), source.strip())
-        with closing(self.connect()) as db, db:
-            try:
-                if entry_id is None:
-                    db.execute(
-                        """INSERT INTO personal_collocations
-                           (headword, normalized, text, translation, example, source)
-                           VALUES (?, ?, ?, ?, ?, ?)""",
-                        (headword, *values),
-                    )
-                else:
-                    updated = db.execute(
-                        """UPDATE personal_collocations SET normalized=?, text=?, translation=?, example=?, source=?
-                           WHERE headword=? AND id=?""",
-                        (*values, headword, entry_id),
-                    )
-                    if not updated.rowcount:
-                        raise ValueError("这条搭配已被删除。")
-            except sqlite3.IntegrityError as error:
-                raise ValueError("这个单词下已经保存过这条搭配。") from error
-
-    def delete_personal_collocation(self, word: str, entry_id: int) -> None:
-        with closing(self.connect()) as db, db:
-            db.execute("DELETE FROM personal_collocations WHERE headword = ? AND id = ?", (word_key(word), entry_id))
-
-    def collocation_translations(self, phrases: list[str]) -> dict[str, str]:
-        if not phrases:
-            return {}
-        translations = {}
-        with closing(self.connect()) as db:
-            for offset in range(0, len(phrases), 500):
-                group = phrases[offset:offset + 500]
-                placeholders = ", ".join("?" for _ in group)
-                translations.update(db.execute(
-                    f"SELECT text, translation FROM collocation_translations WHERE text IN ({placeholders})", group,
-                ))
-        return translations
-
-    def save_collocation_translations(self, translations: dict[str, str]) -> None:
-        with closing(self.connect()) as db, db:
-            db.executemany(
-                "INSERT OR REPLACE INTO collocation_translations VALUES (?, ?)", translations.items(),
-            )
 
     def chapters(self, dictionary_id: int) -> list[str]:
         with closing(self.connect()) as db:

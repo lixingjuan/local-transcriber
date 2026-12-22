@@ -1,6 +1,5 @@
-"""Vocabulary relation map for the desktop word detail pane."""
+"""EuDic vocabulary relation map for the desktop word detail pane."""
 
-import sqlite3
 from html import escape
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QTextOption
@@ -8,9 +7,6 @@ from PySide6.QtWidgets import (
     QComboBox, QFrame, QGraphicsScene, QGraphicsView, QHBoxLayout, QLabel,
     QPushButton, QVBoxLayout, QWidget,
 )
-
-from wordnet_graph import WordNetGraph
-
 
 RELATIONS = (
     ("synonym", "同义词", "#676083", "#eeebf4", "#b8aecb"),
@@ -20,10 +16,8 @@ RELATIONS = (
     ("phrase", "词汇短语", "#4f6c82", "#eaf0f5", "#aebfd0"),
     ("family", "词族", "#287858", "#e5f4ec", "#a9cdb8"),
     ("spelling", "形近词", "#755493", "#f3ebf9", "#ccb6e0"),
-    ("collocation", "搭配", "#226b96", "#e7f2fd", "#a9cce3"),
 )
-PARTS_OF_SPEECH = {"n": "名词", "v": "动词", "a": "形容词", "s": "形容词", "r": "副词", "phrase": "搭配"}
-POS_ABBREVIATIONS = {"n": "n.", "v": "v.", "a": "adj.", "s": "adj.", "r": "adv."}
+PARTS_OF_SPEECH = {"n": "名词", "v": "动词", "a": "形容词", "s": "形容词", "r": "副词", "phrase": "短语"}
 
 
 class VocabularyComboBox(QComboBox):
@@ -68,14 +62,13 @@ class InlineGraphView(QGraphicsView):
         super().mouseReleaseEvent(event)
 
 
-class WordNetPane(QWidget):
+class WordMapPane(QWidget):
     related_word_requested = Signal(str, str)
     back_requested = Signal()
     sense_changed = Signal()
 
-    def __init__(self, dataset=None, *, show_heading=True):
+    def __init__(self, *, show_heading=True):
         super().__init__()
-        self.dataset = dataset if dataset is not None else WordNetGraph()
         self.eudic_wordmap = None
         self.word = ""
         self.sense_id = None
@@ -130,13 +123,6 @@ class WordNetPane(QWidget):
         self.view.width_changed.connect(lambda: self.resize_timer.start(0))
         layout.addWidget(self.view)
 
-        self.study_sources = QLabel()
-        self.study_sources.setObjectName("vocabSource")
-        self.study_sources.setWordWrap(True)
-        self.study_sources.setOpenExternalLinks(True)
-        self.study_sources.hide()
-        layout.addWidget(self.study_sources)
-
     def set_word(self, word: str, sense_id=None):
         self.word = word
         self.sense_id = sense_id
@@ -155,8 +141,7 @@ class WordNetPane(QWidget):
     def _follow(self, target: str):
         word = self.targets.get(target)
         if word:
-            if self.eudic_wordmap is not None:
-                word = self.eudic_wordmap.target_word(target) or word
+            word = self.eudic_wordmap.target_word(target) or word
             self.related_word_requested.emit(word, target)
 
     def _load_senses(self):
@@ -164,20 +149,13 @@ class WordNetPane(QWidget):
         senses = []
         message = "从左侧选择单词"
         if self.word:
-            message = f"WordNet 暂未收录「{self.word}」"
+            message = "尚未安装欧路联想图谱。"
             if self.eudic_wordmap is not None:
                 message = f"欧路联想图谱暂未收录「{self.word}」"
                 try:
                     senses = self.eudic_wordmap.senses(self.word)
                 except (OSError, ValueError):
                     message = "无法读取欧路图谱词库，请重新选择文件。"
-            elif not self.dataset.path.is_file():
-                message = "词汇图谱需要本地 WordNet 索引。可按项目 README 的步骤安装，单词释义仍可查看。"
-            else:
-                try:
-                    senses = self.dataset.senses(self.word)
-                except (OSError, sqlite3.Error):
-                    message = "无法读取 WordNet 索引，请重新建立图谱索引。"
         self.senses.blockSignals(True)
         self.senses.clear()
         index = 0
@@ -197,29 +175,19 @@ class WordNetPane(QWidget):
     def _draw(self):
         self.sense_changed.emit()
         self.groups = {}
-        self.study_sources.hide()
         data = self.senses.currentData()
         if data is None:
             self._draw_graph()
             return
         sense, definition, pos = data
         try:
-            graph = self.eudic_wordmap or self.dataset
-            self.groups = graph.relations(sense)
-        except (OSError, sqlite3.Error):
+            self.groups = self.eudic_wordmap.relations(sense)
+        except (OSError, ValueError, IndexError):
             self.definition.setText("无法读取此义项的词汇关系")
             self.definition.show()
         else:
             self.definition.setText(definition if self.groups else f"{definition}\n暂无可展示的词汇关系")
             self.definition.setVisible(pos != "phrase" and (not self.groups or self.senses.count() == 1))
-            sources = self.dataset.study_sources(sense) if self.eudic_wordmap is None else ()
-            if sources:
-                links = [
-                    f'<a style="color:#696b73" href="{escape(url)}">来源{i}</a>'
-                    for i, url in enumerate(sources, 1)
-                ]
-                self.study_sources.setText("雅思词谱试点 · " + " · ".join(links))
-                self.study_sources.show()
         self._draw_graph()
 
     def _draw_graph(self):
@@ -260,7 +228,7 @@ class WordNetPane(QWidget):
         caption_font = QFont(font)
         caption_font.setPointSizeF(max(10, caption_font.pointSizeF() - 1))
         part_of_speech = self.senses.currentData()[2]
-        pos = part_of_speech if self.eudic_wordmap is not None else POS_ABBREVIATIONS.get(part_of_speech, "")
+        pos = part_of_speech
         self._label(self.word, root.translated(0, -7 if pos else 0), root_font, "#ffffff")
         if pos:
             self._label(pos, root.translated(0, 12), caption_font, "#dce2ec")

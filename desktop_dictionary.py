@@ -2,30 +2,27 @@
 
 from __future__ import annotations
 
-import sqlite3
-
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QLabel, QLineEdit, QListWidget, QListWidgetItem, QSplitter, QVBoxLayout, QWidget,
 )
 
-from desktop_collocations import CollocationTranslation
 from desktop_tree import SIDEBAR_LAYOUT_MARGINS, SIDEBAR_LAYOUT_SPACING
 from desktop_vocabulary import VOCABULARY_STYLE, WordDetail
-from dictionary_search import CollocationSearchResult, WordSearchResult
+from dictionary_search import WordSearchResult
 from vocabulary_context import VocabularyContext, WordDetailRequest
 
 
 class DictionaryLookupWorkspace(QSplitter):
-    """Search all active word and collocation sources from one entry point."""
+    """Search the active primary dictionary from one entry point."""
 
     play_requested = Signal()
     SEARCH_DEBOUNCE_MS = 300
     RESULT_ROLE = Qt.ItemDataRole.UserRole
 
     def __init__(
-        self, context: VocabularyContext, *, translator: CollocationTranslation | None = None,
+        self, context: VocabularyContext,
     ):
         super().__init__(Qt.Orientation.Horizontal)
         self.context = context
@@ -63,7 +60,7 @@ class DictionaryLookupWorkspace(QSplitter):
         left.addWidget(self.results, 1)
         self.addWidget(sidebar)
 
-        self.detail = WordDetail(context, translator=translator)
+        self.detail = WordDetail(context)
         self.detail.play_requested.connect(self.play_requested)
         self.addWidget(self.detail)
         self.setStretchFactor(1, 1)
@@ -82,10 +79,8 @@ class DictionaryLookupWorkspace(QSplitter):
         if self.loaded:
             self.search.setFocus(Qt.FocusReason.OtherFocusReason)
             return
-        try:
-            self.context.store.install_samples()
-        except (OSError, sqlite3.Error) as error:
-            self.status.setText(f"无法打开本地词典：{error}")
+        if self.context.primary_library is None:
+            self.status.setText("尚未安装主要词库")
         else:
             self.loaded = True
         self.search.setFocus(Qt.FocusReason.OtherFocusReason)
@@ -127,16 +122,8 @@ class DictionaryLookupWorkspace(QSplitter):
             for result in results.words:
                 self._result_item(result.word, result, result.sources)
                 first = first or self.results.item(self.results.count() - 1)
-        if results.collocations:
-            self._heading_item("词语搭配")
-            for result in results.collocations:
-                label = result.text
-                if result.translation:
-                    label += f"\n{result.translation}"
-                self._result_item(label, result, result.sources)
-                first = first or self.results.item(self.results.count() - 1)
         self.results.blockSignals(False)
-        count = len(results.words) + len(results.collocations)
+        count = len(results.words)
         self.status.setText(f"找到 {count} 条结果" if count else "没有匹配结果；按回车可直接查询这个词")
         if first is not None:
             self.results.setCurrentItem(first)
@@ -146,7 +133,7 @@ class DictionaryLookupWorkspace(QSplitter):
         if current is None:
             return
         result = current.data(self.RESULT_ROLE)
-        if isinstance(result, (WordSearchResult, CollocationSearchResult)):
+        if isinstance(result, WordSearchResult):
             self.detail.show_request(result.detail_request())
 
     def _open_from_keyboard(self) -> None:

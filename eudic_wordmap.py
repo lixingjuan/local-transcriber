@@ -5,7 +5,7 @@ import re
 import zlib
 from pathlib import Path
 
-from wordnet_graph import word_key
+from word_utils import word_key
 
 
 _ZLIB_HEADER = re.compile(rb"\x78[\x01\x5e\x9c\xda]")
@@ -13,7 +13,7 @@ _RECORD = re.compile(rb'class="wm-data">(.*?)</script>', re.DOTALL)
 _BLOCK_SIZE = 16384
 _RELATIONS = {
     "near": "similar", "opposite": "antonym", "family": "family",
-    "spelling": "spelling", "phrases": "collocation",
+    "spelling": "spelling", "phrases": "phrase",
 }
 
 

@@ -1,0 +1,12 @@
+{
+  "id": "ecdict-basic",
+  "title": "ECDICT 基础版",
+  "source_url": "https://github.com/skywind3000/ECDICT/blob/master/ecdict.csv",
+  "source_file": "ecdict_76.csv",
+  "source_sha256": "d1ecbdf9ee2b920afb6f430ca6b6bb9f559588cf0dff86e04bd255f9390843cc",
+  "license": "MIT",
+  "schema_version": 2,
+  "entry_count": 770611,
+  "distinct_word_count": 770611,
+  "generated_file": "ecdict-basic.library.sqlite"
+}

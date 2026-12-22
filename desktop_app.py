@@ -2552,9 +2552,7 @@ class MainWindow(QMainWindow):
         self.vocabulary_workspace = VocabularyWorkspace(self.vocabulary_context)
         self.vocabulary_workspace.play_requested.connect(self.media_player.pause)
         self.vocabulary_workspace.lookup_mode_changed.connect(self._sync_workspace_width)
-        self.dictionary_workspace = DictionaryLookupWorkspace(
-            self.vocabulary_context, translator=self.vocabulary_workspace.collocation_translation,
-        )
+        self.dictionary_workspace = DictionaryLookupWorkspace(self.vocabulary_context)
         self.vocabulary_workspace.register_detail(self.dictionary_workspace.detail)
         self.dictionary_workspace.play_requested.connect(self.media_player.pause)
         self._workspace_buttons = QButtonGroup(self)
@@ -4445,7 +4443,6 @@ class MainWindow(QMainWindow):
         self.mac_translation.close()
         if self._notes_workspace is not None:
             self._notes_workspace.mac_translation.close()
-        self.vocabulary_workspace.collocation_translation.close()
         self._save_playback_position()
         self.media_player.stop()
         self._save_ui_state()

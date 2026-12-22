@@ -16,6 +16,16 @@ from PySide6.QtWidgets import (
 TAGS = set("div p span b strong i em a ul ol li table tr td th thead tbody h1 h2 h3 h4 h5 br hr img sub sup small blockquote details summary dl dt dd".split())
 MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp"}
 
+ARTICLE_FALLBACK_STYLE = """
+body { margin: 0; color: #303136; font-family: sans-serif; font-size: 15px; }
+/* The source uses these icons as disclosure buttons. The static article is
+   always expanded, so keeping them would be misleading. */
+.expandIcon { display: none !important; }
+.derivativeSent, .sameRootSent { display: block !important; }
+.nameBox .name { margin-left: 0 !important; }
+.sameRootInfo .smLine { display: none !important; }
+"""
+
 
 class ArticleHTML(HTMLParser):
     def __init__(self, assets):
@@ -40,14 +50,22 @@ class ArticleHTML(HTMLParser):
             name = (attrs.get("href") or "").removeprefix("eures://")
             if name in self.assets and name.lower().endswith(".css"):
                 css = self.assets[name].decode("utf-8-sig", errors="replace")
-                css = re.sub(r"""url\(\s*['"]?(?:eures://)?([\w./-]+)['"]?\s*\)""",
-                             lambda match: "url(" + self.image(match[1]) + ")", css)
+                css = re.sub(
+                    r"""url\(\s*['"]?(?:eures://)?([\w./-]+)['"]?\s*\)""",
+                    lambda match: "url(" + self.image(match[1]) + ")",
+                    css,
+                )
                 self.styles.append(css.replace("<", r"\3c "))
         if self.skip or tag not in TAGS:
             return
         safe = {k: v for k, v in attrs.items() if k in {"class", "id", "alt", "colspan", "rowspan", "style"} and v}
         if tag == "img":
+            classes = set(attrs.get("class", "").split())
+            if "expandIcon" in classes:
+                return
             safe["src"] = self.image((attrs.get("src") or "").removeprefix("eures://"))
+            size = 9 if "smLineIcon" in classes else 13
+            safe["width"] = safe["height"] = str(size)
         self.parts.append("<" + tag + "".join(f' {k}="{escape(v, quote=True)}"' for k, v in safe.items()) + ">")
 
     def handle_endtag(self, tag):
@@ -66,10 +84,8 @@ def article_document(content, assets):
     parser.feed(content)
     parser.close()
     return (f"""<!doctype html><html><head><meta charset="utf-8">
-            <style>body{{margin:0;font:15px sans-serif;color:#303136;overflow-wrap:anywhere}}
-            {''.join(parser.styles)}
-            .derivativeSent,.sameRootSent{{display:block!important;max-height:none!important;height:auto!important;overflow:visible!important}}
-            </style></head><body>""" + "".join(parser.parts) + "</body></html>")
+            <style>{''.join(parser.styles)}\n{ARTICLE_FALLBACK_STYLE}</style></head><body>"""
+            + "".join(parser.parts) + "</body></html>")
 
 
 class ExpandingArticleView(QTextBrowser):

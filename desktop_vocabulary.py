@@ -2,7 +2,6 @@
 
 from pathlib import Path
 import csv
-from hashlib import sha256
 import sqlite3
 from sys import platform
 from urllib.parse import quote
@@ -16,16 +15,13 @@ from PySide6.QtWidgets import (
     QSplitter, QToolTip, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
-from desktop_collocations import CollocationPane, CollocationTranslation
 from desktop_tree import SIDEBAR_LAYOUT_MARGINS, SIDEBAR_LAYOUT_SPACING, SidebarTree
-from desktop_wordnet import VocabularyComboBox, WordNetPane
+from desktop_wordmap import VocabularyComboBox, WordMapPane
 from dictionary_article import DictionaryArticle
 from eudic_etymology import EtymologyDictionary
 from eudic_wordmap import EudicWordMap
-from oxford_collocations import OxfordCollocationProvider, import_oxford_mdx
 from vocabulary_context import VocabularyContext, WordDetailRequest
 from vocabulary_store import DATA, Textbook, VocabularyStore, local_recordings, pronunciation_credit
-from wordnet_graph import word_key
 
 
 def open_eudic(word, parent, on_failure):
@@ -60,14 +56,6 @@ VOCABULARY_STYLE = """
     QLabel#vocabMeaning { color: #303136; font-size: 14px; }
     QLabel#vocabSecondary, QLabel#vocabStatus { color: #666871; font-size: 12px; }
     QLabel#vocabSource { color: #8a8c94; font-size: 9px; }
-    QFrame#vocabCollocationRow { background: transparent; border-bottom: 1px solid #ececef; }
-    QFrame#vocabCollocationFocused {
-        background: #edf5ff; border: 1px solid #c9def6; border-radius: 8px;
-    }
-    QLabel#vocabCollocationExpression { color: #27282c; font-size: 14px; font-weight: 600; }
-    QLabel#vocabCollocationTranslation { color: #46484f; font-size: 13px; }
-    QLabel#vocabCollocationMeta, QLabel#vocabCollocationSource { color: #7a7c84; font-size: 10px; }
-    QLabel#vocabCollocationExample { color: #555860; font-size: 12px; font-style: italic; }
     QComboBox#vocabPicker, QLineEdit#vocabSearch, QComboBox#vocabSensePicker {
         background: #ffffff; color: #303136; border: 1px solid #e5e5e8;
         border-radius: 8px; padding: 6px 9px;
@@ -96,11 +84,6 @@ VOCABULARY_STYLE = """
         border-radius: 8px; padding: 5px 10px;
     }
     QPushButton#vocabSmallAction { background: transparent; border-color: transparent; padding: 4px 7px; }
-    QPushButton#vocabCollocationGroupToggle {
-        background: transparent; border: none; color: #3b4652; text-align: left;
-        font-size: 13px; font-weight: 600; padding: 7px 2px;
-    }
-    QPushButton#vocabCollocationGroupToggle:hover { background: #f5f6f7; border-radius: 6px; }
     QPushButton#vocabAccent:hover, QPushButton#vocabSmallAction:hover,
     QPushButton#vocabSideAction:hover { background: #f2f2f4; border-color: #dcdce1; }
     QPushButton#vocabAccent:focus, QPushButton#vocabSmallAction:focus,
@@ -158,19 +141,13 @@ class ExtensionImport(QRunnable):
 
     def run(self):
         try:
-            if self.path.suffix.casefold() == ".mdx":
-                identifier = sha256(str(self.path.resolve()).encode()).hexdigest()
-                target = self.directory / f"{identifier}.collocations.sqlite"
-                import_oxford_mdx(self.path, target, self.title)
-                result = OxfordCollocationProvider(target)
+            graph = EudicWordMap(self.path)
+            try:
+                graph.word_count()
+            except ValueError:
+                result = EtymologyDictionary.import_file(self.path, self.directory, self.title)
             else:
-                graph = EudicWordMap(self.path)
-                try:
-                    graph.word_count()
-                except ValueError:
-                    result = EtymologyDictionary.import_file(self.path, self.directory, self.title)
-                else:
-                    result = graph
+                result = graph
         except (ValueError, OSError, sqlite3.Error) as error:
             self.signals.finished.emit(None, str(error))
         else:
@@ -311,11 +288,10 @@ class ExtensionDisplayDialog(QDialog):
 class WordDetail(QScrollArea):
     play_requested = Signal()
 
-    def __init__(self, context: VocabularyContext, *, translator: CollocationTranslation | None = None):
+    def __init__(self, context: VocabularyContext):
         super().__init__()
         self.context = context
         self.store = context.store
-        self.wordnet_fallback = False
         self.setObjectName("vocabDetail")
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setWidgetResizable(True)
@@ -416,30 +392,14 @@ class WordDetail(QScrollArea):
         self.extensions = {}
         self.hidden_extensions = set()
         self.current_word = ""
-        self.word_map = WordNetPane(show_heading=False)
-        self.collocations = CollocationPane(context.collocations, translator=translator)
-        self.word_map.sense_changed.connect(self._show_wordnet_definition)
+        self.word_map = WordMapPane(show_heading=False)
         self.graph_toggle = self._dictionary_toggle("联想图谱", self.word_map)
         dictionary_layout.addWidget(self.graph_toggle)
         dictionary_layout.addWidget(self.word_map)
-        self.collocation_toggle = self._dictionary_toggle("搭配与例句", self.collocations)
-        collocation_header = QHBoxLayout()
-        collocation_header.addWidget(self.collocation_toggle, 1)
-        self.add_collocation_button = QPushButton("添加搭配")
-        self.add_collocation_button.setObjectName("vocabSmallAction")
-        self.add_collocation_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self.add_collocation_button.clicked.connect(lambda: self.collocations.edit_personal())
-        collocation_header.addWidget(self.add_collocation_button)
-        dictionary_layout.addLayout(collocation_header)
-        dictionary_layout.addWidget(self.collocations)
         right.addWidget(self.dictionary_sections)
         right.addStretch()
         self.sources = QLabel(
             '<a style="color:#8a8c94;text-decoration:none" href="https://github.com/skywind3000/ECDICT">ECDICT</a>'
-            ' · <a style="color:#8a8c94;text-decoration:none" href="https://kaikki.org/dictionary/English/">Wiktionary（Kaikki JSONL）</a>'
-            ' · <a style="color:#8a8c94;text-decoration:none" href="https://github.com/globalwordnet/english-wordnet">Open English WordNet</a>'
-            ' · <a style="color:#8a8c94;text-decoration:none" href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>'
-            ' · <a style="color:#8a8c94;text-decoration:none" href="https://github.com/bond-lab/cow">中文：汉语开放词网</a>'
         )
         self.sources.setObjectName("vocabSource")
         self.sources.setWordWrap(True)
@@ -462,7 +422,7 @@ class WordDetail(QScrollArea):
         self.status.setVisible(bool(message))
 
     def _open_eudic(self):
-        open_eudic(self.collocations.word, self, self._set_status)
+        open_eudic(self.current_word, self, self._set_status)
 
     def _dictionary_toggle(self, title, body):
         toggle = DictionarySectionToggle(title)
@@ -519,11 +479,6 @@ class WordDetail(QScrollArea):
             self._refresh_extension(*extension)
         self._update_graph_visibility(self.current_word)
 
-    def _show_wordnet_definition(self):
-        if self.wordnet_fallback:
-            sense = self.word_map.senses.currentData()
-            self.meaning.setText(sense[1] if sense and sense[1] else "暂无释义")
-
     def _update_graph_visibility(self, word):
         graph = self.word_map.eudic_wordmap
         if graph is not None:
@@ -545,7 +500,6 @@ class WordDetail(QScrollArea):
         word = request.word
         source = request.source
         self.stop_playback()
-        self.wordnet_fallback = False
         self.recordings.clear()
         self.current_word = word
         for extension in self.extensions.values():
@@ -554,7 +508,6 @@ class WordDetail(QScrollArea):
         self.dictionary_button.setVisible(bool(word) and platform == "darwin")
         self.definition_card.setVisible(bool(word))
         self.set_graph_word(word, request.sense_id)
-        self.collocations.set_word(word, focused_collocation=request.focused_collocation)
         self.dictionary_sections.setVisible(bool(word))
         self.verticalScrollBar().setValue(0)
         self.accent_indices.clear()
@@ -581,7 +534,6 @@ class WordDetail(QScrollArea):
                            else book.by_word.get(word.casefold(), []))
                 entries = [(item.get("phonetic", ""), item.get("gloss", "")) for item in matches]
                 recordings = local_recordings(word)
-                supplements = self.store.sample_definitions(word)
             elif source is not None:
                 regional = self.store.regional_ipa(source, word)
                 entries, recordings = self.store.details(source, word, chapter=request.chapter)
@@ -598,15 +550,6 @@ class WordDetail(QScrollArea):
             return
         self.phonetic.setText("   ".join(dict.fromkeys(ipa for ipa, _ in entries if ipa)))
         self.meaning.setText("\n\n".join(dict.fromkeys(meaning for _, meaning in entries)))
-        if isinstance(source, Textbook):
-            sections = [self.meaning.text()] if self.meaning.text() else []
-            sections.extend("\n".join(filter(None, (source, ipa, gloss)))
-                            for source, ipa, gloss in supplements)
-            self.meaning.setText("\n\n".join(sections))
-        self.wordnet_fallback = request.is_lookup and not self.meaning.text()
-        if self.wordnet_fallback:
-            self.word_map.ensure_senses()
-        self._show_wordnet_definition()
         for url, filename, accent, note in recordings:
             self.recordings.addItem(" · ".join(filter(None, (accent, note))), (url, filename))
             self.recordings.setItemData(self.recordings.count() - 1, accent, Qt.ItemDataRole.UserRole + 1)
@@ -627,7 +570,10 @@ class WordDetail(QScrollArea):
         self.credit.setEnabled(bool(recordings))
         self.credit.setVisible(bool(recordings))
         self.recordings.setEnabled(bool(recordings))
-        self._set_status("")
+        if self.context.primary_library is not None and not entries:
+            self._set_status(f"{self.context.primary_library.title}暂未收录「{word}」")
+        else:
+            self._set_status("")
         if request.autoplay:
             self.pending_accents = ["英音", "美音"]
             self._next_accent()
@@ -749,7 +695,7 @@ class WordDetail(QScrollArea):
 
 
 class WordDetailDialog(QDialog):
-    def __init__(self, context: VocabularyContext, parent: QWidget, *, translator: CollocationTranslation | None = None):
+    def __init__(self, context: VocabularyContext, parent: QWidget):
         super().__init__(parent)
         self.setObjectName("vocabWordDialog")
         self.setStyleSheet(VOCABULARY_STYLE)
@@ -757,7 +703,7 @@ class WordDetailDialog(QDialog):
         self.setMinimumSize(380, 300)
         self.resize(630, 600)
         self.context = context
-        self.detail = WordDetail(context, translator=translator)
+        self.detail = WordDetail(context)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 3, 3)
         layout.setSpacing(0)
@@ -826,13 +772,13 @@ class VocabularyWorkspace(QSplitter):
         left = QVBoxLayout(sidebar)
         left.setContentsMargins(*SIDEBAR_LAYOUT_MARGINS)
         left.setSpacing(SIDEBAR_LAYOUT_SPACING)
-        textbooks_heading = QLabel("单词课本")
+        textbooks_heading = QLabel("词库")
         textbooks_heading.setObjectName("vocabSectionHeading")
         left.addWidget(textbooks_heading)
         self.textbooks = VocabularyComboBox()
         self.textbooks.setObjectName("vocabPicker")
-        self.textbooks.setAccessibleName("单词课本")
-        self.textbooks.setPlaceholderText("选择课本")
+        self.textbooks.setAccessibleName("词库")
+        self.textbooks.setPlaceholderText("选择词库")
         self.textbooks.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         left.addWidget(self.textbooks)
         self.external_lookup = QCheckBox("用 EuDic 2 查词")
@@ -848,10 +794,6 @@ class VocabularyWorkspace(QSplitter):
         self.lookup_status.setWordWrap(True)
         self.lookup_status.hide()
         left.addWidget(self.lookup_status)
-        self.collocation_coverage = QLabel()
-        self.collocation_coverage.setObjectName("vocabSecondary")
-        self.collocation_coverage.hide()
-        left.addWidget(self.collocation_coverage)
         self.search = QLineEdit()
         self.search.setObjectName("vocabSearch")
         self.search.setPlaceholderText("按单词开头筛选")
@@ -887,24 +829,20 @@ class VocabularyWorkspace(QSplitter):
         left.addWidget(self.import_button)
         self.addWidget(sidebar)
 
-        self.collocation_translation = CollocationTranslation(self.store, self)
-        self.detail = WordDetail(context, translator=self.collocation_translation)
+        self.detail = WordDetail(context)
         self.extension_directory = self.store.path.parent / (self.store.path.name + ".dictionaries")
         self.extension_settings = self.settings if self.settings is not None else QSettings(
             str(self.extension_directory.with_suffix(".extensions.ini")), QSettings.Format.IniFormat
         )
         self.extension_order = self.extension_settings.value("vocabulary/extensionOrder", [], type=list)
         self.hidden_extensions = self.extension_settings.value("vocabulary/hiddenExtensions", [], type=list)
-        self.context.dictionaries.set_hidden(set(self.hidden_extensions))
-        self.context.dictionaries.changed.connect(self._dictionaries_changed)
         self.extension_import = None
         self._attach_extension_menu(self.detail)
         for cache in sorted(self.extension_directory.glob("*.sqlite")):
-            if cache.name.endswith(".collocations.sqlite"):
+            if cache.name.endswith(".library.sqlite"):
                 continue
             self.detail.add_extension(EtymologyDictionary(cache))
         self.detail.play_requested.connect(self.play_requested)
-        self.detail.collocations.personal_changed.connect(self._refresh_current_coverage)
         self.detail.word_map.related_word_requested.connect(self._open_related_word)
         self.addWidget(self.detail)
         self.detail.setHidden(self.uses_external_lookup())
@@ -970,7 +908,6 @@ class VocabularyWorkspace(QSplitter):
         detail.graph_toggle.setText(self.graph_title)
         detail.graph_toggle.setAccessibleName(self.graph_title)
         detail.set_extension_display(self.extension_order, self.hidden_extensions)
-        detail.collocations.personal_changed.connect(self._refresh_current_coverage)
         detail.play_requested.connect(self.detail.stop_playback)
         self.detail.play_requested.connect(detail.stop_playback)
 
@@ -988,22 +925,14 @@ class VocabularyWorkspace(QSplitter):
         if self.detail.word_map.eudic_wordmap is not None:
             titles[WORDMAP_EXTENSION] = self.graph_title
         titles.update((book.path.name, book.title) for book, _, _ in self.detail.extensions.values())
-        titles.update((item.id, item.title) for item in self.context.dictionaries.descriptors())
         # Retain saved positions and append newly discovered dictionaries.
         order = dict.fromkeys([*self.extension_order, *titles])
         return [(key, titles[key]) for key in order if key in titles]
 
     def _apply_extension_display(self):
         order = [key for key, _ in self._extension_rows()]
-        self.context.dictionaries.set_hidden(set(self.hidden_extensions))
         for detail in self._details():
             detail.set_extension_display(order, self.hidden_extensions)
-
-    def _dictionaries_changed(self):
-        self._apply_extension_display()
-        for detail in self._details():
-            detail.collocations.refresh()
-        self._refresh_current_coverage()
 
     def _manage_extensions(self, parent):
         dialog = ExtensionDisplayDialog(self._extension_rows(), self.hidden_extensions, parent)
@@ -1020,7 +949,7 @@ class VocabularyWorkspace(QSplitter):
         if self.extension_import is not None:
             return
         path, _ = QFileDialog.getOpenFileName(
-            self, "导入扩充词典", "", "扩充词典 (*.eudic *.mdx)"
+            self, "导入扩充词典", "", "欧路词典 (*.eudic)"
         )
         if not path:
             return
@@ -1053,10 +982,6 @@ class VocabularyWorkspace(QSplitter):
                 self.settings.setValue("vocabulary/wordmapPath", str(result.path))
                 self.settings.setValue("vocabulary/wordmapTitle", title)
             self._set_wordmap(result)
-        elif isinstance(result, OxfordCollocationProvider):
-            self.context.dictionaries.register(result)
-            count = int(result.metadata.get("collocation_count", "0"))
-            self.detail._set_status(f"已导入 {count:,} 条搭配：{result.title}")
         else:
             for detail in self._details():
                 detail.add_extension(result)
@@ -1124,8 +1049,8 @@ class VocabularyWorkspace(QSplitter):
         if self.loaded:
             return
         try:
-            self.book = Textbook(DATA / "ielts-zhenjing.json")
-            self.store.install_samples()
+            if not any(library.id == "ielts-zhenjing" for library in self.context.libraries):
+                self.book = Textbook(DATA / "ielts-zhenjing.json")
             self._refresh_textbooks()
         except (OSError, sqlite3.Error) as error:
             self.detail._set_status(f"无法打开课本：{error}")
@@ -1135,9 +1060,23 @@ class VocabularyWorkspace(QSplitter):
     def _refresh_textbooks(self, selected_id=None):
         textbooks = self.store.dictionaries()
         word_counts = self.store.dictionary_word_counts()
-        textbooks = [row for row in textbooks if row[1] not in {"ECDICT 精选", "Wiktionary 精选"}]
+        textbooks = [
+            row for row in textbooks
+            if row[1] not in {"ECDICT 精选", "Wiktionary 精选", "雅思词汇真经-刘洪波"}
+        ]
         self.textbooks.blockSignals(True)
         self.textbooks.clear()
+        libraries = sorted(
+            self.context.libraries,
+            key=lambda library: (library is not self.context.primary_library, library.title.casefold()),
+        )
+        for library in libraries:
+            count = int(library.metadata.get("distinct_word_count", "0"))
+            self.textbooks.addItem(f"{library.title}（{count:,} 词）", f"library:{library.id}")
+            if library is self.context.primary_library:
+                self.textbooks.setItemData(
+                    self.textbooks.count() - 1, "主要词库", Qt.ItemDataRole.ToolTipRole,
+                )
         if self.book is not None:
             self.textbooks.addItem(f"《{self.book.title}》（{len(self.book.by_word):,} 词）", self.book.id)
         for dictionary_id, name, _ in textbooks:
@@ -1154,13 +1093,25 @@ class VocabularyWorkspace(QSplitter):
             return self.book
         return None
 
+    def _selected_library(self):
+        selected = self.textbooks.currentData()
+        return next(
+            (library for library in self.context.libraries if selected == f"library:{library.id}"),
+            None,
+        )
+
     def _refresh_chapters(self):
         dictionary_id = self.textbooks.currentData()
-        self._refresh_collocation_coverage(dictionary_id)
         chapters = {}
         error = None
         book = self._selected_book()
-        if book:
+        library = self._selected_library()
+        if library is not None:
+            try:
+                chapters = library.chapter_words()
+            except (OSError, sqlite3.Error) as read_error:
+                error = read_error
+        elif book:
             chapters = {title: [entry["term"] for entry in entries]
                         for title, entries in book.by_chapter.items()}
         elif dictionary_id is not None:
@@ -1168,7 +1119,7 @@ class VocabularyWorkspace(QSplitter):
                 chapters = self.store.chapter_words(dictionary_id)
             except (OSError, sqlite3.Error) as read_error:
                 error = read_error
-        order = "textbook" if book else "alphabetical"
+        order = "textbook" if book or (library is not None and library.has_chapters) else "alphabetical"
         if self.settings is not None:
             order = self.settings.value(self._chapter_order_key(), order)
         self.chapter_order.blockSignals(True)
@@ -1197,29 +1148,6 @@ class VocabularyWorkspace(QSplitter):
         self._reset_words()
         if error is not None:
             self.detail._set_status(f"无法读取章节：{error}")
-
-    def _refresh_collocation_coverage(self, dictionary_id):
-        self.collocation_coverage.hide()
-        if dictionary_id is None:
-            return
-        try:
-            book = self._selected_book()
-            source_words = book.by_word if book else self.store.distinct_words(dictionary_id)
-            words = {word_key(word) for word in source_words}
-        except (OSError, sqlite3.Error):
-            return
-        headwords = self.context.collocations.headwords()
-        if headwords is None:
-            return
-        words.discard("")
-        if words:
-            matched = len(words & headwords)
-            self.collocation_coverage.setText(f"搭配覆盖 {matched:,}/{len(words):,}（{matched / len(words):.0%}）")
-            self.collocation_coverage.setToolTip("课本不同词头中至少匹配到一条搭配的比例")
-            self.collocation_coverage.show()
-
-    def _refresh_current_coverage(self):
-        self._refresh_collocation_coverage(self.textbooks.currentData())
 
     def _chapter_order_key(self):
         return f"vocabulary/chapterOrder/{self.textbooks.currentData()}"
@@ -1333,9 +1261,15 @@ class VocabularyWorkspace(QSplitter):
         self._loading_words = True
         signals_were_blocked = self.words.blockSignals(True)
         try:
-            words = self.store.words(
-                dictionary_id, self.search.text().strip(), last.text() if last else "", self.BATCH_SIZE + 1,
-            )
+            library = self._selected_library()
+            if library is not None:
+                words = library.words(
+                    self.search.text().strip(), last.text() if last else "", self.BATCH_SIZE + 1,
+                )
+            else:
+                words = self.store.words(
+                    dictionary_id, self.search.text().strip(), last.text() if last else "", self.BATCH_SIZE + 1,
+                )
             self._has_next_words = len(words) > self.BATCH_SIZE
             self.words.addItems(words[:self.BATCH_SIZE])
             overflow = self.words.count() - self.MAX_LOADED_WORDS
@@ -1365,9 +1299,15 @@ class VocabularyWorkspace(QSplitter):
         self._loading_words = True
         signals_were_blocked = self.words.blockSignals(True)
         try:
-            words = self.store.words_before(
-                dictionary_id, self.search.text().strip(), first.text(), self.BATCH_SIZE + 1,
-            )
+            library = self._selected_library()
+            if library is not None:
+                words = library.words_before(
+                    self.search.text().strip(), first.text(), self.BATCH_SIZE + 1,
+                )
+            else:
+                words = self.store.words_before(
+                    dictionary_id, self.search.text().strip(), first.text(), self.BATCH_SIZE + 1,
+                )
             self._has_previous_words = len(words) > self.BATCH_SIZE
             self.words.insertItems(0, words[-self.BATCH_SIZE:])
             overflow = self.words.count() - self.MAX_LOADED_WORDS
@@ -1419,12 +1359,13 @@ class VocabularyWorkspace(QSplitter):
     def _show_word(self, word: str):
         if self.uses_external_lookup():
             return
+        if self.context.primary_library is not None:
+            self.detail.show_request(WordDetailRequest(word=word, autoplay=True))
+            return
         sense_id = None
         book = self._selected_book()
         chapter = self._selected_chapter()
         if book:
-            if self.detail.word_map.eudic_wordmap is None:
-                sense_id = self.detail.word_map.dataset.study_sense(word)
             item = self.chapter_tree.currentItem()
             entry = None
             if word and chapter is not None and item is not None:
@@ -1448,21 +1389,16 @@ class VocabularyWorkspace(QSplitter):
     def _open_related_word(self, word: str, sense_id: str):
         self.detail.stop_playback()
         if self.word_dialog is None:
-            self.word_dialog = WordDetailDialog(self.context, self, translator=self.collocation_translation)
+            self.word_dialog = WordDetailDialog(self.context, self)
             self._attach_extension_menu(self.word_dialog.detail)
             for book, _, _ in self.detail.extensions.values():
                 self.word_dialog.detail.add_extension(book)
-            self.word_dialog.detail.word_map.dataset = self.detail.word_map.dataset
             if self.detail.word_map.eudic_wordmap is not None:
                 self._set_wordmap(self.detail.word_map.eudic_wordmap)
             self._apply_extension_display()
             self.word_dialog.detail.play_requested.connect(self.play_requested)
             self.word_dialog.detail.play_requested.connect(self.detail.stop_playback)
             self.detail.play_requested.connect(self.word_dialog.detail.stop_playback)
-            dialog_collocations = self.word_dialog.detail.collocations
-            dialog_collocations.personal_changed.connect(self._refresh_current_coverage)
-            dialog_collocations.personal_changed.connect(self.detail.collocations.refresh)
-            self.detail.collocations.personal_changed.connect(dialog_collocations.refresh)
         self.word_dialog.open_word(word, sense_id, self._selected_book() or self.textbooks.currentData(), self._selected_chapter())
 
     def stop_playback(self):

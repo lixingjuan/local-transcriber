@@ -1,13 +1,12 @@
-"""Unified local search for dictionary headwords and collocations."""
+"""Search and render entries from the active primary dictionary."""
 
 from __future__ import annotations
 
-import sqlite3
 from dataclasses import dataclass
 
-from collocation_service import CollocationService
-from vocabulary_store import DATA, Textbook, VocabularyStore
-from wordnet_graph import WordNetGraph, word_key
+from dictionary_library import DictionaryLibrary, DictionaryLibraryEntry
+from vocabulary_store import VocabularyStore
+from word_utils import word_key
 
 
 @dataclass(frozen=True)
@@ -21,106 +20,63 @@ class WordSearchResult:
 
 
 @dataclass(frozen=True)
-class CollocationSearchResult:
-    text: str
-    translation: str
-    primary_headword: str
-    sources: tuple[str, ...]
-
-    def detail_request(self):
-        from vocabulary_context import WordDetailRequest
-        return WordDetailRequest(
-            word=self.primary_headword,
-            focused_collocation=self.text,
-        )
-
-
-@dataclass(frozen=True)
 class DictionarySearchResults:
     words: tuple[WordSearchResult, ...]
-    collocations: tuple[CollocationSearchResult, ...]
 
 
 class DictionarySearchService:
     def __init__(
-        self, store: VocabularyStore, collocations: CollocationService,
-        *, wordnet: WordNetGraph | None = None, textbooks: tuple[Textbook, ...] | None = None,
+        self, store: VocabularyStore, *, primary_library: DictionaryLibrary | None = None,
     ):
         self.store = store
-        self.collocations = collocations
-        self.wordnet = wordnet if wordnet is not None else WordNetGraph()
-        self.textbooks = textbooks if textbooks is not None else (
-            Textbook(DATA / "ielts-zhenjing.json"),
-        )
+        self.primary_library = primary_library
 
     @staticmethod
-    def _add_word(results, word, sources):
-        key = word_key(word)
-        if not key:
-            return
-        current = results.get(key)
-        if current is None:
-            results[key] = [word, list(sources)]
-            return
-        current[1].extend(source for source in sources if source not in current[1])
+    def _library_meaning(entry: DictionaryLibraryEntry) -> str:
+        sections = []
+        translation = entry.translation.replace(r"\n", "\n").strip()
+        definition = entry.definition.replace(r"\n", "\n").strip()
+        if translation:
+            sections.append(translation)
+        if definition:
+            sections.append(definition)
+        labels = []
+        if entry.pos:
+            labels.append(f"词性分布：{entry.pos}")
+        if entry.collins:
+            labels.append(f"柯林斯：{entry.collins} 星")
+        if entry.oxford:
+            labels.append("牛津核心词")
+        if entry.tag:
+            labels.append(f"标签：{entry.tag}")
+        if entry.bnc:
+            labels.append(f"BNC 词频：{entry.bnc:,}")
+        if entry.frq:
+            labels.append(f"当代词频：{entry.frq:,}")
+        if entry.exchange:
+            labels.append(f"词形：{entry.exchange}")
+        if labels:
+            sections.append("\n".join(labels))
+        return "\n\n".join(sections)
 
     def word_details(self, word: str):
-        """Merge definitions from imported dictionaries and bundled word lists."""
-        entries, recordings = self.store.global_details(word)
-        combined = list(entries)
-        key = word_key(word)
-        for book in self.textbooks:
-            for entry in book.by_word.get(key, ()):
-                row = (
-                    book.title,
-                    str(entry.get("phonetic", "")),
-                    str(entry.get("gloss", "")),
-                )
-                if row not in combined:
-                    combined.append(row)
-        return combined, recordings
+        """Return details from the selected primary library only."""
+        if self.primary_library is not None:
+            entries = self.primary_library.lookup(word)
+            return [
+                (self.primary_library.title, entry.phonetic, self._library_meaning(entry))
+                for entry in entries
+            ], []
+        return [], []
 
     def search(self, query: str, limit: int = 50) -> DictionarySearchResults:
         key = word_key(query)
         if not key or limit <= 0:
-            return DictionarySearchResults((), ())
+            return DictionarySearchResults(())
 
-        words = {}
-        for book in self.textbooks:
-            for lookup, entries in book.by_word.items():
-                if lookup.startswith(key):
-                    self._add_word(words, entries[0]["term"], (book.title,))
-        try:
-            stored_words = self.store.search_dictionary_words(key, limit)
-        except (OSError, ValueError, sqlite3.Error):
-            stored_words = []
-        for word, sources in stored_words:
-            self._add_word(words, word, sources)
-        try:
-            wordnet_words = self.wordnet.search_words(key, limit)
-        except (OSError, ValueError, sqlite3.Error):
-            wordnet_words = []
-        for word in wordnet_words:
-            self._add_word(words, word, ("Open English WordNet",))
-        for headword in self.collocations.search_headwords(key, limit):
-            self._add_word(words, headword.word, (headword.source_title,))
-
-        word_results = [WordSearchResult(word, tuple(sources)) for word, sources in words.values()]
-        word_results.sort(key=lambda result: (
-            word_key(result.word) != key, len(result.word), result.word.casefold(),
-        ))
-
-        collocation_results = []
-        for item in self.collocations.search(key, limit):
-            if not item.primary_headword:
-                continue
-            sources = item.source_titles or ((item.source_title,) if item.source_title else ())
-            collocation_results.append(CollocationSearchResult(
-                item.text, item.translation, item.primary_headword, sources,
+        if self.primary_library is not None:
+            words = self.primary_library.search(key, limit)
+            return DictionarySearchResults(tuple(
+                WordSearchResult(word, (self.primary_library.title,)) for word in words
             ))
-        collocation_results.sort(key=lambda result: (
-            word_key(result.text) != key, len(result.text), result.text.casefold(),
-        ))
-        return DictionarySearchResults(
-            tuple(word_results[:limit]), tuple(collocation_results[:limit]),
-        )
+        return DictionarySearchResults(())

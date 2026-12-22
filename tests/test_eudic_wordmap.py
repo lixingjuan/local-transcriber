@@ -29,8 +29,8 @@ class EudicWordMapTests(unittest.TestCase):
             senses = graph.senses("Personality")
             self.assertEqual([sense[2] for sense in senses], ["性格", "名人"])
             relations = graph.relations(senses[0][0])
-            self.assertEqual(set(relations), {"similar", "family", "collocation"})
-            phrase, target, meaning = relations["collocation"][0]
+            self.assertEqual(set(relations), {"similar", "family", "phrase"})
+            phrase, target, meaning = relations["phrase"][0]
             self.assertEqual((phrase, graph.target_word(target), meaning),
                              ("strong personality", "strong personality", "强烈的个性"))
             self.assertEqual(graph.senses("absent"), [])
