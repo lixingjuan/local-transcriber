@@ -57,6 +57,19 @@ class DictionaryLookupWorkspaceTests(unittest.TestCase):
 
         self.assertEqual(self.workspace.detail.current_request, WordDetailRequest(word="unindexed"))
 
+    def test_typing_debounces_search_but_return_searches_immediately(self):
+        self.context.search.search.return_value = DictionarySearchResults((), ())
+
+        self.workspace.search.setText("str")
+
+        self.assertTrue(self.workspace.search_timer.isActive())
+        self.context.search.search.assert_not_called()
+
+        self.workspace.search.returnPressed.emit()
+
+        self.assertFalse(self.workspace.search_timer.isActive())
+        self.context.search.search.assert_called_once_with("str")
+
     def test_global_detail_displays_imported_definition(self):
         with closing(self.store.connect()) as db, db:
             dictionary = db.execute(

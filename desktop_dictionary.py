@@ -21,7 +21,7 @@ class DictionaryLookupWorkspace(QSplitter):
     """Search all active word and collocation sources from one entry point."""
 
     play_requested = Signal()
-    SEARCH_DEBOUNCE_MS = 160
+    SEARCH_DEBOUNCE_MS = 300
     RESULT_ROLE = Qt.ItemDataRole.UserRole
 
     def __init__(
