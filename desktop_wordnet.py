@@ -142,10 +142,13 @@ class WordNetPane(QWidget):
         self.sense_id = sense_id
         self.dirty = True
         if self.isVisible():
-            self._load_senses()
+            self.ensure_senses()
 
     def showEvent(self, event):
         super().showEvent(event)
+        self.ensure_senses()
+
+    def ensure_senses(self):
         if self.dirty:
             self._load_senses()
 

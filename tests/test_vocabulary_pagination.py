@@ -4,15 +4,15 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QSettings, Qt
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QSettings, Qt, QTimer
+from PySide6.QtWidgets import QApplication, QDialogButtonBox, QFrame
 from PySide6.QtTest import QTest
 
-from desktop_vocabulary import VocabularyWorkspace, WordDetail
+from desktop_vocabulary import ExtensionDisplayDialog, VocabularyWorkspace, WordDetail
 from vocabulary_store import VocabularyStore
 
 
@@ -38,6 +38,67 @@ class VocabularyPaginationTests(unittest.TestCase):
     def test_store_returns_previous_page_in_display_order(self):
         words = self.store.words_before(self.dictionary_id, "", "word-0610", 3)
         self.assertEqual(words, ["word-0607", "word-0608", "word-0609"])
+
+    def test_extension_display_preferences_apply_to_both_views_and_persist(self):
+        root = Path(self.temporary_directory.name)
+        directory = root / "vocabulary.sqlite3.dictionaries"
+        directory.mkdir()
+        books = {}
+        for name in ("a.sqlite", "b.sqlite"):
+            path = directory / name
+            path.touch()
+            books[path] = Mock(path=path, title=name, lookup=Mock(return_value="<p>释义</p>"))
+
+        def article(_book):
+            widget = QFrame()
+            widget.set_content = Mock()
+            return widget
+
+        def assert_display(detail):
+            _, first, first_body = detail.extensions[directory / "a.sqlite"]
+            _, second, second_body = detail.extensions[directory / "b.sqlite"]
+            layout = detail.dictionary_sections.layout()
+            self.assertLess(layout.indexOf(second), layout.indexOf(first))
+            self.assertEqual(layout.indexOf(second_body), layout.indexOf(second) + 1)
+            self.assertTrue(first.isHidden())
+            self.assertTrue(first_body.isHidden())
+            self.assertFalse(second.isHidden())
+            self.assertFalse(second_body.isHidden())
+
+        settings_path = str(root / "settings.ini")
+        with (
+            patch("desktop_vocabulary.EtymologyDictionary", side_effect=books.__getitem__),
+            patch("desktop_vocabulary.DictionaryArticle", side_effect=article),
+            patch.object(WordDetail, "_next_accent"),
+        ):
+            settings = QSettings(settings_path, QSettings.Format.IniFormat)
+            workspace = VocabularyWorkspace(self.store, settings=settings)
+            self.addCleanup(workspace.close)
+            workspace._refresh_textbooks()
+            workspace._open_related_word("word-0001", None)
+
+            def save():
+                dialog = self.app.activeModalWidget()
+                if isinstance(dialog, ExtensionDisplayDialog):
+                    for row in range(dialog.items.count()):
+                        if dialog.items.item(row).text() == "b.sqlite":
+                            dialog.items.setCurrentRow(row)
+                            dialog.up.click()
+                            dialog.items.item(row).setCheckState(Qt.CheckState.Unchecked)
+                            break
+                    dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Save).click()
+
+            QTimer.singleShot(0, save)
+            workspace.detail.extension_button.menu().actions()[0].trigger()
+            assert_display(workspace.detail)
+            assert_display(workspace.word_dialog.detail)
+            settings.sync()
+            reopened = VocabularyWorkspace(
+                self.store, settings=QSettings(settings_path, QSettings.Format.IniFormat)
+            )
+            self.addCleanup(reopened.close)
+            reopened._refresh_textbooks()
+            assert_display(reopened.detail)
 
     def test_textbook_picker_shows_distinct_word_count(self):
         with closing(self.store.connect()) as db, db:

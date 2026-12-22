@@ -8,8 +8,8 @@ from PySide6.QtCore import QObject, QPointF, QProcess, QRunnable, QSettings, QSi
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QFileDialog, QFrame, QHeaderView, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
-    QListWidget, QMessageBox, QPushButton, QScrollArea, QSizeGrip, QSizePolicy,
+    QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFrame, QHeaderView, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
+    QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton, QScrollArea, QSizeGrip, QSizePolicy,
     QSplitter, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -178,6 +178,64 @@ class DictionarySectionToggle(QPushButton):
         painter.end()
 
 
+WORDMAP_EXTENSION = "wordmap"
+
+
+class ExtensionDisplayDialog(QDialog):
+    def __init__(self, rows, hidden, parent):
+        super().__init__(parent)
+        self.setWindowTitle("扩充词典")
+        self.resize(420, 290)
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("勾选要展示的词典，并调整它们的顺序。"))
+        self.items = QListWidget()
+        self.items.setAccessibleName("扩充词典展示顺序")
+        for key, title in rows:
+            item = QListWidgetItem(title, self.items)
+            item.setData(Qt.ItemDataRole.UserRole, key)
+            item.setCheckState(Qt.CheckState.Unchecked if key in hidden else Qt.CheckState.Checked)
+        if not rows:
+            layout.addWidget(QLabel("暂无扩充词典。"))
+        layout.addWidget(self.items, 1)
+        controls = QHBoxLayout()
+        self.up = QPushButton("上移")
+        self.down = QPushButton("下移")
+        for button, step in ((self.up, -1), (self.down, 1)):
+            controls.addWidget(button)
+            button.clicked.connect(lambda checked=False, delta=step: self._move(delta))
+        controls.addStretch()
+        layout.addLayout(controls)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Save).setText("保存")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.items.currentRowChanged.connect(self._update_moves)
+        self.items.setCurrentRow(0)
+        self._update_moves(self.items.currentRow())
+
+    def _update_moves(self, row):
+        self.up.setEnabled(row > 0)
+        self.down.setEnabled(0 <= row < self.items.count() - 1)
+
+    def _move(self, step):
+        row = self.items.currentRow()
+        item = self.items.takeItem(row)
+        self.items.insertItem(row + step, item)
+        self.items.setCurrentItem(item)
+
+    def preferences(self):
+        order, hidden = [], []
+        for row in range(self.items.count()):
+            item = self.items.item(row)
+            key = item.data(Qt.ItemDataRole.UserRole)
+            order.append(key)
+            if item.checkState() == Qt.CheckState.Unchecked:
+                hidden.append(key)
+        return order, hidden
+
+
 class WordDetail(QScrollArea):
     play_requested = Signal()
 
@@ -203,7 +261,7 @@ class WordDetail(QScrollArea):
         self.heading.setFont(font)
         heading_row = QHBoxLayout()
         heading_row.addWidget(self.heading, 1)
-        self.extension_button = QPushButton("导入扩充词典…")
+        self.extension_button = QPushButton("扩充词典")
         self.extension_button.setObjectName("vocabSmallAction")
         heading_row.addWidget(self.extension_button, 0, Qt.AlignmentFlag.AlignTop)
         right.addLayout(heading_row)
@@ -272,6 +330,7 @@ class WordDetail(QScrollArea):
         dictionary_layout.setContentsMargins(0, 10, 0, 0)
         dictionary_layout.setSpacing(5)
         self.extensions = {}
+        self.hidden_extensions = set()
         self.current_word = ""
         self.word_map = WordNetPane(show_heading=False)
 
@@ -332,25 +391,48 @@ class WordDetail(QScrollArea):
         self._refresh_extension(book, toggle, body)
 
     def _refresh_extension(self, book, toggle, body):
-        content = book.lookup(self.current_word) if self.current_word else ""
+        enabled = book.path.name not in self.hidden_extensions
+        content = book.lookup(self.current_word) if self.current_word and enabled else ""
         body.set_content(content)
         toggle.setVisible(bool(content))
         body.setVisible(bool(content) and toggle.isChecked())
+
+    def set_extension_display(self, order, hidden):
+        self.hidden_extensions = set(hidden)
+        sections = {book.path.name: (toggle, body) for book, toggle, body in self.extensions.values()}
+        index = 2  # The built-in graph stays above the extension dictionaries.
+        if self.word_map.eudic_wordmap is not None:
+            sections[WORDMAP_EXTENSION] = (self.graph_toggle, self.word_map)
+            index = 0
+        layout = self.dictionary_sections.layout()
+        for key in order:
+            for widget in sections[key]:
+                layout.removeWidget(widget)
+                layout.insertWidget(index, widget)
+                index += 1
+        for extension in self.extensions.values():
+            self._refresh_extension(*extension)
+        self._update_graph_visibility(self.current_word)
 
     def _show_wordnet_definition(self):
         if self.wordnet_fallback:
             sense = self.word_map.senses.currentData()
             self.meaning.setText(sense[1] if sense and sense[1] else "暂无释义")
 
-    def set_graph_word(self, word, sense_id=None):
+    def _update_graph_visibility(self, word):
         graph = self.word_map.eudic_wordmap
         if graph is not None:
-            try:
-                present = bool(word and graph.senses(word))
-            except (OSError, ValueError):
-                present = True  # The graph pane displays its load error.
+            present = False
+            if word and WORDMAP_EXTENSION not in self.hidden_extensions:
+                try:
+                    present = bool(graph.senses(word))
+                except (OSError, ValueError):
+                    present = True  # The graph pane displays its load error.
             self.graph_toggle.setVisible(present)
             self.word_map.setVisible(present and self.graph_toggle.isChecked())
+
+    def set_graph_word(self, word, sense_id=None):
+        self._update_graph_visibility(word)
         self.word_map.set_word(word, sense_id)
 
     def show_word(self, word: str, dictionary_id, chapter=None, *, sense_id=None, lookup=False):
@@ -393,6 +475,8 @@ class WordDetail(QScrollArea):
         self.phonetic.setText("   ".join(dict.fromkeys(ipa for ipa, _ in entries if ipa)))
         self.meaning.setText("\n\n".join(dict.fromkeys(meaning for _, meaning in entries)))
         self.wordnet_fallback = lookup and not entries
+        if self.wordnet_fallback:
+            self.word_map.ensure_senses()
         self._show_wordnet_definition()
         for url, filename, accent, note in recordings:
             self.recordings.addItem(" · ".join(filter(None, (accent, note))), (url, filename))
@@ -648,8 +732,13 @@ class VocabularyWorkspace(QSplitter):
 
         self.detail = WordDetail(store)
         self.extension_directory = self.store.path.parent / (self.store.path.name + ".dictionaries")
+        self.extension_settings = settings if settings is not None else QSettings(
+            str(self.extension_directory.with_suffix(".extensions.ini")), QSettings.Format.IniFormat
+        )
+        self.extension_order = self.extension_settings.value("vocabulary/extensionOrder", [], type=list)
+        self.hidden_extensions = self.extension_settings.value("vocabulary/hiddenExtensions", [], type=list)
         self.extension_import = None
-        self.detail.extension_button.clicked.connect(self._choose_extension)
+        self._attach_extension_menu(self.detail)
         for cache in sorted(self.extension_directory.glob("*.sqlite")):
             self.detail.add_extension(EtymologyDictionary(cache))
         self.detail.play_requested.connect(self.play_requested)
@@ -683,6 +772,7 @@ class VocabularyWorkspace(QSplitter):
             if path.is_file():
                 self._set_wordmap(EudicWordMap(path))
                 break
+        self._apply_extension_display()
         self._show_word("")
 
     def _set_wordmap(self, wordmap):
@@ -697,6 +787,40 @@ class VocabularyWorkspace(QSplitter):
         if self.word_dialog is not None:
             yield self.word_dialog.detail
 
+    def _attach_extension_menu(self, detail):
+        menu = QMenu(detail.extension_button)
+        manage = menu.addAction("管理展示…")
+        manage.triggered.connect(lambda: self._manage_extensions(detail.window()))
+        detail.import_extension_action = menu.addAction("导入词典…")
+        detail.import_extension_action.setEnabled(self.extension_import is None)
+        detail.import_extension_action.triggered.connect(self._choose_extension)
+        detail.extension_button.setMenu(menu)
+
+    def _extension_rows(self):
+        titles = {}
+        if self.detail.word_map.eudic_wordmap is not None:
+            titles[WORDMAP_EXTENSION] = self.graph_title
+        titles.update((book.path.name, book.title) for book, _, _ in self.detail.extensions.values())
+        # Retain saved positions and append newly discovered dictionaries.
+        order = dict.fromkeys([*self.extension_order, *titles])
+        return [(key, titles[key]) for key in order if key in titles]
+
+    def _apply_extension_display(self):
+        order = [key for key, _ in self._extension_rows()]
+        for detail in self._details():
+            detail.set_extension_display(order, self.hidden_extensions)
+
+    def _manage_extensions(self, parent):
+        dialog = ExtensionDisplayDialog(self._extension_rows(), self.hidden_extensions, parent)
+        try:
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                self.extension_order, self.hidden_extensions = dialog.preferences()
+                self.extension_settings.setValue("vocabulary/extensionOrder", self.extension_order)
+                self.extension_settings.setValue("vocabulary/hiddenExtensions", self.hidden_extensions)
+                self._apply_extension_display()
+        finally:
+            dialog.deleteLater()
+
     def _choose_extension(self):
         if self.extension_import is not None:
             return
@@ -710,8 +834,8 @@ class VocabularyWorkspace(QSplitter):
             return
         self.extension_import = ExtensionImport(source, self.extension_directory, title.strip() or default)
         for detail in self._details():
-            detail.extension_button.setEnabled(False)
-            detail.extension_button.setText("正在导入…")
+            detail.import_extension_action.setEnabled(False)
+            detail.import_extension_action.setText("正在导入…")
         self.extension_import.signals.finished.connect(self._extension_finished, Qt.ConnectionType.QueuedConnection)
         QThreadPool.globalInstance().start(self.extension_import)
 
@@ -719,8 +843,8 @@ class VocabularyWorkspace(QSplitter):
         title = self.extension_import.title
         self.extension_import = None
         for detail in self._details():
-            detail.extension_button.setEnabled(True)
-            detail.extension_button.setText("导入扩充词典…")
+            detail.import_extension_action.setEnabled(True)
+            detail.import_extension_action.setText("导入词典…")
         if error:
             QMessageBox.warning(self, "扩充词典导入失败", error)
         elif isinstance(result, EudicWordMap):
@@ -732,6 +856,8 @@ class VocabularyWorkspace(QSplitter):
         else:
             for detail in self._details():
                 detail.add_extension(result)
+        if not error:
+            self._apply_extension_display()
 
     def _schedule_filter(self, _text):
         self.filter_timer.start()
@@ -1013,13 +1139,13 @@ class VocabularyWorkspace(QSplitter):
         self.detail.stop_playback()
         if self.word_dialog is None:
             self.word_dialog = WordDetailDialog(self.store, self)
-            self.word_dialog.detail.extension_button.clicked.connect(self._choose_extension)
-            self.word_dialog.detail.extension_button.setEnabled(self.extension_import is None)
+            self._attach_extension_menu(self.word_dialog.detail)
             for book, _, _ in self.detail.extensions.values():
                 self.word_dialog.detail.add_extension(book)
             self.word_dialog.detail.word_map.dataset = self.detail.word_map.dataset
             if self.detail.word_map.eudic_wordmap is not None:
                 self._set_wordmap(self.detail.word_map.eudic_wordmap)
+            self._apply_extension_display()
             self.word_dialog.detail.play_requested.connect(self.play_requested)
             self.word_dialog.detail.play_requested.connect(self.detail.stop_playback)
             self.detail.play_requested.connect(self.word_dialog.detail.stop_playback)
