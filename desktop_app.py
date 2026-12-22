@@ -3662,10 +3662,30 @@ class MainWindow(QMainWindow):
     def _marks_setting(self) -> str:
         return f"transcriptMarks/{sha256(self._preview_key.encode()).hexdigest()}"
 
+    @staticmethod
+    def _transcript_mark_contains(outer: list, inner: list) -> bool:
+        """Return whether every selected range in inner is covered by outer."""
+        for inner_part in inner:
+            inner_start = inner_part["start"]
+            inner_end = inner_start + utf16_length(inner_part["text"])
+            if not any(
+                outer_part["time"] == inner_part["time"]
+                and outer_part["start"] <= inner_start
+                and outer_part["start"] + utf16_length(outer_part["text"]) >= inner_end
+                for outer_part in outer
+            ):
+                return False
+        return True
+
     def _add_transcript_mark(self, parts: list) -> None:
-        if parts not in self._transcript_marks:
-            self._transcript_marks.append(parts)
-            self._save_transcript_marks()
+        if any(self._transcript_mark_contains(mark, parts) for mark in self._transcript_marks):
+            return
+        self._transcript_marks = [
+            mark for mark in self._transcript_marks
+            if not self._transcript_mark_contains(parts, mark)
+        ]
+        self._transcript_marks.append(parts)
+        self._save_transcript_marks()
 
     def _save_transcript_marks(self) -> None:
         self.settings.setValue(self._marks_setting(), self._transcript_marks)

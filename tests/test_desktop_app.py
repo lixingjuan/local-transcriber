@@ -1611,6 +1611,48 @@ print(json.dumps({{"done": True}}), flush=True)
             self.assertFalse(view.holding_selection)
             self.assertEqual(window.marks_list.count(), 1)
 
+    def test_contained_transcript_marks_are_kept_as_one_mark(self):
+        class MarkOwner:
+            _transcript_mark_contains = staticmethod(MainWindow._transcript_mark_contains)
+
+            def __init__(self):
+                self._transcript_marks = []
+                self.saved = 0
+
+            def _save_transcript_marks(self):
+                self.saved += 1
+
+        window = MarkOwner()
+        outer = [{"time": 0, "start": 12, "text": "this phrase"}]
+        inner = [{"time": 0, "start": 17, "text": "phrase"}]
+
+        MainWindow._add_transcript_mark(window, outer)
+        MainWindow._add_transcript_mark(window, inner)
+
+        self.assertEqual(window._transcript_marks, [outer])
+        self.assertEqual(window.saved, 1)
+
+    def test_larger_transcript_mark_replaces_a_contained_mark(self):
+        class MarkOwner:
+            _transcript_mark_contains = staticmethod(MainWindow._transcript_mark_contains)
+
+            def __init__(self):
+                self._transcript_marks = []
+                self.saved = 0
+
+            def _save_transcript_marks(self):
+                self.saved += 1
+
+        window = MarkOwner()
+        inner = [{"time": 0, "start": 17, "text": "phrase"}]
+        outer = [{"time": 0, "start": 12, "text": "this phrase"}]
+
+        MainWindow._add_transcript_mark(window, inner)
+        MainWindow._add_transcript_mark(window, outer)
+
+        self.assertEqual(window._transcript_marks, [outer])
+        self.assertEqual(window.saved, 2)
+
     def test_playback_speed_control_updates_player(self):
         class FakePlayer:
             def __init__(self):
