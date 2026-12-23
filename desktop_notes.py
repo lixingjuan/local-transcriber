@@ -3,8 +3,9 @@
 import re
 from pathlib import Path
 
+from markdown_it import MarkdownIt
 from PySide6.QtCore import QPoint, QStandardPaths, Qt, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QImage, QTextCursor, QTextDocument
+from PySide6.QtGui import QDesktopServices, QImage, QTextCursor
 from PySide6.QtWidgets import (
     QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton, QTextBrowser,
     QTreeWidgetItem, QVBoxLayout, QWidget,
@@ -15,6 +16,79 @@ from desktop_tree import SIDEBAR_LAYOUT_MARGINS, SIDEBAR_LAYOUT_SPACING, Sidebar
 from mac_translation import MacTranslation, TranslationCache, supported as mac_translation_supported
 
 
+MARKDOWN_READER_WIDTH = 1000
+MARKDOWN_STYLESHEET = """
+body {
+    color: #25272a;
+    font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+    font-size: 15px;
+    line-height: 1.65;
+    margin: 28px 32px 64px;
+}
+h1 { color: #1d2329; font-size: 28px; font-weight: 700; margin: 0 0 22px; }
+h2 { color: #20262c; font-size: 22px; font-weight: 650; margin: 34px 0 14px; }
+h3 { color: #252b31; font-size: 18px; font-weight: 650; margin: 28px 0 11px; }
+h4, h5, h6 { color: #2b3035; font-size: 16px; font-weight: 650; margin: 24px 0 9px; }
+p { margin: 0 0 13px; }
+a { color: #176b9b; text-decoration: none; }
+strong { color: #202428; font-weight: 650; }
+ul, ol { margin: 4px 0 15px; padding-left: 26px; }
+li { margin: 4px 0; }
+blockquote {
+    color: #58636c;
+    background-color: #f5f7f8;
+    border-left: 4px solid #b8c5ce;
+    margin: 18px 0;
+    padding: 11px 16px;
+}
+blockquote p { margin: 0; }
+code {
+    color: #ad3b3b;
+    background-color: #f2f3f4;
+    font-family: Menlo, Monaco, monospace;
+    font-size: 13px;
+    padding: 2px 5px;
+}
+pre {
+    color: #2c3338;
+    background-color: #f3f5f6;
+    border: 1px solid #e1e5e8;
+    margin: 18px 0;
+    padding: 14px 16px;
+    white-space: pre-wrap;
+}
+pre code { color: #2c3338; background-color: transparent; padding: 0; }
+table { border-collapse: collapse; margin: 18px 0 22px; }
+th, td { border: 1px solid #d9dee2; padding: 8px 11px; }
+th { color: #252b30; background-color: #f2f4f5; font-weight: 650; }
+tr:nth-child(even) td { background-color: #fafafa; }
+hr { background-color: #dfe3e6; border: 0; height: 1px; margin: 30px 0; }
+img { max-width: 100%; }
+"""
+
+_MARKDOWN = MarkdownIt("commonmark", {"breaks": True, "html": False})
+_MARKDOWN.enable("table").enable("strikethrough")
+
+
+def _markdown_body(source: str) -> str:
+    """Hide a leading YAML front matter block from the reading view."""
+    lines = source.splitlines(keepends=True)
+    if not lines or lines[0].strip() != "---":
+        return source
+    for index, line in enumerate(lines[1:], start=1):
+        if line.strip() == "---":
+            return "".join(lines[index + 1:]).lstrip("\r\n")
+    return source
+
+
+def _render_markdown(source: str) -> str:
+    body = _MARKDOWN.render(_markdown_body(source))
+    return (
+        '<!doctype html><html><head><meta charset="utf-8"><style>'
+        + MARKDOWN_STYLESHEET + "</style></head><body>" + body + "</body></html>"
+    )
+
+
 class NotesPreview(QTextBrowser):
     word_lookup_requested = Signal(str, QPoint)
     LOOKUP_WORD = re.compile(r"[A-Za-z]+(?:['\N{RIGHT SINGLE QUOTATION MARK}-][A-Za-z]+)*")
@@ -23,12 +97,28 @@ class NotesPreview(QTextBrowser):
         super().__init__()
         self.root = root.resolve()
         self._epub_resources: dict[str, QImage] = {}
+        self._markdown_layout = False
         self.setOpenLinks(False)
         self.anchorClicked.connect(self._open_anchor)
+
+    def set_markdown(self, source: str, path: Path) -> None:
+        self._epub_resources.clear()
+        self._markdown_layout = True
+        self.document().setBaseUrl(QUrl.fromLocalFile(str(path)))
+        self.setHtml(_render_markdown(source))
+        self._update_reader_width()
+        self.moveCursor(QTextCursor.MoveOperation.Start)
+
+    def set_message(self, message: str) -> None:
+        self._markdown_layout = False
+        self.setViewportMargins(0, 0, 0, 0)
+        self.setPlainText(message)
 
     def set_epub(
         self, book: EPUBBook, translations: dict[str, str] | None = None, *, show_translations: bool = True,
     ) -> None:
+        self._markdown_layout = False
+        self.setViewportMargins(0, 0, 0, 0)
         self._epub_resources = {
             name: image for name, data in book.resources.items()
             if not (image := QImage.fromData(data)).isNull()
@@ -39,6 +129,16 @@ class NotesPreview(QTextBrowser):
 
     def clear_epub(self) -> None:
         self._epub_resources.clear()
+
+    def resizeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        super().resizeEvent(event)
+        self._update_reader_width()
+
+    def _update_reader_width(self) -> None:
+        if not self._markdown_layout:
+            return
+        margin = max(0, (self.width() - MARKDOWN_READER_WIDTH + 1) // 2)
+        self.setViewportMargins(margin, 0, margin, 0)
 
     def loadResource(self, resource_type, url):  # type: ignore[no-untyped-def]
         if url.scheme() == "epub-resource":
@@ -297,22 +397,20 @@ class NotesWorkspace(SidebarSplitter):
         self.title.setText(path.stem if path else "笔记")
         self.title.show()
         if path is None:
-            self.preview.setPlainText("从左侧选择一份笔记开始阅读。")
+            self.preview.set_message("从左侧选择一份笔记开始阅读。")
         elif path.suffix.casefold() == ".epub":
             self._show_epub(path)
         elif path.suffix.casefold() not in {".md", ".markdown"}:
-            self.preview.setPlainText("点击「用系统应用打开」阅读这份电子书或 PDF。")
+            self.preview.set_message("点击「用系统应用打开」阅读这份电子书或 PDF。")
         else:
             try:
                 content = path.read_text(encoding="utf-8-sig")
             except (OSError, UnicodeError):
-                self.preview.setPlainText("暂时无法读取这份笔记。请确认文件已从 iCloud 下载。")
+                self.preview.set_message("暂时无法读取这份笔记。请确认文件已从 iCloud 下载。")
                 return
-            self.preview.document().setBaseUrl(QUrl.fromLocalFile(str(path)))
-            features = QTextDocument.MarkdownFeature
-            self.preview.document().setMarkdown(content, features.MarkdownDialectGitHub | features.MarkdownNoHTML)
-            self.preview.moveCursor(QTextCursor.MoveOperation.Start)
-            first_line = content.lstrip().partition("\n")[0].strip()
+            rendered_content = _markdown_body(content)
+            self.preview.set_markdown(content, path)
+            first_line = rendered_content.lstrip().partition("\n")[0].strip()
             if first_line.removeprefix("# ") == path.stem and first_line.startswith("# "):
                 self.title.hide()
 
@@ -320,7 +418,7 @@ class NotesWorkspace(SidebarSplitter):
         try:
             book = read_epub(path)
         except (EPUBError, OSError) as exc:
-            self.preview.setPlainText(f"暂时无法读取这本 EPUB。\n\n{exc}")
+            self.preview.set_message(f"暂时无法读取这本 EPUB。\n\n{exc}")
             return
         self.title.setText(book.title)
         self._book = book

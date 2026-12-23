@@ -13,7 +13,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from desktop_epub import EPUBError, read_epub
-from desktop_notes import NotesPreview, NotesWorkspace
+from desktop_notes import NotesPreview, NotesWorkspace, _render_markdown
 from mac_translation import TranslationCache
 
 
@@ -117,6 +117,69 @@ class DesktopEPUBTests(unittest.TestCase):
 
             self.assertEqual(requests[0][0], "reader")
             self.assertIsInstance(requests[0][1], QPoint)
+
+    def test_markdown_reader_renders_semantic_elements_and_hides_front_matter(self):
+        rendered = _render_markdown("""---
+title: Reading note
+---
+# Reading note
+
+Text with `inline code`.
+
+> A quotation.
+
+| Word | Meaning |
+| --- | --- |
+| lucid | clear |
+""")
+
+        self.assertNotIn("title: Reading note", rendered)
+        self.assertIn("<h1>Reading note</h1>", rendered)
+        self.assertIn("<code>inline code</code>", rendered)
+        self.assertIn("<blockquote>", rendered)
+        self.assertIn("<table>", rendered)
+        self.assertIn("font-size: 15px", rendered)
+
+    def test_markdown_reader_limits_long_lines_without_affecting_epub(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            note = root / "note.md"
+            preview = NotesPreview(root)
+            self.addCleanup(preview.close)
+            preview.setFrameShape(NotesPreview.Shape.NoFrame)
+            preview.resize(1200, 700)
+            preview.set_markdown("# Note\n\nReadable text.", note)
+            preview.show()
+            self.app.processEvents()
+
+            self.assertEqual(preview.viewport().width(), 1000)
+            preview.resize(1201, 700)
+            self.app.processEvents()
+            self.assertLessEqual(preview.viewport().width(), 1000)
+
+            write_epub(root / "book.epub")
+            preview.set_epub(read_epub(root / "book.epub"))
+            self.app.processEvents()
+            self.assertGreater(preview.viewport().width(), 1000)
+
+    def test_workspace_hides_front_matter_and_duplicate_markdown_title(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "听写.md").write_text(
+                "---\ntags: [English]\n---\n# 听写\n\n今天的例句。", encoding="utf-8",
+            )
+            workspace = NotesWorkspace(root)
+            workspace.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            self.addCleanup(self.app.sendPostedEvents, None, QEvent.Type.DeferredDelete)
+            self.addCleanup(workspace.close)
+
+            workspace.refresh()
+            workspace.list.setCurrentRow(0)
+            self.app.processEvents()
+
+            self.assertNotIn("tags:", workspace.preview.toPlainText())
+            self.assertIn("今天的例句。", workspace.preview.toPlainText())
+            self.assertTrue(workspace.title.isHidden())
 
     def test_rejects_non_epub_zip(self):
         with tempfile.TemporaryDirectory() as directory:
