@@ -108,7 +108,7 @@ from PySide6.QtWidgets import (
 from desktop_notes import NotesWorkspace
 from desktop_dictionary import DictionaryLookupWorkspace
 from desktop_tree import (
-    SIDEBAR_LAYOUT_MARGINS, SIDEBAR_LAYOUT_SPACING, TREE_ANIMATION_MS,
+    SIDEBAR_LAYOUT_MARGINS, SIDEBAR_LAYOUT_SPACING, TREE_ANIMATION_MS, SidebarSplitter,
     TreeDisclosureButton, draw_tree_row_background,
 )
 from desktop_vocabulary import VocabularyWorkspace, WordDetailDialog
@@ -1735,7 +1735,7 @@ class MainWindow(QMainWindow):
         else:
             outer.setContentsMargins(16, 14, 16, 14)
 
-        self.library_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.library_splitter = SidebarSplitter(Qt.Orientation.Horizontal)
         self.library_splitter.setChildrenCollapsible(False)
         self.library = HistoryLibrary(
             self.history_store.list_records(),
@@ -2715,7 +2715,10 @@ class MainWindow(QMainWindow):
         page = self._workspace_stack.currentWidget()
         listening = page is self.library_splitter
         detail = self.main_area if listening else page.detail
-        sidebar_width = central.width() if self._compact_vocabulary else detail.mapTo(central, QPoint()).x()
+        if self._compact_vocabulary:
+            sidebar_width = central.width()
+        else:
+            sidebar_width = page.mapTo(central, QPoint(page.divider_position(), 0)).x()
         self._header_title_inset.setFixedWidth(max(10, sidebar_width - toggle_end) if listening else 0)
         central.set_sidebar_width(sidebar_width)
 

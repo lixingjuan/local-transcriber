@@ -5,16 +5,16 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
-    QLabel, QLineEdit, QListWidget, QListWidgetItem, QSplitter, QVBoxLayout, QWidget,
+    QLabel, QLineEdit, QListWidget, QListWidgetItem, QVBoxLayout, QWidget,
 )
 
-from desktop_tree import SIDEBAR_LAYOUT_MARGINS, SIDEBAR_LAYOUT_SPACING
+from desktop_tree import SIDEBAR_LAYOUT_MARGINS, SIDEBAR_LAYOUT_SPACING, SidebarSplitter
 from desktop_vocabulary import VOCABULARY_STYLE, WordDetail
 from dictionary_search import WordSearchResult
 from vocabulary_context import VocabularyContext, WordDetailRequest
 
 
-class DictionaryLookupWorkspace(QSplitter):
+class DictionaryLookupWorkspace(SidebarSplitter):
     """Search the active primary dictionary from one entry point."""
 
     play_requested = Signal()

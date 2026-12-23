@@ -3,19 +3,57 @@
 from PySide6.QtCore import QByteArray, QEasingCurve, QPointF, QRect, QRectF, QSize, Qt, QVariantAnimation
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import QPushButton, QStyle, QStyledItemDelegate, QStyleOptionButton, QTreeWidget, QTreeWidgetItem
+from PySide6.QtWidgets import (
+    QPushButton, QSplitter, QSplitterHandle, QStyle, QStyledItemDelegate,
+    QStyleOptionButton, QTreeWidget, QTreeWidgetItem,
+)
 
 
 TREE_ANIMATION_MS = 220
 TREE_ROW_HEIGHT = 28
-SIDEBAR_LAYOUT_MARGINS = (0, 12, 0, 6)
+SIDEBAR_LAYOUT_MARGINS = (12, 12, 12, 8)
 SIDEBAR_LAYOUT_SPACING = 7
+SIDEBAR_HANDLE_WIDTH = 9
 ROW_RADIUS = 10
 ROW_HOVER = QColor(0, 0, 0, 13)
 ROW_SELECTED = QColor(0, 0, 0, 20)
 ROW_FOCUS = QColor(0, 0, 0, 54)
 TEXT_PRIMARY = QColor("#303030")
 TEXT_SECONDARY = QColor("#5f6368")
+
+
+class SidebarSplitterHandle(QSplitterHandle):
+    """Keep the visible divider centered in its larger drag target."""
+
+    def enterEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        painter = QPainter(self)
+        color = QColor("#aeb7bd") if self.underMouse() else QColor("#cbd2d6")
+        painter.fillRect(self.width() // 2, 0, 1, self.height(), color)
+
+
+class SidebarSplitter(QSplitter):
+    """Shared sidebar/content splitter with an honest, easy-to-hit divider."""
+
+    def __init__(self, orientation: Qt.Orientation, parent=None) -> None:
+        super().__init__(orientation, parent)
+        self.setHandleWidth(SIDEBAR_HANDLE_WIDTH)
+
+    def createHandle(self) -> QSplitterHandle:
+        return SidebarSplitterHandle(self.orientation(), self)
+
+    def divider_position(self) -> int:
+        """Return the visible divider position in splitter coordinates."""
+        handle = self.handle(1)
+        return handle.geometry().x() + handle.width() // 2
+
 
 # These are the original 16 px folder assets bundled with Codex/ChatGPT.
 _FOLDER_CLOSED_SVG = b'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">

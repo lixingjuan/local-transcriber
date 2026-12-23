@@ -16,7 +16,7 @@ from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication, QDialog, QDialogButtonBox, QFrame, QLabel, QLineEdit, QMenu,
-    QMessageBox, QPushButton, QStyle, QStyleOptionComboBox,
+    QMessageBox, QPushButton, QStyle, QStyleOptionComboBox, QWidget,
 )
 
 from bbc_learning import REAL_EASY_ENGLISH, Episode
@@ -33,7 +33,9 @@ from desktop_app import (
     TranscriptionWorker,
 )
 from desktop_notes import NotesWorkspace
-from desktop_tree import TREE_ANIMATION_MS
+from desktop_tree import (
+    SIDEBAR_HANDLE_WIDTH, SIDEBAR_LAYOUT_MARGINS, TREE_ANIMATION_MS, SidebarSplitter,
+)
 from history_store import HistoryStore
 from transcribe import TranscriptSegment
 
@@ -47,6 +49,23 @@ class DesktopAppTests(unittest.TestCase):
         settings = QSettings("LocalTranscriber", "LocalTranscriber")
         settings.remove("selectedWorkspace")
         settings.remove("windowGeometry")
+
+    def test_sidebar_layout_uses_inset_content_and_centered_divider(self):
+        self.assertEqual(SIDEBAR_LAYOUT_MARGINS, (12, 12, 12, 8))
+        splitter = SidebarSplitter(Qt.Orientation.Horizontal)
+        self.addCleanup(splitter.close)
+        splitter.addWidget(QWidget())
+        splitter.addWidget(QWidget())
+        splitter.resize(600, 400)
+        splitter.setSizes([240, 360])
+        splitter.show()
+        self.app.processEvents()
+
+        handle = splitter.handle(1)
+        self.assertEqual(handle.width(), SIDEBAR_HANDLE_WIDTH)
+        self.assertEqual(
+            splitter.divider_position(), handle.geometry().x() + handle.width() // 2,
+        )
 
     def test_restores_selected_workspace_and_window_geometry(self):
         with tempfile.TemporaryDirectory() as directory:

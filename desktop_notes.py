@@ -6,12 +6,12 @@ from pathlib import Path
 from PySide6.QtCore import QPoint, QStandardPaths, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QImage, QTextCursor, QTextDocument
 from PySide6.QtWidgets import (
-    QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton, QSplitter, QTextBrowser,
+    QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton, QTextBrowser,
     QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from desktop_epub import EPUBBook, EPUBError, read_epub
-from desktop_tree import SidebarTree
+from desktop_tree import SIDEBAR_LAYOUT_MARGINS, SIDEBAR_LAYOUT_SPACING, SidebarSplitter, SidebarTree
 from mac_translation import MacTranslation, TranslationCache, supported as mac_translation_supported
 
 
@@ -87,7 +87,7 @@ class NotesTree(SidebarTree):
         return result
 
 
-class NotesWorkspace(QSplitter):
+class NotesWorkspace(SidebarSplitter):
     word_lookup_requested = Signal(str, QPoint)
     FORMATS = {".md", ".markdown", ".pdf", ".epub"}
 
@@ -115,8 +115,8 @@ class NotesWorkspace(QSplitter):
         sidebar = QWidget()
         sidebar.setMinimumWidth(180)
         sidebar_layout = QVBoxLayout(sidebar)
-        sidebar_layout.setContentsMargins(10, 12, 8, 6)
-        sidebar_layout.setSpacing(7)
+        sidebar_layout.setContentsMargins(*SIDEBAR_LAYOUT_MARGINS)
+        sidebar_layout.setSpacing(SIDEBAR_LAYOUT_SPACING)
         heading = QLabel("笔记")
         heading.setObjectName("notesHeading")
         refresh = QPushButton("刷新")

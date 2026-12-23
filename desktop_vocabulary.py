@@ -12,10 +12,10 @@ from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFrame, QHeaderView, QInputDialog, QHBoxLayout, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton, QScrollArea, QSizeGrip, QSizePolicy,
-    QSplitter, QToolTip, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QToolTip, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
-from desktop_tree import SIDEBAR_LAYOUT_MARGINS, SIDEBAR_LAYOUT_SPACING, SidebarTree
+from desktop_tree import SIDEBAR_LAYOUT_MARGINS, SIDEBAR_LAYOUT_SPACING, SidebarSplitter, SidebarTree
 from desktop_wordmap import VocabularyComboBox, WordMapPane
 from dictionary_article import DictionaryArticle
 from eudic_etymology import EtymologyDictionary
@@ -742,7 +742,7 @@ class WordDetailDialog(QDialog):
             self._show_word(*self.history.pop())
 
 
-class VocabularyWorkspace(QSplitter):
+class VocabularyWorkspace(SidebarSplitter):
     play_requested = Signal()
     lookup_mode_changed = Signal()
     BATCH_SIZE = 300
