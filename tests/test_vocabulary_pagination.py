@@ -16,7 +16,9 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtTest import QTest
 
-from desktop_vocabulary import ExtensionDisplayDialog, VocabularyWorkspace, WordDetail, WordDetailDialog
+from desktop_vocabulary import (
+    FAVORITES_SOURCE, ExtensionDisplayDialog, VocabularyWorkspace, WordDetail, WordDetailDialog,
+)
 from dictionary_article import DictionaryArticle, _NSPoint, _appkit_runtime, article_document
 from dictionary_library import DictionaryLibrary, convert_ecdict_csv
 from vocabulary_context import VocabularyContext, WordDetailRequest
@@ -135,7 +137,7 @@ class VocabularyPaginationTests(unittest.TestCase):
                     {label.text() for label in workspace.detail.findChildren(QLabel)},
                 )
 
-    def test_primary_library_is_default_and_textbook_uses_its_detail(self):
+    def test_ielts_textbook_is_default_and_uses_primary_dictionary_detail(self):
         source = Path(self.temporary_directory.name) / "ecdict.csv"
         fields = (
             "word", "phonetic", "definition", "translation", "pos", "collins", "oxford",
@@ -157,11 +159,7 @@ class VocabularyPaginationTests(unittest.TestCase):
 
         workspace.ensure_loaded()
 
-        self.assertEqual(workspace.textbooks.currentText(), "ECDICT 基础版（2 词）")
-        self.assertEqual([workspace.words.item(i).text() for i in range(workspace.words.count())],
-                         ["atmosphere", "structure"])
-        ielts = workspace.textbooks.findData("ielts-zhenjing")
-        workspace.textbooks.setCurrentIndex(ielts)
+        self.assertEqual(workspace.textbooks.currentData(), "ielts-zhenjing")
         first = workspace.chapter_tree.topLevelItem(0).child(0)
         workspace.chapter_tree.setCurrentItem(first)
         self.assertEqual(workspace.detail.current_request, WordDetailRequest(
@@ -173,6 +171,49 @@ class VocabularyPaginationTests(unittest.TestCase):
     def test_store_returns_previous_page_in_display_order(self):
         words = self.store.words_before(self.dictionary_id, "", "word-0610", 3)
         self.assertEqual(words, ["word-0607", "word-0608", "word-0609"])
+
+    def test_favorites_are_normalized_persistent_and_pageable(self):
+        self.assertFalse(self.store.is_favorite("Structure"))
+
+        self.store.set_favorite("  Structure  ", True)
+        self.store.set_favorite("structure", True)
+        self.store.set_favorite("atmosphere", True)
+
+        self.assertTrue(self.store.is_favorite("STRUCTURE"))
+        self.assertEqual(self.store.favorite_count(), 2)
+        self.assertEqual(self.store.favorite_words("", "", 10), ["atmosphere", "Structure"])
+        self.assertEqual(self.store.favorite_words("str", "", 10), ["Structure"])
+        self.store.set_favorite("structure", False)
+        self.assertFalse(self.store.is_favorite("Structure"))
+
+    def test_word_detail_toggles_favorite(self):
+        detail = WordDetail(self.context)
+        self.addCleanup(detail.close)
+        detail.show_request(WordDetailRequest(word="structure"))
+
+        self.assertEqual(detail.favorite_button.text(), "☆ 加入生词本")
+        detail.favorite_button.click()
+        self.assertTrue(self.store.is_favorite("structure"))
+        self.assertEqual(detail.favorite_button.text(), "★ 已加入")
+        detail.favorite_button.click()
+        self.assertFalse(self.store.is_favorite("structure"))
+
+    def test_favorites_collection_refreshes_when_detail_changes(self):
+        self.store.set_favorite("structure", True)
+        workspace = VocabularyWorkspace(self.context)
+        self.addCleanup(workspace.close)
+        workspace.ensure_loaded()
+
+        favorites = workspace.textbooks.findData(FAVORITES_SOURCE)
+        self.assertGreaterEqual(favorites, 0)
+        workspace.textbooks.setCurrentIndex(favorites)
+        self.assertEqual(workspace.words.count(), 1)
+        self.assertEqual(workspace.words.item(0).text(), "structure")
+
+        workspace.detail.favorite_button.click()
+
+        self.assertEqual(workspace.words.count(), 0)
+        self.assertEqual(workspace.textbooks.currentText(), "生词本（0 词）")
 
     def test_extension_display_preferences_apply_to_both_views_and_persist(self):
         root = Path(self.temporary_directory.name)

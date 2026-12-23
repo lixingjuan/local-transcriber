@@ -22,6 +22,7 @@ from eudic_etymology import EtymologyDictionary
 from eudic_wordmap import EudicWordMap
 from vocabulary_context import VocabularyContext, WordDetailRequest
 from vocabulary_store import DATA, Textbook, VocabularyStore, local_recordings, pronunciation_credit
+from word_utils import word_key
 
 
 def open_eudic(word, parent, on_failure):
@@ -228,6 +229,7 @@ class WordTitle(QLabel):
 
 
 WORDMAP_EXTENSION = "wordmap"
+FAVORITES_SOURCE = "favorites"
 
 
 class ExtensionDisplayDialog(QDialog):
@@ -287,6 +289,7 @@ class ExtensionDisplayDialog(QDialog):
 
 class WordDetail(QScrollArea):
     play_requested = Signal()
+    favorite_changed = Signal(str, bool)
 
     def __init__(self, context: VocabularyContext):
         super().__init__()
@@ -309,6 +312,13 @@ class WordDetail(QScrollArea):
         self.heading.setFont(font)
         heading_row = QHBoxLayout()
         heading_row.addWidget(self.heading, 1)
+        self.favorite_button = QPushButton("☆ 加入生词本")
+        self.favorite_button.setObjectName("vocabSmallAction")
+        self.favorite_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.favorite_button.setAccessibleName("加入生词本")
+        self.favorite_button.clicked.connect(self._toggle_favorite)
+        self.favorite_button.hide()
+        heading_row.addWidget(self.favorite_button, 0, Qt.AlignmentFlag.AlignTop)
         self.dictionary_button = QPushButton("查词")
         self.dictionary_button.setObjectName("vocabSmallAction")
         self.dictionary_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
@@ -424,6 +434,26 @@ class WordDetail(QScrollArea):
     def _open_eudic(self):
         open_eudic(self.current_word, self, self._set_status)
 
+    def _toggle_favorite(self):
+        if not self.current_word:
+            return
+        try:
+            favorite = self.store.set_favorite(
+                self.current_word, not self.store.is_favorite(self.current_word),
+            )
+        except (OSError, sqlite3.Error) as error:
+            self._set_status(f"无法更新生词本：{error}")
+            return
+        self.set_favorite_state(self.current_word, favorite)
+        self.favorite_changed.emit(self.current_word, favorite)
+
+    def set_favorite_state(self, word: str, favorite: bool) -> None:
+        if word_key(word) != word_key(self.current_word):
+            return
+        self.favorite_button.setText("★ 已加入" if favorite else "☆ 加入生词本")
+        self.favorite_button.setToolTip("移出生词本" if favorite else "加入生词本")
+        self.favorite_button.setAccessibleName("移出生词本" if favorite else "加入生词本")
+
     def _dictionary_toggle(self, title, body):
         toggle = DictionarySectionToggle(title)
         toggle.setAccessibleName(f"{title}，点击收起")
@@ -505,6 +535,12 @@ class WordDetail(QScrollArea):
         for extension in self.extensions.values():
             self._refresh_extension(*extension)
         self.heading.set_word(word)
+        self.favorite_button.setVisible(bool(word))
+        if word:
+            try:
+                self.set_favorite_state(word, self.store.is_favorite(word))
+            except (OSError, sqlite3.Error):
+                self.set_favorite_state(word, False)
         self.dictionary_button.setVisible(bool(word) and platform == "darwin")
         self.definition_card.setVisible(bool(word))
         self.set_graph_word(word, request.sense_id)
@@ -843,6 +879,7 @@ class VocabularyWorkspace(SidebarSplitter):
                 continue
             self.detail.add_extension(EtymologyDictionary(cache))
         self.detail.play_requested.connect(self.play_requested)
+        self.detail.favorite_changed.connect(self._favorite_changed)
         self.detail.word_map.related_word_requested.connect(self._open_related_word)
         self.addWidget(self.detail)
         self.detail.setHidden(self.uses_external_lookup())
@@ -910,6 +947,7 @@ class VocabularyWorkspace(SidebarSplitter):
         detail.set_extension_display(self.extension_order, self.hidden_extensions)
         detail.play_requested.connect(self.detail.stop_playback)
         self.detail.play_requested.connect(detail.stop_playback)
+        detail.favorite_changed.connect(self._favorite_changed)
 
     def _attach_extension_menu(self, detail):
         menu = QMenu(detail.extension_button)
@@ -1066,6 +1104,7 @@ class VocabularyWorkspace(SidebarSplitter):
         ]
         self.textbooks.blockSignals(True)
         self.textbooks.clear()
+        self.textbooks.addItem(f"生词本（{self.store.favorite_count():,} 词）", FAVORITES_SOURCE)
         libraries = sorted(
             self.context.libraries,
             key=lambda library: (library is not self.context.primary_library, library.title.casefold()),
@@ -1083,6 +1122,20 @@ class VocabularyWorkspace(SidebarSplitter):
             title = name
             self.textbooks.addItem(f"{title}（{word_counts.get(dictionary_id, 0):,} 词）", dictionary_id)
             self.textbooks.setItemData(self.textbooks.count() - 1, name, Qt.ItemDataRole.ToolTipRole)
+        if selected_id is None:
+            ielts_library = next(
+                (library for library in libraries if library.id == "ielts-zhenjing"), None,
+            )
+            if ielts_library is not None:
+                selected_id = f"library:{ielts_library.id}"
+            elif self.book is not None:
+                selected_id = self.book.id
+            elif libraries:
+                selected_id = f"library:{libraries[0].id}"
+            elif textbooks:
+                selected_id = textbooks[0][0]
+            else:
+                selected_id = FAVORITES_SOURCE
         index = self.textbooks.findData(selected_id)
         self.textbooks.setCurrentIndex(max(0, index) if self.textbooks.count() else -1)
         self.textbooks.blockSignals(False)
@@ -1114,7 +1167,7 @@ class VocabularyWorkspace(SidebarSplitter):
         elif book:
             chapters = {title: [entry["term"] for entry in entries]
                         for title, entries in book.by_chapter.items()}
-        elif dictionary_id is not None:
+        elif dictionary_id is not None and dictionary_id != FAVORITES_SOURCE:
             try:
                 chapters = self.store.chapter_words(dictionary_id)
             except (OSError, sqlite3.Error) as read_error:
@@ -1262,7 +1315,11 @@ class VocabularyWorkspace(SidebarSplitter):
         signals_were_blocked = self.words.blockSignals(True)
         try:
             library = self._selected_library()
-            if library is not None:
+            if dictionary_id == FAVORITES_SOURCE:
+                words = self.store.favorite_words(
+                    self.search.text().strip(), last.text() if last else "", self.BATCH_SIZE + 1,
+                )
+            elif library is not None:
                 words = library.words(
                     self.search.text().strip(), last.text() if last else "", self.BATCH_SIZE + 1,
                 )
@@ -1300,7 +1357,11 @@ class VocabularyWorkspace(SidebarSplitter):
         signals_were_blocked = self.words.blockSignals(True)
         try:
             library = self._selected_library()
-            if library is not None:
+            if dictionary_id == FAVORITES_SOURCE:
+                words = self.store.favorite_words_before(
+                    self.search.text().strip(), first.text(), self.BATCH_SIZE + 1,
+                )
+            elif library is not None:
                 words = library.words_before(
                     self.search.text().strip(), first.text(), self.BATCH_SIZE + 1,
                 )
@@ -1362,6 +1423,9 @@ class VocabularyWorkspace(SidebarSplitter):
         if self.context.primary_library is not None:
             self.detail.show_request(WordDetailRequest(word=word, autoplay=True))
             return
+        if self.textbooks.currentData() == FAVORITES_SOURCE:
+            self.detail.show_request(WordDetailRequest(word=word, autoplay=True))
+            return
         sense_id = None
         book = self._selected_book()
         chapter = self._selected_chapter()
@@ -1379,6 +1443,15 @@ class VocabularyWorkspace(SidebarSplitter):
                 word=word, source=self.textbooks.currentData(), chapter=chapter,
                 sense_id=sense_id, autoplay=True,
             ))
+
+    def _favorite_changed(self, word: str, favorite: bool) -> None:
+        for detail in self._details():
+            detail.set_favorite_state(word, favorite)
+        index = self.textbooks.findData(FAVORITES_SOURCE)
+        if index >= 0:
+            self.textbooks.setItemText(index, f"生词本（{self.store.favorite_count():,} 词）")
+        if self.textbooks.currentData() == FAVORITES_SOURCE:
+            self._reset_words()
 
     def _selected_chapter(self):
         item = self.chapter_tree.currentItem()
@@ -1399,7 +1472,11 @@ class VocabularyWorkspace(SidebarSplitter):
             self.word_dialog.detail.play_requested.connect(self.play_requested)
             self.word_dialog.detail.play_requested.connect(self.detail.stop_playback)
             self.detail.play_requested.connect(self.word_dialog.detail.stop_playback)
-        self.word_dialog.open_word(word, sense_id, self._selected_book() or self.textbooks.currentData(), self._selected_chapter())
+            self.word_dialog.detail.favorite_changed.connect(self._favorite_changed)
+        source = self._selected_book() or self.textbooks.currentData()
+        if source == FAVORITES_SOURCE:
+            source = None
+        self.word_dialog.open_word(word, sense_id, source, self._selected_chapter())
 
     def stop_playback(self):
         for detail in self._details():

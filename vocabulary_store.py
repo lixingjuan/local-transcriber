@@ -8,6 +8,7 @@ import json
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
@@ -148,6 +149,11 @@ class VocabularyStore:
                     accent TEXT NOT NULL, note TEXT NOT NULL,
                     PRIMARY KEY (word, dictionary_id, url, note)
                 ) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS favorite_words (
+                    word_key TEXT PRIMARY KEY,
+                    word TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                ) WITHOUT ROWID;
             """)
             chapter_column = "SELECT 1 FROM pragma_table_info('entries') WHERE name = 'chapter'"
             if not db.execute(chapter_column).fetchone():
@@ -195,6 +201,56 @@ class VocabularyStore:
     def dictionaries(self):
         with closing(self.connect()) as db:
             return db.execute("SELECT id, name, kind FROM dictionaries ORDER BY id").fetchall()
+
+    def favorite_count(self) -> int:
+        with closing(self.connect()) as db:
+            return int(db.execute("SELECT COUNT(*) FROM favorite_words").fetchone()[0])
+
+    def is_favorite(self, word: str) -> bool:
+        key = word_key(word)
+        if not key:
+            return False
+        with closing(self.connect()) as db:
+            return db.execute(
+                "SELECT 1 FROM favorite_words WHERE word_key = ?", (key,)
+            ).fetchone() is not None
+
+    def set_favorite(self, word: str, favorite: bool) -> bool:
+        """Persist *word* as a favorite and return its resulting state."""
+        display = " ".join(word.split())
+        key = word_key(display)
+        if not key:
+            return False
+        with closing(self.connect()) as db, db:
+            if favorite:
+                db.execute(
+                    "INSERT OR IGNORE INTO favorite_words(word_key, word, created_at) VALUES (?, ?, ?)",
+                    (key, display, datetime.now().astimezone().isoformat(timespec="microseconds")),
+                )
+            else:
+                db.execute("DELETE FROM favorite_words WHERE word_key = ?", (key,))
+        return favorite
+
+    def favorite_words(self, search: str, after: str, limit: int) -> list[str]:
+        prefix = word_key(search).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        with closing(self.connect()) as db:
+            return [word for (word,) in db.execute(
+                r"""SELECT word FROM favorite_words
+                WHERE word_key > ? AND word_key LIKE ? ESCAPE '\'
+                ORDER BY word_key, word LIMIT ?""",
+                (word_key(after), prefix, limit),
+            )]
+
+    def favorite_words_before(self, search: str, before: str, limit: int) -> list[str]:
+        prefix = word_key(search).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        with closing(self.connect()) as db:
+            rows = db.execute(
+                r"""SELECT word FROM favorite_words
+                WHERE word_key < ? AND word_key LIKE ? ESCAPE '\'
+                ORDER BY word_key DESC, word DESC LIMIT ?""",
+                (word_key(before), prefix, limit),
+            ).fetchall()
+        return [word for (word,) in reversed(rows)]
 
     def global_details(self, word: str):
         """Return all locally imported definitions and recordings for one word."""
