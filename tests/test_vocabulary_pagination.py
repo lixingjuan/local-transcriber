@@ -48,29 +48,33 @@ class VocabularyPaginationTests(unittest.TestCase):
             '<link rel="stylesheet" href="eures://source.css">'
             '<div class="sameRoot"><div class="nameBox">'
             '<img class="expandIcon" src="eures://open.png"><p class="name">derived</p>'
-            '</div><div class="derivativeSent">example</div></div>',
+            '</div><div class="derivativeSent">example</div></div>'
+            '<div class="treePart"><img class="treeIcon" src="eures://open.png"></div>',
             {"source.css": source_style, "open.png": b"not needed"},
         )
         self.assertIn("display:flex", document)
         self.assertIn("transform:rotate", document)
-        self.assertIn(".derivativeSent, .sameRootSent { display: block !important; }", document)
-        self.assertNotIn("<img", document)
-        self.assertNotIn("<script", document)
+        self.assertIn("overflow:hidden!important", document)
+        self.assertIn("classList.add", document)
+        self.assertIn("new ResizeObserver(reportHeight)", document)
+        self.assertIn('<img class="expandIcon"', document)
+        self.assertNotIn(".etymologyTree .etymology_6", document)
+        self.assertNotIn(".rootAffixLi {", document)
 
-        book = Mock(assets=Mock(return_value={}))
-        article = DictionaryArticle(book)
-        self.addCleanup(article.close)
-        article.resize(400, 40)
-        article.show()
-        article.set_content("".join(f"<p>line {index}</p>" for index in range(30)))
-        QApplication.processEvents()
-        QApplication.processEvents()
-        self.assertGreater(article.article.height(), 180)
-        self.assertTrue(article.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents))
-        self.assertTrue(article.article.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents))
-        self.assertEqual(
-            article.article.verticalScrollBarPolicy(), Qt.ScrollBarPolicy.ScrollBarAlwaysOff,
-        )
+        with patch("dictionary_article.QWebView") as web_view:
+            web = web_view.return_value
+            book = Mock(assets=Mock(return_value={}))
+            article = DictionaryArticle(book)
+            self.addCleanup(article.close)
+            article.set_content("<p>content</p>")
+            self.assertTrue(article.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents))
+            self.assertTrue(article.container.testAttribute(
+                Qt.WidgetAttribute.WA_TransparentForMouseEvents
+            ))
+            web.setFlag.assert_called_once_with(Qt.WindowType.WindowTransparentForInput, True)
+            web.loadHtml.assert_called_once()
+            article._resize_article("240")
+            self.assertEqual(article.height(), 240)
 
     def test_builtin_book_keeps_chapter_occurrences_outside_sqlite(self):
         workspace = VocabularyWorkspace(self.context)

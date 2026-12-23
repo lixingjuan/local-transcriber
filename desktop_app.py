@@ -24,6 +24,11 @@ from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Callable
 from urllib.parse import parse_qs, urlparse
 
+# Qt must choose the macOS system WebKit backend before any PySide module is
+# imported; otherwise Qt WebView may try the optional WebEngine backend.
+if sys.platform == "darwin" and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+    os.environ.setdefault("QT_WEBVIEW_PLUGIN", "native")
+
 from PySide6.QtCore import (
     QEvent,
     QEasingCurve,
