@@ -1,5 +1,6 @@
 import os
 import csv
+import ctypes
 import sqlite3
 import tempfile
 import unittest
@@ -9,14 +10,14 @@ from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QProcess, QSettings, Qt, QTimer
+from PySide6.QtCore import QPoint, QProcess, QSettings, Qt, QTimer
 from PySide6.QtWidgets import (
-    QApplication, QDialogButtonBox, QFrame, QLabel,
+    QApplication, QDialogButtonBox, QFrame, QLabel, QScrollArea, QVBoxLayout, QWidget,
 )
 from PySide6.QtTest import QTest
 
 from desktop_vocabulary import ExtensionDisplayDialog, VocabularyWorkspace, WordDetail, WordDetailDialog
-from dictionary_article import DictionaryArticle, article_document
+from dictionary_article import DictionaryArticle, _NSPoint, _appkit_runtime, article_document
 from dictionary_library import DictionaryLibrary, convert_ecdict_csv
 from vocabulary_context import VocabularyContext, WordDetailRequest
 from vocabulary_store import VocabularyStore
@@ -75,6 +76,43 @@ class VocabularyPaginationTests(unittest.TestCase):
             web.loadHtml.assert_called_once()
             article._resize_article("240")
             self.assertEqual(article.height(), 240)
+
+    def test_native_dictionary_body_leaves_appkit_hit_testing_to_qt(self):
+        if self.app.platformName() != "cocoa" or os.environ.get("QT_WEBVIEW_PLUGIN") != "native":
+            self.skipTest("Requires macOS with the native Qt WebView backend")
+
+        scroll = QScrollArea()
+        self.addCleanup(scroll.close)
+        scroll.setWidgetResizable(True)
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        article = DictionaryArticle(Mock(assets=Mock(return_value={})))
+        layout.addWidget(article)
+        layout.addStretch()
+        scroll.setWidget(content)
+        scroll.resize(400, 280)
+        scroll.show()
+        article.set_content("<p>Dictionary body</p>")
+        self.app.processEvents()
+
+        objc = _appkit_runtime()
+        pointer = ctypes.c_void_p
+        message = ("objc_msgSend", objc)
+        send = ctypes.CFUNCTYPE(pointer, pointer, pointer)(message)
+        convert = ctypes.CFUNCTYPE(_NSPoint, pointer, pointer, _NSPoint, pointer)(message)
+        hit_test = ctypes.CFUNCTYPE(pointer, pointer, pointer, _NSPoint)(message)
+        is_descendant = ctypes.CFUNCTYPE(ctypes.c_bool, pointer, pointer, pointer)(message)
+        root = int(scroll.winId())
+        position = article.mapTo(scroll, QPoint(10, 10))
+        superview = send(root, objc.sel_registerName(b"superview"))
+        point = convert(root, objc.sel_registerName(b"convertPoint:toView:"),
+                        _NSPoint(position.x(), position.y()), superview)
+        hit = hit_test(root, objc.sel_registerName(b"hitTest:"), point)
+        web_view = int(article.web.winId())
+        self.assertTrue(hit)
+        self.assertTrue(web_view)
+        self.assertNotEqual(hit, web_view)
+        self.assertFalse(is_descendant(hit, objc.sel_registerName(b"isDescendantOf:"), web_view))
 
     def test_builtin_book_keeps_chapter_occurrences_outside_sqlite(self):
         workspace = VocabularyWorkspace(self.context)

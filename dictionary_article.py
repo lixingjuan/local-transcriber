@@ -1,6 +1,8 @@
 """Render indexed dictionary HTML with resources supplied by the dictionary."""
 
 from base64 import b64encode
+import ctypes
+from functools import lru_cache
 from html import escape
 from html.parser import HTMLParser
 import json
@@ -11,6 +13,7 @@ from pathlib import Path
 import sys
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QGuiApplication, QWindow
 
 # PySide 6.12 otherwise prefers WebEngine on macOS even when only the
 # lightweight system WebKit plug-in is installed. The backend must be selected
@@ -135,6 +138,84 @@ def article_document(content, assets):
             + f'<script nonce="{nonce}">const icons={icons};{INTERACTION}</script></body></html>')
 
 
+class _NSPoint(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+
+class _NSSize(ctypes.Structure):
+    _fields_ = [("width", ctypes.c_double), ("height", ctypes.c_double)]
+
+
+_ObjCPointer = ctypes.c_void_p
+
+
+@ctypes.CFUNCTYPE(_ObjCPointer, _ObjCPointer, _ObjCPointer, _NSPoint)
+def _skip_article_hit_test(_view, _selector, _point):
+    return None
+
+
+@lru_cache(maxsize=1)
+def _appkit_runtime():
+    objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+    pointer = _ObjCPointer
+    signatures = {
+        "objc_getClass": (pointer, [ctypes.c_char_p]),
+        "sel_registerName": (pointer, [ctypes.c_char_p]),
+        "class_getInstanceMethod": (pointer, [pointer, pointer]),
+        "method_getTypeEncoding": (ctypes.c_char_p, [pointer]),
+        "objc_allocateClassPair": (pointer, [pointer, ctypes.c_char_p, ctypes.c_size_t]),
+        "class_addMethod": (ctypes.c_bool, [pointer, pointer, pointer, ctypes.c_char_p]),
+        "objc_registerClassPair": (None, [pointer]),
+        "objc_disposeClassPair": (None, [pointer]),
+    }
+    for name, (result, arguments) in signatures.items():
+        function = getattr(objc, name)
+        function.restype = result
+        function.argtypes = arguments
+    return objc
+
+
+@lru_cache(maxsize=1)
+def _transparent_article_view_class():
+    objc = _appkit_runtime()
+    base = objc.objc_getClass(b"NSView")
+    selector = objc.sel_registerName(b"hitTest:")
+    method = objc.class_getInstanceMethod(base, selector)
+    encoding = objc.method_getTypeEncoding(method)
+    subclass = objc.objc_allocateClassPair(base, b"LocalTranscriberDictionaryHostView", 0)
+    if not subclass:
+        raise RuntimeError("Could not register the dictionary article's AppKit view")
+    implementation = ctypes.cast(_skip_article_hit_test, _ObjCPointer)
+    if not objc.class_addMethod(subclass, selector, implementation, encoding):
+        objc.objc_disposeClassPair(subclass)
+        raise RuntimeError("Could not set AppKit hit testing for the dictionary article")
+    objc.objc_registerClassPair(subclass)
+    return subclass
+
+
+def _appkit_article_window(parent):
+    objc = _appkit_runtime()
+    send = ctypes.CFUNCTYPE(_ObjCPointer, _ObjCPointer, _ObjCPointer)(("objc_msgSend", objc))
+    release = ctypes.CFUNCTYPE(None, _ObjCPointer, _ObjCPointer)(("objc_msgSend", objc))
+    view = send(_transparent_article_view_class(), objc.sel_registerName(b"new"))
+    window = QWindow.fromWinId(view)
+    if window is None:
+        release(view, objc.sel_registerName(b"release"))
+        raise RuntimeError("Could not wrap the dictionary article's AppKit view")
+    # A foreign QWindow borrows the NSView. Keep it alive until Qt destroys the wrapper.
+    release_selector = objc.sel_registerName(b"release")
+    window.destroyed.connect(lambda: release(view, release_selector))
+    window.setParent(parent)
+    return window
+
+
+@lru_cache(maxsize=1)
+def _appkit_resize_method():
+    objc = _appkit_runtime()
+    resize = ctypes.CFUNCTYPE(None, _ObjCPointer, _ObjCPointer, _NSSize)(("objc_msgSend", objc))
+    return resize, objc.sel_registerName(b"setFrameSize:")
+
+
 class NativeWebViewHost(QWidget):
     """Place a QWebView inside a native QWidget without QWindowContainer.
 
@@ -149,11 +230,24 @@ class NativeWebViewHost(QWidget):
         self.web = web
         self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self.winId()  # Ensure windowHandle() exists before parenting QWebView.
-        self.web.setParent(self.windowHandle())
+        self.winId()
+        parent_window = self.windowHandle()
+        self._appkit_window = None
+        if (
+            sys.platform == "darwin"
+            and QGuiApplication.platformName() == "cocoa"
+            and os.environ.get("QT_WEBVIEW_PLUGIN") == "native"
+        ):
+            # AppKit can still hit the embedded WKWebView despite the Qt flags.
+            self._appkit_window = _appkit_article_window(parent_window)
+            parent_window = self._appkit_window
+        self.web.setParent(parent_window)
         self._sync_geometry()
 
     def _sync_geometry(self):
+        if self._appkit_window is not None:
+            resize, selector = _appkit_resize_method()
+            resize(self._appkit_window.winId(), selector, _NSSize(self.width(), self.height()))
         self.web.setGeometry(0, 0, self.width(), self.height())
 
     def resizeEvent(self, event):
