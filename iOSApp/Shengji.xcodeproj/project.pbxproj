@@ -17,6 +17,7 @@
 		A10000000000000000000004 /* BBCWorksheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000005 /* BBCWorksheet.swift */; };
 		A10000000000000000000005 /* ListeningProgress.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000006 /* ListeningProgress.swift */; };
 		A10000000000000000000006 /* CloudTranslations.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000007 /* CloudTranslations.swift */; };
+		A100000000000000000000F6 /* TranscriptMarks.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000000000000F7 /* TranscriptMarks.swift */; };
 		A10000000000000000000007 /* NotesLibraryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000008 /* NotesLibraryView.swift */; };
 /* End PBXBuildFile section */
 
@@ -30,6 +31,7 @@
 		A20000000000000000000005 /* BBCWorksheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BBCWorksheet.swift; sourceTree = "<group>"; };
 		A20000000000000000000006 /* ListeningProgress.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ListeningProgress.swift; sourceTree = "<group>"; };
 		A20000000000000000000007 /* CloudTranslations.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudTranslations.swift; sourceTree = "<group>"; };
+		A200000000000000000000F7 /* TranscriptMarks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptMarks.swift; sourceTree = "<group>"; };
 		A20000000000000000000008 /* NotesLibraryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotesLibraryView.swift; sourceTree = "<group>"; };
 		A20000000000000000000003 /* Shengji.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Shengji.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -63,6 +65,7 @@
 				A20000000000000000000005 /* BBCWorksheet.swift */,
 				A20000000000000000000006 /* ListeningProgress.swift */,
 				A20000000000000000000007 /* CloudTranslations.swift */,
+				A200000000000000000000F7 /* TranscriptMarks.swift */,
 				A20000000000000000000008 /* NotesLibraryView.swift */,
 				A20000000000000000000009 /* Ebook.swift */,
 				A20000000000000000000010 /* EbookReader.swift */,
@@ -155,6 +158,7 @@
 				A10000000000000000000004 /* BBCWorksheet.swift in Sources */,
 				A10000000000000000000005 /* ListeningProgress.swift in Sources */,
 				A10000000000000000000006 /* CloudTranslations.swift in Sources */,
+				A100000000000000000000F6 /* TranscriptMarks.swift in Sources */,
 				A10000000000000000000007 /* NotesLibraryView.swift in Sources */,
 				A10000000000000000000008 /* Ebook.swift in Sources */,
 				A10000000000000000000009 /* EbookReader.swift in Sources */,

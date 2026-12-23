@@ -22,6 +22,7 @@ BUILD_SCRIPT = SOURCE_DIR / "build_translation_helper.sh"
 DEV_HELPER = PROJECT_ROOT / ".build/mac-translation/ShengjiTranslation.app/Contents/MacOS/shengji-translate"
 TRANSLATION_SUFFIX = ".zh-Hans.json"
 _cloud_write_lock = Lock()
+_device_id_lock = Lock()
 
 
 def supported() -> bool:
@@ -67,6 +68,11 @@ class TranslationCache:
                 staging.unlink(missing_ok=True)
 
     def device_id(self) -> str:
+        # Translation and mark workers can both request the first ID on launch.
+        with _device_id_lock:
+            return self._load_device_id()
+
+    def _load_device_id(self) -> str:
         path = self.directory / "sync-device-id"
         try:
             return str(UUID(path.read_text(encoding="ascii").strip()))
@@ -150,6 +156,21 @@ class CloudTranslationSync(QObject):
         record: Path, cache_path: Path, cache: TranslationCache, root: Path, grouped: Path,
         parse_transcript: Callable[[object], tuple[list[dict[str, object]], str | None]],
     ) -> dict[str, str]:
+        match = CloudTranslationSync.match_record(record, cache_path, cache, root, grouped, parse_transcript)
+        if not match:
+            return {}
+        folder, fingerprint, count = match
+        with _cloud_write_lock:
+            local = _valid_rows(cache.read(cache_path), count)
+            return synchronize_cloud_translations(
+                folder, fingerprint, cache.device_id() if local else None, local, count
+            )
+
+    @staticmethod
+    def match_record(
+        record: Path, cache_path: Path, cache: TranslationCache, root: Path, grouped: Path,
+        parse_transcript: Callable[[object], tuple[list[dict[str, object]], str | None]],
+    ) -> tuple[Path, str, int] | None:
         # The iCloud copy rewrites metadata.source. Compare all segments first, then
         # hash the cloud copy's bytes so iOS can reuse its original local cache key.
         folders = (grouped / record.parent.name, root / record.parent.name)
@@ -167,12 +188,8 @@ class CloudTranslationSync(QObject):
                     continue
                 if cache.path_for(items) != cache_path:
                     continue
-                with _cloud_write_lock:
-                    local = _valid_rows(cache.read(cache_path), len(items))
-                    return synchronize_cloud_translations(
-                        folder, sha256(data).hexdigest(), cache.device_id() if local else None, local, len(items)
-                    )
-        return {}
+                return folder, sha256(data).hexdigest(), len(items)
+        return None
 
 
 class MacTranslation(QObject):

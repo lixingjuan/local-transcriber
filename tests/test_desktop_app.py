@@ -1594,6 +1594,64 @@ print(json.dumps({{"done": True}}), flush=True)
         self.assertEqual(fake_player.position, 3250)
         self.assertTrue(fake_player.played)
 
+    def test_cloud_marks_update_open_mac_preview(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            grouped = root / "转写资料"
+            folder = grouped / "lesson"
+            folder.mkdir(parents=True)
+            result = folder / "transcript.json"
+            segments = [{"start": 0.0, "end": 1.0, "text": "First", "translation": "第一句"}]
+            data = json.dumps(segments).encode()
+            result.write_bytes(data)
+            shared = folder / "标记" / sha256(data).hexdigest()
+            shared.mkdir(parents=True)
+            phone = shared / "00000000-0000-4000-8000-000000000001.json"
+            part = dict(time=0, type="translation", start=1, text="一句")
+            phone.write_text(json.dumps(dict(version=1, marks={"phone": [part]}, deleted=[])))
+            window = MainWindow(HistoryStore(root / "history.json"))
+            self.addCleanup(window.close)
+            window.settings = QSettings(str(root / "test.ini"), QSettings.Format.IniFormat)
+            with patch("desktop_app.CLOUD_ROOT", root), patch("desktop_app.CLOUD_RECORDINGS_DIR", grouped):
+                window._show_transcript_result("test", segments, record_key=str(result), cloud_record=result)
+                for _ in range(100):
+                    if window.marks_list.count():
+                        break
+                    QTest.qWait(20)
+                self.assertEqual(window._transcript_marks, [[part]])
+                self.assertEqual(window.transcript_list.marked_ranges[0], [(19, 21)])
+                phone.write_text(json.dumps(dict(version=1, marks={}, deleted=["phone"])))
+                window._sync_marks()
+                for _ in range(100):
+                    if not window.marks_list.count():
+                        break
+                    QTest.qWait(20)
+                self.assertEqual(window._transcript_marks, [])
+                self.assertFalse(window.transcript_list.marked_ranges)
+
+    def test_mark_migration_splits_bilingual_selection_and_preserves_backup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            window = MainWindow(HistoryStore(root / "history.json"))
+            self.addCleanup(window.close)
+            window.settings = QSettings(str(root / "test.ini"), QSettings.Format.IniFormat)
+            window._preview_key = "legacy"
+            key = window._marks_setting()
+            legacy = [[{"time": 0, "start": 15, "text": "listen\n练习"}]]
+            window.settings.setValue(key, legacy)
+            segments = [{"start": 0, "end": 1, "text": "🎧 listen", "translation": "练习听力"}]
+            window._show_transcript_result("test", segments, record_key="legacy")
+            self.assertEqual(window._transcript_marks, [[
+                dict(time=0, type="original", start=3, text="listen"),
+                dict(time=0, type="translation", start=0, text="练习"),
+            ]])
+            self.assertEqual(window.transcript_list.marked_ranges[0], [(15, 21), (22, 24)])
+            window._transcript_marks.clear()
+            window._save_transcript_marks()
+            window._show_transcript_result("test", segments, record_key="legacy")
+            self.assertEqual(window._transcript_marks, [])
+            self.assertEqual(window.settings.value(key, [], type=list), legacy)
+
     def test_dragging_subtitles_marks_text_without_clicking_and_restores_per_record(self):
         segments = [
             {"start": 0.0, "end": 1.0, "text": "Mark this phrase."},

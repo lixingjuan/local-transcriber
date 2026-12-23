@@ -49,13 +49,7 @@ enum CloudTranslations {
         if !missing.isEmpty {
             own.merge(missing) { first, _ in first }
             let data = try JSONEncoder().encode(own)
-            var coordinationError: NSError?
-            var writeError: Error?
-            NSFileCoordinator().coordinate(writingItemAt: ownFile, options: .forReplacing, error: &coordinationError) { url in
-                do { try data.write(to: url, options: .atomic) }
-                catch { writeError = error }
-            }
-            if let error = coordinationError ?? writeError { throw error }
+            try writeData(data, to: ownFile)
             entries.merge(missing) { first, _ in first }
         }
         return entries
@@ -66,6 +60,16 @@ enum CloudTranslations {
     }
 
     private static func read(_ url: URL, segmentCount: Int) throws -> [Int: String] {
+        let data = try readData(url)
+        let decoded = try JSONDecoder().decode([String: String].self, from: data)
+        var entries: [Int: String] = [:]
+        for (key, value) in decoded {
+            if let index = Int(key), String(index) == key { entries[index] = value }
+        }
+        return validated(entries, segmentCount: segmentCount)
+    }
+
+    static func readData(_ url: URL) throws -> Data {
         var coordinationError: NSError?
         var result: Result<Data, Error>?
         NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { file in
@@ -73,11 +77,16 @@ enum CloudTranslations {
         }
         if let error = coordinationError { throw error }
         guard let data = try result?.get() else { throw CocoaError(.fileReadUnknown) }
-        let decoded = try JSONDecoder().decode([String: String].self, from: data)
-        var entries: [Int: String] = [:]
-        for (key, value) in decoded {
-            if let index = Int(key), String(index) == key { entries[index] = value }
+        return data
+    }
+
+    static func writeData(_ data: Data, to ownFile: URL) throws {
+        var coordinationError: NSError?
+        var writeError: Error?
+        NSFileCoordinator().coordinate(writingItemAt: ownFile, options: .forReplacing, error: &coordinationError) { url in
+            do { try data.write(to: url, options: .atomic) }
+            catch { writeError = error }
         }
-        return validated(entries, segmentCount: segmentCount)
+        if let error = coordinationError ?? writeError { throw error }
     }
 }

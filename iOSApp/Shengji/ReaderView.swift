@@ -21,14 +21,18 @@ struct Transcript: Decodable {
         let translation: String?
 
         private enum CodingKeys: String, CodingKey {
-            case start, end, text, translation
+            case start, end, text, translation, speaker
         }
 
         init(from decoder: Decoder) throws {
             let fields = try decoder.container(keyedBy: CodingKeys.self)
             start = try fields.decode(Double.self, forKey: .start)
             end = try fields.decode(Double.self, forKey: .end)
-            text = try fields.decode(String.self, forKey: .text)
+            let original = try fields.decode(String.self, forKey: .text).trimmingCharacters(in: .whitespacesAndNewlines)
+            // Match the Mac row's UTF-16 offsets for speaker-labelled transcripts.
+            let speaker = (try? fields.decode(String.self, forKey: .speaker))?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            text = speaker.isEmpty ? original : speaker + "：" + original
             let value = (try? fields.decode(String.self, forKey: .translation))?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             translation = value.flatMap { $0.isEmpty ? nil : $0 }
@@ -535,6 +539,7 @@ struct SentenceRepeatProgress {
         recordLoadError = nil
         translationCacheURL = nil
         translationFingerprint = nil
+        marks = TranscriptMarks()
         transcript = nil
         cachedTranslations = [:]
         title = record.title
@@ -612,6 +617,10 @@ struct SentenceRepeatProgress {
         cachedTranslations = recording.cachedTranslations
         transcript = recording.transcript
         openRecord = record
+        if let key = markKey, let data = UserDefaults.standard.data(forKey: key) {
+            marks = (try? TranscriptMarks.decode(data)) ?? TranscriptMarks()
+        }
+        Task { await synchronizeMarks() }
         nowPlayingArtwork = recordingArtwork(for: record)
         if let position = listeningProgress.resumePosition(for: record), position < recording.player.duration {
             recording.player.currentTime = position
@@ -759,6 +768,57 @@ struct SentenceRepeatProgress {
         if record.cloudFolder != nil { Task { await synchronizeOpenTranslations() } }
     }
 
+    @Published private(set) var marks = TranscriptMarks() {
+        didSet {
+            visibleMarks = marks.visible
+            partsByTime = Dictionary(grouping: visibleMarks.flatMap { $0 }, by: \.time)
+        }
+    }
+    private(set) var visibleMarks: [[MarkPart]] = []
+    private(set) var partsByTime: [Int: [MarkPart]] = [:]
+
+    private var markKey: String? {
+        guard let record = openRecord, let fingerprint = translationFingerprint else { return nil }
+        return "marks.v1." + CloudTranslations.fingerprint(Data(record.storageKey.utf8)) + "." + fingerprint
+    }
+
+    func editMarks(_ change: (inout TranscriptMarks) -> Void) {
+        var next = marks
+        change(&next)
+        guard next != marks else { return }
+        storeMarks(next)
+        Task { await synchronizeMarks() }
+    }
+
+    private func storeMarks(_ next: TranscriptMarks) {
+        guard let key = markKey else { return }
+        do {
+            UserDefaults.standard.set(try JSONEncoder().encode(next), forKey: key)
+            marks = next
+        } catch { self.error = "无法保存标记" }
+    }
+
+    func synchronizeMarks() async {
+        guard let folder = openRecord?.cloudFolder, let fingerprint = translationFingerprint,
+              let key = markKey, let bookmark = UserDefaults.standard.data(forKey: "icloudFolderBookmark") else { return }
+        let local = marks, device = progressDeviceID
+        do {
+            let incoming = try await Task.detached(priority: .utility) {
+                var stale = false
+                let root = try URL(resolvingBookmarkData: bookmark, options: .withoutUI,
+                                   relativeTo: nil, bookmarkDataIsStale: &stale)
+                guard root.startAccessingSecurityScopedResource() else { throw CocoaError(.fileReadNoPermission) }
+                defer { root.stopAccessingSecurityScopedResource() }
+                return try local.synchronize(folder: Self.cloudRecordFolder(folder, in: root),
+                                             fingerprint: fingerprint, device: device)
+            }.value
+            guard key == markKey, bookmark == UserDefaults.standard.data(forKey: "icloudFolderBookmark") else { return }
+            var merged = marks
+            merged.merge(incoming)
+            if marks != merged { storeMarks(merged) }
+        } catch { NSLog("Mark sync failed: %@", error.localizedDescription) }
+    }
+
     func synchronizeOpenTranslations() async {
         guard let record = openRecord, let folder = record.cloudFolder, let translationCacheURL,
               let fingerprint = translationFingerprint, let transcript,
@@ -840,10 +900,10 @@ struct SentenceRepeatProgress {
         } catch { self.error = "保存记录失败：\(error.localizedDescription)" }
     }
 
-    func playSegment(at index: Int) {
+    func playSegment(at index: Int, restart: Bool = false) {
         guard let audio else { error = "请先导入对应的音频文件"; return }
         guard let segments = transcript?.segments, segments.indices.contains(index) else { return }
-        if currentSegment == index && audio.isPlaying {
+        if !restart && currentSegment == index && audio.isPlaying {
             pausePlayback()
             return
         }
@@ -1125,7 +1185,9 @@ struct ReaderView: View {
             while !Task.isCancelled {
                 if !model.waitingForCloudContinuation {
                     await model.synchronizeListeningProgress()
+                    async let marks: Void = model.synchronizeMarks()
                     await model.synchronizeOpenTranslations()
+                    await marks
                 }
                 do { try await Task.sleep(for: .seconds(15)) }
                 catch { return }
@@ -1514,6 +1576,7 @@ private struct TranscriptReaderPage: View {
     @State private var activeTextSelection: SelectableTranscriptText.Coordinator?
     @State private var selectionScroll: SelectableTranscriptText.Coordinator?
     @State private var segmentAtSelectionEnd: Int?
+    @State private var showMarks = false
     @State private var showChapters = false
     @State private var showWorksheet = false
     @State private var transcriptLaidOut = false
@@ -1539,6 +1602,14 @@ private struct TranscriptReaderPage: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                Button { showMarks = true } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "bookmark")
+                        Text(String(model.visibleMarks.count)).monospacedDigit()
+                    }
+                }
+                .accessibilityLabel("标记 \(model.visibleMarks.count)")
+                .disabled(isLoading || loadError != nil)
                 Button { model.togglePlayback() } label: { Image(systemName: model.playing ? "pause.fill" : "play.fill") }
                     .buttonStyle(.borderedProminent)
                     .disabled(isLoading || loadError != nil)
@@ -1632,9 +1703,9 @@ private struct TranscriptReaderPage: View {
                             ForEach(transcript.segments.indices, id: \.self) { index in
                                 let segment = transcript.segments[index]
                                 VStack(alignment: .leading, spacing: 6) {
-                                    selectableText(segment.text, at: index)
+                                    selectableText(segment.text, at: index, time: markTime(segment.start))
                                     if let translation = segment.translation ?? model.cachedTranslations[index] {
-                                        selectableText(translation, at: index, isTranslation: true)
+                                        selectableText(translation, at: index, time: markTime(segment.start), isTranslation: true)
                                     }
                                     Button {
                                         tapSegment(at: index)
@@ -1676,6 +1747,17 @@ private struct TranscriptReaderPage: View {
                         await Task.yield()
                         guard !Task.isCancelled else { return }
                         withAnimation(.easeInOut(duration: 0.2)) { proxy.scrollTo(index, anchor: .center) }
+                    }
+                    .sheet(isPresented: $showMarks) {
+                        MarkList(model: model) { time in
+                            showMarks = false
+                            activeTextSelection?.dismissSelection()
+                            if let index = transcript.segments.firstIndex(where: { markTime($0.start) == time }) {
+                                model.playSegment(at: index, restart: true)
+                                proxy.scrollTo(index, anchor: .center)
+                            }
+                        }
+                        .presentationDetents([.medium, .large])
                     }
                     .sheet(isPresented: $showChapters, onDismiss: {
                         guard let chapter = pendingChapter else { return }
@@ -1726,9 +1808,19 @@ private struct TranscriptReaderPage: View {
         }
     }
 
-    private func selectableText(_ text: String, at index: Int, isTranslation: Bool = false) -> some View {
-        SelectableTranscriptText(
+    private func selectableText(_ text: String, at index: Int, time: Int, isTranslation: Bool = false) -> some View {
+        let kind: MarkPart.Kind = isTranslation ? .translation : .original
+        let parts = model.partsByTime[time, default: []].filter { $0.type == kind }
+        return SelectableTranscriptText(
             text: text,
+            highlights: parts.compactMap { $0.range(in: text) },
+            mark: { range in
+                let selected = (text as NSString).substring(with: range)
+                let trimmed = selected.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return }
+                let offset = range.location + (selected as NSString).range(of: trimmed).location
+                model.editMarks { $0.add(MarkPart(time: time, type: kind, start: offset, text: trimmed)) }
+            },
             style: isTranslation ? .subheadline : .body,
             color: isTranslation ? .secondaryLabel : .label,
             play: { tapSegment(at: index) },
@@ -1852,8 +1944,47 @@ private struct TranscriptTranslationControl: View {
     }
 }
 
+private func markTime(_ seconds: Double) -> Int {
+    Int((seconds * 1000).rounded(.toNearestOrEven))
+}
+
+private struct MarkList: View {
+    @ObservedObject var model: ReaderModel
+    let jump: (Int) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List(model.visibleMarks, id: \.self) { parts in
+                Button {
+                    jump(parts[0].time)
+                } label: {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(playbackClock(Double(parts[0].time) / 1000)).font(.caption.monospacedDigit())
+                        Text(parts.map(\.text).joined(separator: " ")).foregroundStyle(.primary)
+                    }
+                }
+                .swipeActions {
+                    Button("取消标记", role: .destructive) { model.editMarks { $0.remove(parts) } }
+                }
+            }
+            .overlay {
+                if model.visibleMarks.isEmpty {
+                    ContentUnavailableView("暂无标记", systemImage: "bookmark",
+                                           description: Text("长按字幕选中文字，再点“标记”。"))
+                }
+            }
+            .navigationTitle("标记 (\(model.visibleMarks.count))")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("完成") { dismiss() } }
+        }
+    }
+}
+
 private struct SelectableTranscriptText: UIViewRepresentable {
     let text: String
+    let highlights: [NSRange]
+    let mark: (NSRange) -> Void
     let style: UIFont.TextStyle
     let color: UIColor
     let play: () -> Void
@@ -1890,7 +2021,18 @@ private struct SelectableTranscriptText: UIViewRepresentable {
         context.coordinator.play = play
         context.coordinator.selectionChanged = selectionChanged
         context.coordinator.selectionScrollChanged = selectionScrollChanged
+        let coordinator = context.coordinator
+        coordinator.mark = mark
+        guard view.text != text || coordinator.highlights != highlights else { return }
         if view.text != text { view.text = text }
+        coordinator.highlights = highlights
+        let storage = view.textStorage
+        storage.beginEditing()
+        storage.removeAttribute(.backgroundColor, range: NSRange(location: 0, length: storage.length))
+        for range in highlights {
+            storage.addAttribute(.backgroundColor, value: UIColor.systemYellow.withAlphaComponent(0.42), range: range)
+        }
+        storage.endEditing()
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
@@ -1909,6 +2051,21 @@ private struct SelectableTranscriptText: UIViewRepresentable {
 
     final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate {
         weak var textView: UITextView?
+        var highlights: [NSRange] = []
+        var mark: ((NSRange) -> Void)?
+
+        func textView(_ textView: UITextView, editMenuForTextIn range: NSRange,
+                      suggestedActions: [UIMenuElement]) -> UIMenu? {
+            guard range.length > 0 else { return nil }
+            let source = textView.text
+            let action = UIAction(title: "标记", image: UIImage(systemName: "bookmark")) { [weak self] _ in
+                guard let self, self.textView?.text == source else { return }
+                self.mark?(range)
+                self.dismissSelection()
+            }
+            return UIMenu(children: [action] + suggestedActions)
+        }
+
         private weak var scrollPan: UIPanGestureRecognizer?
         private var scrolling = false
         private(set) var isSelected = false

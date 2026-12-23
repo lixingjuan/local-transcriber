@@ -115,6 +115,7 @@ from desktop_vocabulary import VocabularyWorkspace, WordDetailDialog
 from history_store import HistoryStore, TranscriptionRecord
 from vocabulary_context import VocabularyContext
 from vocabulary_store import VocabularyStore
+import cloud_marks
 from transcript_marks import SelectableSubtitles, subtitle_excerpt, utf16_length
 from mac_translation import CloudTranslationSync, MacTranslation, TranslationCache, supported as mac_translation_supported
 from bbc_learning import (
@@ -1672,9 +1673,14 @@ class MainWindow(QMainWindow):
             history_root / "transcription_history.json"
         )
         self.translation_cache = TranslationCache(self.history_store.path.parent / "Translations")
+        self.mark_sync = cloud_marks.MarkSync(self)
+        self.mark_sync.finished.connect(self._marks_received)
+        self._mark_state = cloud_marks.merge()
+        QApplication.instance().applicationStateChanged.connect(self._marks_foreground)
         self.cloud_translation = CloudTranslationSync()
         self.cloud_translation.finished.connect(self._finish_cloud_translation_sync)
         self.cloud_translation_timer = QTimer(self)
+        self.cloud_translation_timer.timeout.connect(self._sync_marks)
         self.cloud_translation_timer.setInterval(15000)
         self.cloud_translation_timer.timeout.connect(self._sync_preview_translations)
         self.mac_translation = MacTranslation(self)
@@ -2210,7 +2216,7 @@ class MainWindow(QMainWindow):
             QListWidget.SelectionMode.SingleSelection
         )
         self.transcript_list.itemClicked.connect(self._on_transcript_item_clicked)
-        self.transcript_list.mark_requested.connect(self._add_transcript_mark)
+        self.transcript_list.mark_requested.connect(self._mark_selection)
         self.transcript_list.selection_finished.connect(self._resume_transcript_follow)
         self._transcript_marks: list[list[dict[str, object]]] = []
 
@@ -3727,8 +3733,26 @@ class MainWindow(QMainWindow):
             item = QListWidgetItem(self._transcript_row_text(item_data))
             item.setData(Qt.ItemDataRole.UserRole, round(start * 1000))
             self.transcript_list.addItem(item)
-        self._transcript_marks = self.settings.value(self._marks_setting(), [], type=list)
-        self._refresh_transcript_marks()
+        key = self._marks_setting()
+        saved = self.settings.value(self._mark_state_key())
+        if saved:
+            try:
+                self._mark_state = cloud_marks.merge(json.loads(saved))
+            except (TypeError, ValueError):
+                self.settings.setValue(self._mark_state_key() + "-backup", saved)
+                self._mark_state = cloud_marks.merge()
+                self.log_edit.appendPlainText("本地标记格式异常，已备份。将尝试从 iCloud 恢复。")
+        else:
+            migrated_key = key + "-migrated"
+            legacy = [] if self.settings.contains(migrated_key) else self.settings.value(key, [], type=list)
+            migrated = [self._relative_parts(mark) for mark in legacy]
+            self._mark_state = cloud_marks.reconcile(cloud_marks.merge(), list(filter(None, migrated)))
+            if legacy:
+                self._persist_marks()
+                if self.settings.status() == QSettings.Status.NoError:
+                    self.settings.setValue(migrated_key, True)
+        self._show_mark_state()
+        self._sync_marks()
 
         self.reader_description.setText(
             f"共 {len(transcript_items)} 个段落 · 单击字幕播放／暂停 · 拖选文字可标记"
@@ -3756,6 +3780,65 @@ class MainWindow(QMainWindow):
     def _marks_setting(self) -> str:
         return f"transcriptMarks/{sha256(self._preview_key.encode()).hexdigest()}"
 
+    def _mark_state_key(self) -> str:
+        # Keep a revised transcript at the same path separate from its predecessor.
+        version = self._preview_translation_path.stem if self._preview_translation_path else "local"
+        return self._marks_setting() + "-v2/" + version
+
+    def _relative_parts(self, selection):
+        # Qt offsets include the timestamp, padding and (for translations) original.
+        result = []
+        for part in selection:
+            for index, item in enumerate(self._preview_items):
+                if round(float(item["start"]) * 1000) != part["time"]:
+                    continue
+                prefix = self.transcript_list._text_start(self.transcript_list.item(index))
+                boundary = utf16_length(str(item["text"]).strip())
+                offset = part["start"] - prefix
+                text = part["text"]
+                if offset < boundary:
+                    original = subtitle_excerpt(text, 0, boundary - offset).rstrip()
+                    if original:
+                        result.append(dict(part, type="original", text=original, start=offset))
+                if offset + utf16_length(text) > boundary + 1:
+                    tail = subtitle_excerpt(text, max(0, boundary + 1 - offset), utf16_length(text))
+                    if tail.strip():
+                        start = max(0, offset - boundary - 1) + utf16_length(tail) - utf16_length(tail.lstrip())
+                        result.append(dict(part, type="translation", text=tail.strip(), start=start))
+                break
+        return result
+
+    def _mark_selection(self, selection):
+        if parts := self._relative_parts(selection):
+            self._add_transcript_mark(parts)
+
+    def _marks_foreground(self, state):
+        if state == Qt.ApplicationState.ApplicationActive:
+            self._sync_marks()
+
+    def _sync_marks(self):
+        if self._preview_cloud_record and self._preview_translation_path:
+            self.mark_sync.sync(self._mark_state_key(), self._mark_state,
+                                self._preview_cloud_record, self._preview_translation_path,
+                                self.translation_cache, CLOUD_ROOT, CLOUD_RECORDINGS_DIR,
+                                self._parse_transcript_payload)
+
+    def _marks_received(self, key, incoming):
+        if not self._preview_key or key != self._mark_state_key():
+            return
+        merged = cloud_marks.merge(self._mark_state, incoming)
+        if merged != self._mark_state:
+            self._mark_state = merged
+            self._persist_marks()
+            self._show_mark_state()
+
+    def _show_mark_state(self):
+        self._transcript_marks = []
+        for parts in self._mark_state["marks"].values():
+            if parts not in self._transcript_marks:
+                self._transcript_marks.append(parts)
+        self._refresh_transcript_marks()
+
     @staticmethod
     def _transcript_mark_contains(outer: list, inner: list) -> bool:
         """Return whether every selected range in inner is covered by outer."""
@@ -3764,8 +3847,11 @@ class MainWindow(QMainWindow):
             inner_end = inner_start + utf16_length(inner_part["text"])
             if not any(
                 outer_part["time"] == inner_part["time"]
+                and outer_part.get("type") == inner_part.get("type")
                 and outer_part["start"] <= inner_start
                 and outer_part["start"] + utf16_length(outer_part["text"]) >= inner_end
+                and subtitle_excerpt(outer_part["text"], inner_start - outer_part["start"],
+                                     inner_end - outer_part["start"]) == inner_part["text"]
                 for outer_part in outer
             ):
                 return False
@@ -3782,14 +3868,19 @@ class MainWindow(QMainWindow):
         self._save_transcript_marks()
 
     def _save_transcript_marks(self) -> None:
-        self.settings.setValue(self._marks_setting(), self._transcript_marks)
-        self.settings.sync()
+        self._mark_state = cloud_marks.reconcile(self._mark_state, self._transcript_marks)
+        self._persist_marks()
         self._refresh_transcript_marks()
+        self._sync_marks()
+
+    def _persist_marks(self):
+        self.settings.setValue(self._mark_state_key(), json.dumps(self._mark_state, ensure_ascii=False))
+        self.settings.sync()
         if self.settings.status() != QSettings.Status.NoError:
             QMessageBox.warning(self, "标记未保存", "无法将标记保存到本机。")
 
     def _refresh_transcript_marks(self) -> None:
-        self._transcript_marks.sort(key=lambda mark: (mark[0]["time"], mark[0]["start"]))
+        self._transcript_marks.sort(key=lambda mark: (mark[0]["time"], mark[0]["type"], mark[0]["start"]))
         self.marks_list.clear()
         for mark in self._transcript_marks:
             excerpt = " ".join(part["text"] for part in mark)
@@ -3810,14 +3901,18 @@ class MainWindow(QMainWindow):
             rows_by_time.setdefault(time, []).append(row)
         for mark in self._transcript_marks:
             for part in mark:
-                start = part["start"]
-                end = start + utf16_length(part["text"])
-                matches = [
-                    row for row in rows_by_time.get(part["time"], ())
-                    if subtitle_excerpt(view.item(row).text(), start, end) == part["text"]
-                ]
+                matches = []
+                for row in rows_by_time.get(part["time"], ()):
+                    item = self._preview_items[row]
+                    start = view._text_start(view.item(row)) + part["start"]
+                    if part["type"] == "translation":
+                        start += utf16_length(str(item["text"]).strip()) + 1
+                    end = start + utf16_length(part["text"])
+                    if subtitle_excerpt(view.item(row).text(), start, end) == part["text"]:
+                        matches.append((row, start, end))
                 if len(matches) == 1:
-                    view.marked_ranges[matches[0]].append((start, end))
+                    row, start, end = matches[0]
+                    view.marked_ranges[row].append((start, end))
         view.viewport().update()
 
     def _on_mark_clicked(self, item: QListWidgetItem) -> None:
@@ -3839,7 +3934,7 @@ class MainWindow(QMainWindow):
         mark = self._transcript_marks[row]
         menu = QMenu(self.marks_list)
         remove = menu.addAction("取消标记")
-        if menu.exec(self.marks_list.viewport().mapToGlobal(point)) == remove and key == self._preview_key:
+        if menu.exec(self.marks_list.viewport().mapToGlobal(point)) == remove and key == self._preview_key and mark in self._transcript_marks:
             self._transcript_marks.remove(mark)
             self._save_transcript_marks()
 
