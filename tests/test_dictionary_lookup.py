@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QLabel
 
 from desktop_dictionary import DictionaryLookupWorkspace
 from desktop_vocabulary import WordDetail
@@ -70,6 +70,12 @@ class DictionaryLookupWorkspaceTests(unittest.TestCase):
 
         self.assertIn("主要词库", self.workspace.detail.meaning.text())
         self.assertIn("结构；构造", self.workspace.detail.meaning.text())
+        visible_parts = {
+            label.objectName(): label.text()
+            for label in self.workspace.detail.definition_card.findChildren(QLabel)
+        }
+        self.assertEqual(visible_parts["vocabDefinitionSource"], "主要词库")
+        self.assertEqual(visible_parts["vocabDefinitionTranslation"], "结构；构造")
 
 
 if __name__ == "__main__":

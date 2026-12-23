@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import csv
+import re
 import sqlite3
 from sys import platform
 from urllib.parse import quote
@@ -55,6 +56,27 @@ VOCABULARY_STYLE = """
         color: #202831; font-size: 17px; font-weight: 600; padding: 0 3px 3px;
     }
     QLabel#vocabMeaning { color: #303136; font-size: 14px; }
+    QFrame#vocabDefinition {
+        background: transparent; border: none;
+    }
+    QLabel#vocabDefinitionEyebrow {
+        color: #6f7078; font-size: 10px; font-weight: 600; letter-spacing: 1px;
+    }
+    QLabel#vocabDefinitionSource, QLabel#vocabDefinitionChip {
+        background: #ececef; color: #55565d; border-radius: 7px;
+        font-size: 10px; padding: 3px 7px;
+    }
+    QLabel#vocabDefinitionTranslation { color: #202124; font-size: 15px; font-weight: 500; }
+    QLabel#vocabDefinitionEnglish { color: #4b4c53; font-size: 13px; }
+    QLabel#vocabDefinitionPos {
+        background: #e8e8eb; color: #55565d; border-radius: 6px;
+        font-size: 10px; font-weight: 600; padding: 2px 6px;
+    }
+    QLabel#vocabDefinitionMetaKey { color: #777880; font-size: 10px; }
+    QLabel#vocabDefinitionMetaValue { color: #3f4046; font-size: 11px; font-weight: 500; }
+    QLabel#vocabDefinitionStars { color: #202124; font-size: 12px; letter-spacing: 1px; }
+    QFrame#vocabDefinitionDivider { background: #e3e3e6; border: none; max-height: 1px; }
+    QFrame#vocabDefinitionForms { background: transparent; border: none; }
     QLabel#vocabSecondary, QLabel#vocabStatus { color: #666871; font-size: 12px; }
     QLabel#vocabSource { color: #8a8c94; font-size: 9px; }
     QComboBox#vocabPicker, QLineEdit#vocabSearch, QComboBox#vocabSensePicker {
@@ -110,6 +132,161 @@ def speaker_icon(color, waves):
         painter.drawArc(11 - radius, 12 - radius, radius * 2, radius * 2, -45 * 16, 90 * 16)
     painter.end()
     return QIcon(pixmap)
+
+
+class DefinitionCard(QFrame):
+    """A quiet, structured rendering of otherwise flat dictionary text."""
+
+    _META_KEYS = {
+        "词性分布": "词性",
+        "柯林斯": "柯林斯",
+        "标签": "标签",
+        "BNC 词频": "BNC",
+        "当代词频": "当代",
+        "词形": "词形变化",
+    }
+    _FORM_KEYS = {
+        "i": "现在分词",
+        "3": "第三人称",
+        "p": "过去式",
+        "d": "过去分词",
+        "r": "比较级",
+        "t": "最高级",
+        "s": "复数",
+    }
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("vocabDefinition")
+        self.content_layout = QVBoxLayout(self)
+        self.content_layout.setContentsMargins(16, 14, 16, 15)
+        self.content_layout.setSpacing(10)
+
+    @staticmethod
+    def _label(text, object_name, *, wrap=False):
+        label = QLabel(text)
+        label.setObjectName(object_name)
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        label.setWordWrap(wrap)
+        return label
+
+    @staticmethod
+    def _clear(layout):
+        while layout.count():
+            item = layout.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+            elif item.layout() is not None:
+                DefinitionCard._clear(item.layout())
+
+    def set_entries(self, entries):
+        self._clear(self.content_layout)
+        for index, (source, meaning) in enumerate(entries):
+            if index:
+                divider = QFrame()
+                divider.setObjectName("vocabDefinitionDivider")
+                divider.setFixedHeight(1)
+                self.content_layout.addWidget(divider)
+            self._add_entry(source, meaning)
+
+    def _add_entry(self, source, meaning):
+        header = QHBoxLayout()
+        header.setSpacing(8)
+        header.addWidget(self._label("释义", "vocabDefinitionEyebrow"))
+        if source:
+            header.addWidget(self._label(source, "vocabDefinitionSource"))
+        header.addStretch()
+        self.content_layout.addLayout(header)
+
+        sections = [section.strip() for section in re.split(r"\n\s*\n", meaning) if section.strip()]
+        body_sections, metadata = [], []
+        for section in sections:
+            lines = [line.strip() for line in section.splitlines() if line.strip()]
+            body = []
+            for line in lines:
+                if line == "牛津核心词" or any(line.startswith(key + "：") for key in self._META_KEYS):
+                    metadata.append(line)
+                else:
+                    body.append(line)
+            if body:
+                body_sections.append(body)
+
+        for section_index, lines in enumerate(body_sections):
+            for line in lines:
+                self._add_definition_line(line, english=section_index > 0)
+
+        if metadata:
+            divider = QFrame()
+            divider.setObjectName("vocabDefinitionDivider")
+            divider.setFixedHeight(1)
+            self.content_layout.addWidget(divider)
+            self._add_metadata(metadata)
+
+    def _add_definition_line(self, text, *, english):
+        match = re.match(r"^([a-z]+(?:\.[a-z]+)*\.)\s*(.+)$", text, re.IGNORECASE)
+        if match:
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            row.addWidget(self._label(match.group(1), "vocabDefinitionPos"), 0, Qt.AlignmentFlag.AlignTop)
+            row.addWidget(self._label(match.group(2), "vocabDefinitionTranslation", wrap=True), 1)
+            self.content_layout.addLayout(row)
+            return
+        object_name = "vocabDefinitionEnglish" if english else "vocabDefinitionTranslation"
+        self.content_layout.addWidget(self._label(text, object_name, wrap=True))
+
+    def _add_metadata(self, lines):
+        badges = QHBoxLayout()
+        badges.setSpacing(7)
+        stats = QHBoxLayout()
+        stats.setSpacing(14)
+        has_badges = has_stats = False
+        forms = ""
+        for line in lines:
+            if line == "牛津核心词":
+                badges.addWidget(self._label("牛津核心", "vocabDefinitionChip"))
+                has_badges = True
+                continue
+            key, value = line.split("：", 1)
+            if key == "词形":
+                forms = value
+                continue
+            if key == "柯林斯":
+                match = re.search(r"(\d+)", value)
+                stars = min(int(match.group(1)), 5) if match else 0
+                badges.addWidget(self._label("★" * stars + "☆" * (5 - stars), "vocabDefinitionStars"))
+                has_badges = True
+                continue
+            if key == "标签":
+                tags = " · ".join(tag.upper() for tag in value.split())
+                badges.addWidget(self._label(tags, "vocabDefinitionChip"))
+                has_badges = True
+                continue
+            item = QVBoxLayout()
+            item.setSpacing(1)
+            item.addWidget(self._label(self._META_KEYS.get(key, key), "vocabDefinitionMetaKey"))
+            item.addWidget(self._label(value, "vocabDefinitionMetaValue"))
+            stats.addLayout(item)
+            has_stats = True
+        if has_badges:
+            badges.addStretch()
+            self.content_layout.addLayout(badges)
+        if has_stats:
+            stats.addStretch()
+            self.content_layout.addLayout(stats)
+        if forms:
+            panel = QFrame()
+            panel.setObjectName("vocabDefinitionForms")
+            panel_layout = QVBoxLayout(panel)
+            panel_layout.setContentsMargins(10, 8, 10, 8)
+            panel_layout.setSpacing(4)
+            panel_layout.addWidget(self._label("词形变化", "vocabDefinitionMetaKey"))
+            rendered = []
+            for item in forms.split("/"):
+                code, separator, value = item.partition(":")
+                rendered.append(f"{self._FORM_KEYS.get(code, code)}  {value}" if separator else item)
+            panel_layout.addWidget(self._label("  ·  ".join(rendered), "vocabDefinitionMetaValue", wrap=True))
+            self.content_layout.addWidget(panel)
 
 
 class ImportSignals(QObject):
@@ -358,18 +535,16 @@ class WordDetail(QScrollArea):
         pronunciation_layout.setContentsMargins(0, 0, 0, 0)
         pronunciation_layout.setSpacing(3)
         pronunciation_layout.addWidget(self.phonetic)
-        self.definition_card = QFrame()
-        self.definition_card.setObjectName("vocabDefinition")
-        definition_layout = QVBoxLayout(self.definition_card)
-        definition_layout.setContentsMargins(0, 0, 0, 0)
-        definition_layout.setSpacing(0)
-        self.meaning = QLabel()
+        self.definition_card = DefinitionCard()
+        self.meaning = QLabel(self)
         self.meaning.setObjectName("vocabMeaning")
         self.meaning.setTextFormat(Qt.TextFormat.PlainText)
         self.meaning.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.meaning.setWordWrap(True)
         self.meaning.setAccessibleName("单词释义")
-        definition_layout.addWidget(self.meaning)
+        # Retain the flat text model for accessibility and compatibility while the
+        # visible card presents the same data with useful visual hierarchy.
+        self.meaning.hide()
         pronunciation_layout.addWidget(self.definition_card)
         right.addWidget(self.pronunciation_details)
         self.playback_row = QWidget()
@@ -542,7 +717,7 @@ class WordDetail(QScrollArea):
             except (OSError, sqlite3.Error):
                 self.set_favorite_state(word, False)
         self.dictionary_button.setVisible(bool(word) and platform == "darwin")
-        self.definition_card.setVisible(bool(word))
+        self.definition_card.hide()
         self.set_graph_word(word, request.sense_id)
         self.dictionary_sections.setVisible(bool(word))
         self.verticalScrollBar().setValue(0)
@@ -562,30 +737,35 @@ class WordDetail(QScrollArea):
         self.recordings.hide()
         if not word:
             return
-        regional, entries, recordings = {}, [], []
+        regional, entries, recordings, display_entries = {}, [], [], []
         try:
             if isinstance(source, Textbook):
                 book = source
                 matches = ([request.source_entry] if request.source_entry is not None
                            else book.by_word.get(word.casefold(), []))
                 entries = [(item.get("phonetic", ""), item.get("gloss", "")) for item in matches]
+                display_entries = [("", meaning) for _, meaning in entries if meaning]
                 recordings = local_recordings(word)
             elif source is not None:
                 regional = self.store.regional_ipa(source, word)
                 entries, recordings = self.store.details(source, word, chapter=request.chapter)
                 if request.fallback_to_global and not entries and request.chapter is not None:
                     entries, recordings = self.store.details(source, word)
+                display_entries = [("", meaning) for _, meaning in entries if meaning]
             else:
                 global_entries, recordings = self.context.search.word_details(word)
                 entries = [
                     (phonetic, "\n".join(filter(None, (name, meaning))))
                     for name, phonetic, meaning in global_entries
                 ]
+                display_entries = [(name, meaning) for name, _, meaning in global_entries if meaning]
         except (OSError, sqlite3.Error) as error:
             self._set_status(f"无法读取词条：{error}")
             return
         self.phonetic.setText("   ".join(dict.fromkeys(ipa for ipa, _ in entries if ipa)))
         self.meaning.setText("\n\n".join(dict.fromkeys(meaning for _, meaning in entries)))
+        self.definition_card.set_entries(display_entries)
+        self.definition_card.setVisible(bool(display_entries))
         for url, filename, accent, note in recordings:
             self.recordings.addItem(" · ".join(filter(None, (accent, note))), (url, filename))
             self.recordings.setItemData(self.recordings.count() - 1, accent, Qt.ItemDataRole.UserRole + 1)
