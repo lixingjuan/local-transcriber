@@ -1,6 +1,7 @@
 import os
 import csv
 import ctypes
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -12,14 +13,17 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QPoint, QProcess, QSettings, Qt, QTimer
 from PySide6.QtWidgets import (
-    QApplication, QDialogButtonBox, QFrame, QLabel, QScrollArea, QVBoxLayout, QWidget,
+    QApplication, QDialogButtonBox, QLabel, QScrollArea, QVBoxLayout, QWidget,
 )
 from PySide6.QtTest import QTest
 
 from desktop_vocabulary import (
     FAVORITES_SOURCE, ExtensionDisplayDialog, VocabularyWorkspace, WordDetail, WordDetailDialog,
 )
-from dictionary_article import DictionaryArticle, _NSPoint, _appkit_runtime, article_document
+from dictionary_article import (
+    DictionaryArticle, _NSPoint, _appkit_runtime, _transparent_article_view_class,
+    article_document,
+)
 from dictionary_library import DictionaryLibrary, convert_ecdict_csv
 from vocabulary_context import VocabularyContext, WordDetailRequest
 from vocabulary_store import VocabularyStore
@@ -78,6 +82,15 @@ class VocabularyPaginationTests(unittest.TestCase):
             web.loadHtml.assert_called_once()
             article._resize_article("240")
             self.assertEqual(article.height(), 240)
+            article.container.move(0, 75)
+            article._sync_web_clip_offset()
+            script, callback = web.runJavaScript.call_args.args
+            self.assertEqual(
+                script,
+                "document.body.style.transformOrigin = 'top left'; "
+                "document.body.style.transform = 'translateY(-75px)'",
+            )
+            self.assertTrue(callable(callback))
 
     def test_native_dictionary_body_leaves_appkit_hit_testing_to_qt(self):
         if self.app.platformName() != "cocoa" or os.environ.get("QT_WEBVIEW_PLUGIN") != "native":
@@ -115,6 +128,54 @@ class VocabularyPaginationTests(unittest.TestCase):
         self.assertTrue(web_view)
         self.assertNotEqual(hit, web_view)
         self.assertFalse(is_descendant(hit, objc.sel_registerName(b"isDescendantOf:"), web_view))
+
+        article.set_content("".join(f"<p>Dictionary row {row}</p>" for row in range(80)))
+        QTest.qWait(100)
+        article.setFixedHeight(1600)
+        self.app.processEvents()
+        article.container.geometry_changed.disconnect(article._queue_web_clip_sync)
+        article.layout().removeWidget(article.container)
+        article.container.setGeometry(0, 300, article.container.width(), 600)
+        article.container._sync_geometry()
+        article._sync_web_clip_offset()
+        QTest.qWait(80)
+        result = []
+        article.web.runJavaScript(
+            "JSON.stringify({y:window.scrollY,h:window.innerHeight,d:document.documentElement.scrollHeight,"
+            "bodyTop:document.body.getBoundingClientRect().top})",
+            result.append,
+        )
+        for _ in range(10):
+            if result:
+                break
+            QTest.qWait(20)
+        self.assertTrue(result)
+        state = json.loads(result[-1])
+        self.assertEqual(float(state["y"]), 0, msg=state)
+        self.assertAlmostEqual(float(state["bodyTop"]), -292, delta=1, msg=state)
+
+    def test_native_dictionary_host_overrides_contextual_hit_testing_when_available(self):
+        if self.app.platformName() != "cocoa":
+            self.skipTest("Requires AppKit")
+
+        objc = _appkit_runtime()
+        pointer = ctypes.c_void_p
+        objc.method_getImplementation.restype = pointer
+        objc.method_getImplementation.argtypes = [pointer]
+        selector = objc.sel_registerName(b"hitTestForContext:")
+        base = objc.objc_getClass(b"NSView")
+        base_method = objc.class_getInstanceMethod(base, selector)
+        if not base_method:
+            self.skipTest("This macOS version does not use contextual hit testing")
+
+        subclass_method = objc.class_getInstanceMethod(
+            _transparent_article_view_class(), selector,
+        )
+        self.assertTrue(subclass_method)
+        self.assertNotEqual(
+            objc.method_getImplementation(base_method),
+            objc.method_getImplementation(subclass_method),
+        )
 
     def test_builtin_book_keeps_chapter_occurrences_outside_sqlite(self):
         workspace = VocabularyWorkspace(self.context)
@@ -223,28 +284,21 @@ class VocabularyPaginationTests(unittest.TestCase):
         for name in ("a.sqlite", "b.sqlite"):
             path = directory / name
             path.touch()
-            books[path] = Mock(path=path, title=name, lookup=Mock(return_value="<p>释义</p>"))
-
-        def article(_book):
-            widget = QFrame()
-            widget.set_content = Mock()
-            return widget
+            books[path] = Mock(path=path, title=name, lookup=Mock(return_value="<p>释义</p>"),
+                               assets=Mock(return_value={}))
 
         def assert_display(detail):
-            _, first, first_body = detail.extensions[directory / "a.sqlite"]
-            _, second, second_body = detail.extensions[directory / "b.sqlite"]
-            layout = detail.dictionary_sections.layout()
-            self.assertLess(layout.indexOf(second), layout.indexOf(first))
-            self.assertEqual(layout.indexOf(second_body), layout.indexOf(second) + 1)
-            self.assertTrue(first.isHidden())
-            self.assertTrue(first_body.isHidden())
-            self.assertFalse(second.isHidden())
-            self.assertFalse(second_body.isHidden())
+            order = [key for key in detail.extension_order if key != "wordmap"]
+            self.assertEqual(order, ["b.sqlite", "a.sqlite"])
+            self.assertIn("a.sqlite", detail.hidden_extensions)
+            with patch.object(detail.body, "show_content") as render:
+                detail.show_request(WordDetailRequest(word="word-0001"))
+            _, sections = render.call_args.args
+            self.assertEqual([section[0] for section in sections if section[0] != "wordmap"], ["b.sqlite"])
 
         settings_path = str(root / "settings.ini")
         with (
             patch("desktop_vocabulary.EtymologyDictionary", side_effect=books.__getitem__),
-            patch("desktop_vocabulary.DictionaryArticle", side_effect=article),
             patch.object(WordDetail, "_next_accent"),
         ):
             settings = QSettings(settings_path, QSettings.Format.IniFormat)
@@ -435,17 +489,31 @@ class VocabularyPaginationTests(unittest.TestCase):
         self.assertEqual(words.call_count, 1)
         self.assertEqual(words.call_args.args[1], "wor")
 
-    def test_word_map_is_the_only_related_word_view(self):
-        detail = WordDetail(self.context)
-        self.addCleanup(detail.close)
-        self.assertEqual(detail.graph_toggle.text(), "联想图谱")
-        self.assertTrue(detail.graph_toggle.isChecked())
-        self.assertFalse(hasattr(detail, "collocations"))
-        self.assertFalse(hasattr(detail, "collocation_toggle"))
-        detail.graph_toggle.click()
-        self.assertTrue(detail.word_map.isHidden())
-        detail.graph_toggle.click()
-        self.assertFalse(detail.word_map.isHidden())
+    def test_inline_word_map_precedes_dictionary_and_opens_related_word(self):
+        workspace = VocabularyWorkspace(self.context)
+        self.addCleanup(workspace.close)
+        detail = workspace.detail
+        graph = Mock()
+        graph.senses.return_value = [("original", "n", "义项"), ("alternate", "v", "另一义项")]
+        graph.relations.return_value = {"synonym": [("related", "target", "关联词")]}
+        graph.target_word.return_value = "related"
+        workspace._set_wordmap(graph)
+        detail.add_extension(Mock(path=Path("roots.sqlite"), title="词根词缀",
+                                  assets=Mock(return_value={}), lookup=Mock(return_value="<p>词根</p>")))
+
+        with patch.object(detail.body, "show_content") as render:
+            detail.show_request(WordDetailRequest(word="word-0001"))
+        _, sections = render.call_args.args
+        self.assertEqual([section[0] for section in sections], ["wordmap", "roots.sqlite"])
+        self.assertIn('data-value="target"', sections[0][3])
+
+        detail._body_action("sense", "1")
+        graph.relations.assert_called_with("alternate")
+        detail.body._receive_action(detail.body.token + '[1,"related","target"]')
+        self.assertTrue(workspace.word_dialog.isVisible())
+        self.assertEqual(workspace.word_dialog.detail.current_word, "related")
+        detail._body_action("toggle", ["wordmap", False])
+        self.assertIn("wordmap", detail.collapsed_sections)
 
     def test_lookup_button_opens_eudic_with_the_current_phrase(self):
         detail = WordDetail(self.context)
@@ -496,11 +564,10 @@ class VocabularyPaginationTests(unittest.TestCase):
         detail = workspace.detail
         self.assertEqual(detail.width(), 280)
         self.assertGreater(detail.heading.height(), detail.heading.fontMetrics().height())
-        self.assertEqual(detail.horizontalScrollBar().maximum(), 0)
         right = detail.dictionary_button.mapTo(
-            detail.viewport(), detail.dictionary_button.rect().topRight()
+            detail, detail.dictionary_button.rect().topRight()
         ).x()
-        self.assertLess(right, detail.viewport().width())
+        self.assertLess(right, detail.width())
 
     def test_external_lookup_requires_click_or_enter_and_remembers_mode(self):
         settings = QSettings(str(Path(self.temporary_directory.name) / "mode.ini"), QSettings.Format.IniFormat)

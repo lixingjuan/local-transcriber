@@ -3,13 +3,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from PySide6.QtWidgets import QApplication, QLabel
+from PySide6.QtWidgets import QApplication
 
 from desktop_dictionary import DictionaryLookupWorkspace
 from desktop_vocabulary import WordDetail
 from dictionary_search import DictionarySearchResults, WordSearchResult
 from vocabulary_context import VocabularyContext, WordDetailRequest
 from vocabulary_store import VocabularyStore
+from word_detail_web import definition_html
 
 
 class DictionaryLookupWorkspaceTests(unittest.TestCase):
@@ -70,12 +71,9 @@ class DictionaryLookupWorkspaceTests(unittest.TestCase):
 
         self.assertIn("主要词库", self.workspace.detail.meaning.text())
         self.assertIn("结构；构造", self.workspace.detail.meaning.text())
-        visible_parts = {
-            label.objectName(): label.text()
-            for label in self.workspace.detail.definition_card.findChildren(QLabel)
-        }
-        self.assertEqual(visible_parts["vocabDefinitionSource"], "主要词库")
-        self.assertEqual(visible_parts["vocabDefinitionTranslation"], "结构；构造")
+        markup = definition_html(self.workspace.detail.definition_entries)
+        self.assertIn('<span class="chip">主要词库</span>', markup)
+        self.assertIn("<p>结构；构造</p>", markup)
 
 
 if __name__ == "__main__":

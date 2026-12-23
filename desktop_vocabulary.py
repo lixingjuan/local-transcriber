@@ -1,8 +1,9 @@
 """Desktop vocabulary browser and pronunciation player."""
 
+from base64 import b64encode
+from html import escape
 from pathlib import Path
 import csv
-import re
 import sqlite3
 from sys import platform
 from urllib.parse import quote
@@ -11,18 +12,18 @@ from PySide6.QtCore import QEvent, QObject, QPointF, QProcess, QRunnable, QSetti
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFrame, QHeaderView, QInputDialog, QHBoxLayout, QLabel, QLineEdit,
-    QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton, QScrollArea, QSizeGrip, QSizePolicy,
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHeaderView, QInputDialog, QHBoxLayout, QLabel, QLineEdit,
+    QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton, QSizeGrip, QSizePolicy,
     QToolTip, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from desktop_tree import SIDEBAR_LAYOUT_MARGINS, SIDEBAR_LAYOUT_SPACING, SidebarSplitter, SidebarTree
 from desktop_wordmap import VocabularyComboBox, WordMapPane
-from dictionary_article import DictionaryArticle
 from eudic_etymology import EtymologyDictionary
 from eudic_wordmap import EudicWordMap
 from vocabulary_context import VocabularyContext, WordDetailRequest
 from vocabulary_store import DATA, Textbook, VocabularyStore, local_recordings, pronunciation_credit
+from word_detail_web import WordDetailWeb
 from word_utils import word_key
 
 
@@ -48,37 +49,9 @@ def open_eudic(word, parent, on_failure):
 
 VOCABULARY_STYLE = """
     QDialog#vocabWordDialog { background: #ffffff; }
-    QScrollArea#vocabDetail, QWidget#vocabContent { background: #ffffff; }
-    QWidget#vocabDictionarySections { border-top: 1px solid #ececef; }
-    QGraphicsView#vocabGraph { background: #f8f8f9; border: 1px solid #ededf0; border-radius: 10px; }
+    QWidget#vocabDetail { background: #ffffff; }
     QLabel#vocabTitle { color: #202124; }
-    QLabel#vocabSectionHeading {
-        color: #202831; font-size: 17px; font-weight: 600; padding: 0 3px 3px;
-    }
-    QLabel#vocabMeaning { color: #303136; font-size: 14px; }
-    QFrame#vocabDefinition {
-        background: transparent; border: none;
-    }
-    QLabel#vocabDefinitionEyebrow {
-        color: #6f7078; font-size: 10px; font-weight: 600; letter-spacing: 1px;
-    }
-    QLabel#vocabDefinitionSource, QLabel#vocabDefinitionChip {
-        background: #ececef; color: #55565d; border-radius: 7px;
-        font-size: 10px; padding: 3px 7px;
-    }
-    QLabel#vocabDefinitionTranslation { color: #202124; font-size: 15px; font-weight: 500; }
-    QLabel#vocabDefinitionEnglish { color: #4b4c53; font-size: 13px; }
-    QLabel#vocabDefinitionPos {
-        background: #e8e8eb; color: #55565d; border-radius: 6px;
-        font-size: 10px; font-weight: 600; padding: 2px 6px;
-    }
-    QLabel#vocabDefinitionMetaKey { color: #777880; font-size: 10px; }
-    QLabel#vocabDefinitionMetaValue { color: #3f4046; font-size: 11px; font-weight: 500; }
-    QLabel#vocabDefinitionStars { color: #202124; font-size: 12px; letter-spacing: 1px; }
-    QFrame#vocabDefinitionDivider { background: #e3e3e6; border: none; max-height: 1px; }
-    QFrame#vocabDefinitionForms { background: transparent; border: none; }
     QLabel#vocabSecondary, QLabel#vocabStatus { color: #666871; font-size: 12px; }
-    QLabel#vocabSource { color: #8a8c94; font-size: 9px; }
     QComboBox#vocabPicker, QLineEdit#vocabSearch, QComboBox#vocabSensePicker {
         background: #ffffff; color: #303136; border: 1px solid #e5e5e8;
         border-radius: 8px; padding: 6px 9px;
@@ -134,161 +107,6 @@ def speaker_icon(color, waves):
     return QIcon(pixmap)
 
 
-class DefinitionCard(QFrame):
-    """A quiet, structured rendering of otherwise flat dictionary text."""
-
-    _META_KEYS = {
-        "词性分布": "词性",
-        "柯林斯": "柯林斯",
-        "标签": "标签",
-        "BNC 词频": "BNC",
-        "当代词频": "当代",
-        "词形": "词形变化",
-    }
-    _FORM_KEYS = {
-        "i": "现在分词",
-        "3": "第三人称",
-        "p": "过去式",
-        "d": "过去分词",
-        "r": "比较级",
-        "t": "最高级",
-        "s": "复数",
-    }
-
-    def __init__(self):
-        super().__init__()
-        self.setObjectName("vocabDefinition")
-        self.content_layout = QVBoxLayout(self)
-        self.content_layout.setContentsMargins(16, 14, 16, 15)
-        self.content_layout.setSpacing(10)
-
-    @staticmethod
-    def _label(text, object_name, *, wrap=False):
-        label = QLabel(text)
-        label.setObjectName(object_name)
-        label.setTextFormat(Qt.TextFormat.PlainText)
-        label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        label.setWordWrap(wrap)
-        return label
-
-    @staticmethod
-    def _clear(layout):
-        while layout.count():
-            item = layout.takeAt(0)
-            if item.widget() is not None:
-                item.widget().deleteLater()
-            elif item.layout() is not None:
-                DefinitionCard._clear(item.layout())
-
-    def set_entries(self, entries):
-        self._clear(self.content_layout)
-        for index, (source, meaning) in enumerate(entries):
-            if index:
-                divider = QFrame()
-                divider.setObjectName("vocabDefinitionDivider")
-                divider.setFixedHeight(1)
-                self.content_layout.addWidget(divider)
-            self._add_entry(source, meaning)
-
-    def _add_entry(self, source, meaning):
-        header = QHBoxLayout()
-        header.setSpacing(8)
-        header.addWidget(self._label("释义", "vocabDefinitionEyebrow"))
-        if source:
-            header.addWidget(self._label(source, "vocabDefinitionSource"))
-        header.addStretch()
-        self.content_layout.addLayout(header)
-
-        sections = [section.strip() for section in re.split(r"\n\s*\n", meaning) if section.strip()]
-        body_sections, metadata = [], []
-        for section in sections:
-            lines = [line.strip() for line in section.splitlines() if line.strip()]
-            body = []
-            for line in lines:
-                if line == "牛津核心词" or any(line.startswith(key + "：") for key in self._META_KEYS):
-                    metadata.append(line)
-                else:
-                    body.append(line)
-            if body:
-                body_sections.append(body)
-
-        for section_index, lines in enumerate(body_sections):
-            for line in lines:
-                self._add_definition_line(line, english=section_index > 0)
-
-        if metadata:
-            divider = QFrame()
-            divider.setObjectName("vocabDefinitionDivider")
-            divider.setFixedHeight(1)
-            self.content_layout.addWidget(divider)
-            self._add_metadata(metadata)
-
-    def _add_definition_line(self, text, *, english):
-        match = re.match(r"^([a-z]+(?:\.[a-z]+)*\.)\s*(.+)$", text, re.IGNORECASE)
-        if match:
-            row = QHBoxLayout()
-            row.setSpacing(8)
-            row.addWidget(self._label(match.group(1), "vocabDefinitionPos"), 0, Qt.AlignmentFlag.AlignTop)
-            row.addWidget(self._label(match.group(2), "vocabDefinitionTranslation", wrap=True), 1)
-            self.content_layout.addLayout(row)
-            return
-        object_name = "vocabDefinitionEnglish" if english else "vocabDefinitionTranslation"
-        self.content_layout.addWidget(self._label(text, object_name, wrap=True))
-
-    def _add_metadata(self, lines):
-        badges = QHBoxLayout()
-        badges.setSpacing(7)
-        stats = QHBoxLayout()
-        stats.setSpacing(14)
-        has_badges = has_stats = False
-        forms = ""
-        for line in lines:
-            if line == "牛津核心词":
-                badges.addWidget(self._label("牛津核心", "vocabDefinitionChip"))
-                has_badges = True
-                continue
-            key, value = line.split("：", 1)
-            if key == "词形":
-                forms = value
-                continue
-            if key == "柯林斯":
-                match = re.search(r"(\d+)", value)
-                stars = min(int(match.group(1)), 5) if match else 0
-                badges.addWidget(self._label("★" * stars + "☆" * (5 - stars), "vocabDefinitionStars"))
-                has_badges = True
-                continue
-            if key == "标签":
-                tags = " · ".join(tag.upper() for tag in value.split())
-                badges.addWidget(self._label(tags, "vocabDefinitionChip"))
-                has_badges = True
-                continue
-            item = QVBoxLayout()
-            item.setSpacing(1)
-            item.addWidget(self._label(self._META_KEYS.get(key, key), "vocabDefinitionMetaKey"))
-            item.addWidget(self._label(value, "vocabDefinitionMetaValue"))
-            stats.addLayout(item)
-            has_stats = True
-        if has_badges:
-            badges.addStretch()
-            self.content_layout.addLayout(badges)
-        if has_stats:
-            stats.addStretch()
-            self.content_layout.addLayout(stats)
-        if forms:
-            panel = QFrame()
-            panel.setObjectName("vocabDefinitionForms")
-            panel_layout = QVBoxLayout(panel)
-            panel_layout.setContentsMargins(10, 8, 10, 8)
-            panel_layout.setSpacing(4)
-            panel_layout.addWidget(self._label("词形变化", "vocabDefinitionMetaKey"))
-            rendered = []
-            for item in forms.split("/"):
-                code, separator, value = item.partition(":")
-                rendered.append(f"{self._FORM_KEYS.get(code, code)}  {value}" if separator else item)
-            panel_layout.addWidget(self._label("  ·  ".join(rendered), "vocabDefinitionMetaValue", wrap=True))
-            self.content_layout.addWidget(panel)
-
-
 class ImportSignals(QObject):
     finished = Signal(object, str)
 
@@ -330,54 +148,6 @@ class ExtensionImport(QRunnable):
             self.signals.finished.emit(None, str(error))
         else:
             self.signals.finished.emit(result, "")
-
-
-class DictionarySectionToggle(QPushButton):
-    """Compact, consistently sized disclosure heading independent of native styles."""
-
-    def __init__(self, title: str):
-        super().__init__(title)
-        self.setObjectName("vocabDictionaryToggle")
-        self.setCheckable(True)
-        self.setChecked(True)
-        self.setFlat(True)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        font = self.font()
-        font.setPointSize(15)
-        font.setBold(True)
-        self.setFont(font)
-
-    def sizeHint(self):
-        metrics = self.fontMetrics()
-        return QSize(metrics.horizontalAdvance(self.text()) + 34, max(32, metrics.height() + 10))
-
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        ink = QColor("#4a5669" if self.underMouse() else "#303238")
-        pen = QPen(ink, 1.6)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        painter.setPen(pen)
-        x, y = 5.0, self.height() / 2
-        if self.isChecked():
-            points = (QPointF(x, y - 2), QPointF(x + 4, y + 2), QPointF(x + 8, y - 2))
-        else:
-            points = (QPointF(x + 2, y - 4), QPointF(x + 6, y), QPointF(x + 2, y + 4))
-        painter.drawPolyline(QPolygonF(points))
-        painter.setFont(self.font())
-        painter.drawText(
-            self.rect().adjusted(22, 0, -4, 0),
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            self.text(),
-        )
-        if self.hasFocus():
-            focus_pen = QPen(QColor("#aeb4bf"), 1)
-            focus_pen.setStyle(Qt.PenStyle.DotLine)
-            painter.setPen(focus_pen)
-            painter.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 4, 4)
-        painter.end()
 
 
 class WordTitle(QLabel):
@@ -464,7 +234,7 @@ class ExtensionDisplayDialog(QDialog):
         return order, hidden
 
 
-class WordDetail(QScrollArea):
+class WordDetail(QWidget):
     play_requested = Signal()
     favorite_changed = Signal(str, bool)
 
@@ -473,14 +243,14 @@ class WordDetail(QScrollArea):
         self.context = context
         self.store = context.store
         self.setObjectName("vocabDetail")
-        self.setFrameShape(QFrame.Shape.NoFrame)
-        self.setWidgetResizable(True)
-        content = QWidget()
-        content.setObjectName("vocabContent")
-        right = self.detail_layout = QVBoxLayout(content)
-        right.setContentsMargins(30, 24, 30, 18)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        header = QWidget(self)
+        right = self.detail_layout = QVBoxLayout(header)
+        right.setContentsMargins(30, 24, 30, 10)
         right.setSpacing(11)
-        self.setWidget(content)
+        layout.addWidget(header)
         self.heading = WordTitle()
         self.heading.setObjectName("vocabTitle")
         font = self.heading.font()
@@ -530,23 +300,11 @@ class WordDetail(QScrollArea):
         self.phonetic.setTextFormat(Qt.TextFormat.PlainText)
         self.phonetic.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.phonetic.setWordWrap(True)
-        self.pronunciation_details = QWidget()
-        pronunciation_layout = QVBoxLayout(self.pronunciation_details)
-        pronunciation_layout.setContentsMargins(0, 0, 0, 0)
-        pronunciation_layout.setSpacing(3)
-        pronunciation_layout.addWidget(self.phonetic)
-        self.definition_card = DefinitionCard()
+        right.addWidget(self.phonetic)
         self.meaning = QLabel(self)
-        self.meaning.setObjectName("vocabMeaning")
         self.meaning.setTextFormat(Qt.TextFormat.PlainText)
-        self.meaning.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.meaning.setWordWrap(True)
         self.meaning.setAccessibleName("单词释义")
-        # Retain the flat text model for accessibility and compatibility while the
-        # visible card presents the same data with useful visual hierarchy.
         self.meaning.hide()
-        pronunciation_layout.addWidget(self.definition_card)
-        right.addWidget(self.pronunciation_details)
         self.playback_row = QWidget()
         playback = QHBoxLayout(self.playback_row)
         playback.setContentsMargins(0, 0, 0, 0)
@@ -569,38 +327,40 @@ class WordDetail(QScrollArea):
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
         right.addWidget(self.status)
-        self.dictionary_sections = QWidget()
-        self.dictionary_sections.setObjectName("vocabDictionarySections")
-        dictionary_layout = QVBoxLayout(self.dictionary_sections)
-        dictionary_layout.setContentsMargins(0, 10, 0, 0)
-        dictionary_layout.setSpacing(5)
+        self.body = WordDetailWeb(self)
+        self.body.action_requested.connect(self._body_action)
+        layout.addWidget(self.body, 1)
         self.extensions = {}
+        self.extension_order = []
         self.hidden_extensions = set()
+        self.collapsed_sections = set()
         self.current_word = ""
+        self.definition_entries = []
+        self.graph_title = "联想图谱"
+        self.graph_back_visible = False
         self.word_map = WordMapPane(show_heading=False)
-        self.graph_toggle = self._dictionary_toggle("联想图谱", self.word_map)
-        dictionary_layout.addWidget(self.graph_toggle)
-        dictionary_layout.addWidget(self.word_map)
-        right.addWidget(self.dictionary_sections)
-        right.addStretch()
-        self.sources = QLabel(
-            '<a style="color:#8a8c94;text-decoration:none" href="https://github.com/skywind3000/ECDICT">ECDICT</a>'
-        )
-        self.sources.setObjectName("vocabSource")
-        self.sources.setWordWrap(True)
-        self.sources.setOpenExternalLinks(True)
-        right.addWidget(self.sources)
+        self.word_map.setParent(self)
+        self.word_map.hide()
+        self.graph_resize_timer = QTimer(self, singleShot=True, interval=80)
+        self.graph_resize_timer.timeout.connect(self._update_web_graph)
         self.output = QAudioOutput(self)
         self.player = None
         self.speech = None
         self.pending_accents = []
+
+    def minimumSizeHint(self):
+        hint = super().minimumSizeHint()
+        hint.setWidth(0)
+        return hint
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         # Reclaim horizontal space instead of letting the content push past the viewport.
         padding = 12 if event.size().width() < 340 else 30
         if self.detail_layout.contentsMargins().left() != padding:
-            self.detail_layout.setContentsMargins(padding, 24, padding, 18)
+            self.detail_layout.setContentsMargins(padding, 24, padding, 10)
+        if event.oldSize().width() != event.size().width() and self.word_map.groups:
+            self.graph_resize_timer.start()
 
     def _set_status(self, message):
         self.status.setText(message)
@@ -629,76 +389,100 @@ class WordDetail(QScrollArea):
         self.favorite_button.setToolTip("移出生词本" if favorite else "加入生词本")
         self.favorite_button.setAccessibleName("移出生词本" if favorite else "加入生词本")
 
-    def _dictionary_toggle(self, title, body):
-        toggle = DictionarySectionToggle(title)
-        toggle.setAccessibleName(f"{title}，点击收起")
-        toggle.toggled.connect(
-            lambda expanded, button=toggle, section=body:
-            self._toggle_dictionary_section(button, section, expanded)
-        )
-        return toggle
-
-    @staticmethod
-    def _toggle_dictionary_section(toggle, section, expanded):
-        section.setVisible(expanded)
-        toggle.setAccessibleName(f"{toggle.text()}，点击{'收起' if expanded else '展开'}")
-        toggle.update()
-
     def add_extension(self, book):
-        layout = self.dictionary_sections.layout()
-        if book.path in self.extensions:
-            _, toggle, body = self.extensions[book.path]
-            toggle.setText(book.title)
-            body.assets = book.assets()
-        else:
-            body = DictionaryArticle(book)
-            toggle = self._dictionary_toggle(book.title, body)
-            layout.insertWidget(2, toggle)
-            layout.insertWidget(3, body)
-        self.extensions[book.path] = book, toggle, body
-        self._refresh_extension(book, toggle, body)
-
-    def _refresh_extension(self, book, toggle, body):
-        enabled = book.path.name not in self.hidden_extensions
-        content = book.lookup(self.current_word) if self.current_word and enabled else ""
-        body.set_content(content)
-        toggle.setVisible(bool(content))
-        body.setVisible(bool(content) and toggle.isChecked())
+        self.extensions[book.path] = book, book.assets()
+        self._render_body()
 
     def set_extension_display(self, order, hidden):
+        self.extension_order = list(order)
         self.hidden_extensions = set(hidden)
-        sections = {book.path.name: (toggle, body) for book, toggle, body in self.extensions.values()}
-        index = 2  # The built-in graph stays above the extension dictionaries.
-        if self.word_map.eudic_wordmap is not None:
-            sections[WORDMAP_EXTENSION] = (self.graph_toggle, self.word_map)
-            index = 0
-        layout = self.dictionary_sections.layout()
-        for key in order:
-            if key not in sections:
-                continue
-            for widget in sections[key]:
-                layout.removeWidget(widget)
-                layout.insertWidget(index, widget)
-                index += 1
-        for extension in self.extensions.values():
-            self._refresh_extension(*extension)
-        self._update_graph_visibility(self.current_word)
+        self._render_body()
 
-    def _update_graph_visibility(self, word):
-        graph = self.word_map.eudic_wordmap
-        if graph is not None:
-            present = False
-            if word and WORDMAP_EXTENSION not in self.hidden_extensions:
-                try:
-                    present = bool(graph.senses(word))
-                except (OSError, ValueError):
-                    present = True  # The graph pane displays its load error.
-            self.graph_toggle.setVisible(present)
-            self.word_map.setVisible(present and self.graph_toggle.isChecked())
+    def set_wordmap(self, wordmap, title):
+        self.word_map.eudic_wordmap = wordmap
+        self.graph_title = title
+        self.word_map.set_word(self.current_word, self.word_map.sense_id)
+        self._render_body()
 
-    def set_graph_word(self, word, sense_id=None):
-        self._update_graph_visibility(word)
-        self.word_map.set_word(word, sense_id)
+    def _graph_drawing(self):
+        width = self.width() - 2 * self.detail_layout.contentsMargins().left()
+        svg, links = self.word_map.render_graph(width)
+        result = []
+        definition = self.word_map.definition
+        if not definition.isHidden():
+            result.append(f'<p class="graph-definition">{escape(definition.text())}</p>')
+        if svg:
+            data = b64encode(svg).decode("ascii")
+            result.append(f'<div class="graph" style="max-width:{self.word_map.scene.width():g}px">'
+                          f'<img src="data:image/svg+xml;base64,{data}" alt="词汇关系图">')
+            for target, label, tooltip, x, y, w, h in links:
+                result.append(
+                    f'<button type="button" data-action="related" data-value="{escape(target)}"'
+                    f' aria-label="{escape(label)}" title="{escape(tooltip)}"'
+                    f' style="left:{x:.2%};top:{y:.2%};width:{w:.2%};height:{h:.2%}"></button>'
+                )
+            result.append("</div>")
+        return "".join(result)
+
+    def _graph_section(self):
+        self.word_map.ensure_senses()
+        senses = self.word_map.senses
+        if not senses.count() and self.word_map.definition.text().startswith("欧路联想图谱暂未收录"):
+            return ""
+        controls = []
+        if self.graph_back_visible:
+            controls.append('<button type="button" data-action="back">‹ 返回上一词</button>')
+        if senses.count() > 1:
+            options = []
+            for index in range(senses.count()):
+                selected = " selected" if index == senses.currentIndex() else ""
+                options.append(f'<option value="{index}"{selected}>{escape(senses.itemText(index))}</option>')
+            controls.append(f'<select id="graph-sense" aria-label="单词义项">{"".join(options)}</select>')
+        options = f'<div class="graph-options">{"".join(controls)}</div>' if controls else ""
+        return f'{options}<div id="graph-drawing">{self._graph_drawing()}</div>'
+
+    def _render_body(self):
+        sections = {}
+        if self.current_word:
+            if self.word_map.eudic_wordmap is not None and WORDMAP_EXTENSION not in self.hidden_extensions:
+                graph = self._graph_section()
+                if graph:
+                    sections[WORDMAP_EXTENSION] = self.graph_title, graph, None
+            for book, assets in reversed(tuple(self.extensions.values())):
+                key = book.path.name
+                content = book.lookup(self.current_word) if key not in self.hidden_extensions else ""
+                if content:
+                    sections[key] = book.title, content, assets
+        ordered_sections = []
+        for key in dict.fromkeys([*self.extension_order, *sections]):
+            if key in sections:
+                title, content, assets = sections[key]
+                ordered_sections.append((key, title, key not in self.collapsed_sections, content, assets))
+        self.body.show_content(self.definition_entries, ordered_sections)
+
+    def _update_web_graph(self):
+        if self.word_map.senses.count() and WORDMAP_EXTENSION not in self.hidden_extensions:
+            self.body.update_graph(self._graph_drawing())
+
+    def _body_action(self, action, value):
+        if action == "related" and isinstance(value, str):
+            self.word_map._follow(value)
+        elif action == "sense" and isinstance(value, str) and value.isascii() and value.isdecimal():
+            index = int(value)
+            if 0 <= index < self.word_map.senses.count():
+                self.word_map.senses.setCurrentIndex(index)
+                self._update_web_graph()
+        elif action == "back":
+            self.word_map.back_requested.emit()
+        elif action == "toggle" and isinstance(value, list) and len(value) == 2:
+            key, expanded = value
+            if isinstance(key, str):
+                if expanded:
+                    self.collapsed_sections.discard(key)
+                else:
+                    self.collapsed_sections.add(key)
+        elif action == "source":
+            QDesktopServices.openUrl(QUrl("https://github.com/skywind3000/ECDICT"))
 
     def show_request(self, request: WordDetailRequest):
         self.current_request = request
@@ -707,8 +491,9 @@ class WordDetail(QScrollArea):
         self.stop_playback()
         self.recordings.clear()
         self.current_word = word
-        for extension in self.extensions.values():
-            self._refresh_extension(*extension)
+        self.definition_entries = []
+        self.graph_resize_timer.stop()
+        self.word_map.set_word(word, request.sense_id)
         self.heading.set_word(word)
         self.favorite_button.setVisible(bool(word))
         if word:
@@ -717,10 +502,6 @@ class WordDetail(QScrollArea):
             except (OSError, sqlite3.Error):
                 self.set_favorite_state(word, False)
         self.dictionary_button.setVisible(bool(word) and platform == "darwin")
-        self.definition_card.hide()
-        self.set_graph_word(word, request.sense_id)
-        self.dictionary_sections.setVisible(bool(word))
-        self.verticalScrollBar().setValue(0)
         self.accent_indices.clear()
         for button in self.accent_buttons.values():
             button.hide()
@@ -736,6 +517,7 @@ class WordDetail(QScrollArea):
         self.recordings.setEnabled(False)
         self.recordings.hide()
         if not word:
+            self._render_body()
             return
         regional, entries, recordings, display_entries = {}, [], [], []
         try:
@@ -761,11 +543,12 @@ class WordDetail(QScrollArea):
                 display_entries = [(name, meaning) for name, _, meaning in global_entries if meaning]
         except (OSError, sqlite3.Error) as error:
             self._set_status(f"无法读取词条：{error}")
+            self._render_body()
             return
         self.phonetic.setText("   ".join(dict.fromkeys(ipa for ipa, _ in entries if ipa)))
         self.meaning.setText("\n\n".join(dict.fromkeys(meaning for _, meaning in entries)))
-        self.definition_card.set_entries(display_entries)
-        self.definition_card.setVisible(bool(display_entries))
+        self.definition_entries = display_entries
+        self._render_body()
         for url, filename, accent, note in recordings:
             self.recordings.addItem(" · ".join(filter(None, (accent, note))), (url, filename))
             self.recordings.setItemData(self.recordings.count() - 1, accent, Qt.ItemDataRole.UserRole + 1)
@@ -942,11 +725,11 @@ class WordDetailDialog(QDialog):
         self.activateWindow()
 
     def _show_word(self, word: str, sense_id: str):
+        self.detail.graph_back_visible = bool(self.history)
         self.detail.show_request(WordDetailRequest(
             word=word, source=self.source, chapter=self.chapter, sense_id=sense_id,
             fallback_to_global=True,
         ))
-        self.detail.word_map.back.setVisible(bool(self.history))
 
     def _follow(self, word: str, sense_id: str):
         current = self.detail.word_map.senses.currentData()
@@ -1102,10 +885,7 @@ class VocabularyWorkspace(SidebarSplitter):
 
     def _set_wordmap(self, wordmap):
         for detail in self._details():
-            detail.word_map.eudic_wordmap = wordmap
-            detail.graph_toggle.setText(self.graph_title)
-            detail.graph_toggle.setAccessibleName(self.graph_title)
-            detail.set_graph_word(detail.current_word)
+            detail.set_wordmap(wordmap, self.graph_title)
 
     def _details(self):
         yield self.detail
@@ -1119,11 +899,13 @@ class VocabularyWorkspace(SidebarSplitter):
             return
         self.additional_details.append(detail)
         self._attach_extension_menu(detail)
-        for book, _, _ in self.detail.extensions.values():
+        for book, _ in self.detail.extensions.values():
             detail.add_extension(book)
-        detail.word_map.eudic_wordmap = self.detail.word_map.eudic_wordmap
-        detail.graph_toggle.setText(self.graph_title)
-        detail.graph_toggle.setAccessibleName(self.graph_title)
+        detail.set_wordmap(self.detail.word_map.eudic_wordmap, self.graph_title)
+        if not isinstance(detail.parentWidget(), WordDetailDialog):
+            detail.word_map.related_word_requested.connect(
+                lambda word, sense: self._open_related_word(word, sense, detail.current_request)
+            )
         detail.set_extension_display(self.extension_order, self.hidden_extensions)
         detail.play_requested.connect(self.detail.stop_playback)
         self.detail.play_requested.connect(detail.stop_playback)
@@ -1142,7 +924,7 @@ class VocabularyWorkspace(SidebarSplitter):
         titles = {}
         if self.detail.word_map.eudic_wordmap is not None:
             titles[WORDMAP_EXTENSION] = self.graph_title
-        titles.update((book.path.name, book.title) for book, _, _ in self.detail.extensions.values())
+        titles.update((book.path.name, book.title) for book, _ in self.detail.extensions.values())
         # Retain saved positions and append newly discovered dictionaries.
         order = dict.fromkeys([*self.extension_order, *titles])
         return [(key, titles[key]) for key in order if key in titles]
@@ -1639,12 +1421,12 @@ class VocabularyWorkspace(SidebarSplitter):
             return item.parent().data(0, Qt.ItemDataRole.UserRole)
         return None
 
-    def _open_related_word(self, word: str, sense_id: str):
+    def _open_related_word(self, word: str, sense_id: str, request=None):
         self.detail.stop_playback()
         if self.word_dialog is None:
             self.word_dialog = WordDetailDialog(self.context, self)
             self._attach_extension_menu(self.word_dialog.detail)
-            for book, _, _ in self.detail.extensions.values():
+            for book, _ in self.detail.extensions.values():
                 self.word_dialog.detail.add_extension(book)
             if self.detail.word_map.eudic_wordmap is not None:
                 self._set_wordmap(self.detail.word_map.eudic_wordmap)
@@ -1653,10 +1435,9 @@ class VocabularyWorkspace(SidebarSplitter):
             self.word_dialog.detail.play_requested.connect(self.detail.stop_playback)
             self.detail.play_requested.connect(self.word_dialog.detail.stop_playback)
             self.word_dialog.detail.favorite_changed.connect(self._favorite_changed)
-        source = self._selected_book() or self.textbooks.currentData()
-        if source == FAVORITES_SOURCE:
-            source = None
-        self.word_dialog.open_word(word, sense_id, source, self._selected_chapter())
+        source = request.source if request is not None else self._selected_book() or self.textbooks.currentData()
+        chapter = request.chapter if request is not None else self._selected_chapter()
+        self.word_dialog.open_word(word, sense_id, None if source == FAVORITES_SOURCE else source, chapter)
 
     def stop_playback(self):
         for detail in self._details():

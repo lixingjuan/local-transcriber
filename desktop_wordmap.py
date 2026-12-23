@@ -1,8 +1,9 @@
 """EuDic vocabulary relation map for the desktop word detail pane."""
 
 from html import escape
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QTextOption
+from PySide6.QtSvg import QSvgGenerator
 from PySide6.QtWidgets import (
     QComboBox, QFrame, QGraphicsScene, QGraphicsView, QHBoxLayout, QLabel,
     QPushButton, QVBoxLayout, QWidget,
@@ -73,6 +74,7 @@ class WordMapPane(QWidget):
         self.word = ""
         self.sense_id = None
         self.targets = {}
+        self.node_links = []
         self.groups = {}
         self.dirty = True
         self.setObjectName("vocabMapCard")
@@ -190,15 +192,18 @@ class WordMapPane(QWidget):
             self.definition.setVisible(pos != "phrase" and (not self.groups or self.senses.count() == 1))
         self._draw_graph()
 
-    def _draw_graph(self):
+    def _draw_graph(self, width=None):
         self.scene.clear()
         self.targets.clear()
+        self.node_links.clear()
         active = [style for style in RELATIONS if style[0] in self.groups]
         if not active:
             self.view.hide()
             return
         font = self.font()
-        width = max(240, min(720, self.view.viewport().width() - 2))
+        if width is None:
+            width = self.view.viewport().width() - 2
+        width = max(240, min(720, width))
         gloss_font = QFont(font)
         gloss_font.setPointSizeF(max(9, font.pointSizeF() - 1))
         title_height = QFontMetrics(font).height()
@@ -261,6 +266,30 @@ class WordMapPane(QWidget):
         self.view.setFixedHeight(height)
         self.view.show()
 
+    def render_graph(self, width):
+        """Export the scene and the positions of its clickable words."""
+        self._draw_graph(width)
+        if self.view.isHidden():
+            return b"", []
+        bounds = self.scene.sceneRect()
+        data = QByteArray()
+        buffer = QBuffer(data)
+        buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+        svg = QSvgGenerator()
+        svg.setOutputDevice(buffer)
+        svg.setSize(bounds.size().toSize())
+        svg.setViewBox(bounds)
+        painter = QPainter(svg)
+        self.scene.render(painter, bounds, bounds)
+        painter.end()
+        buffer.close()
+
+        return bytes(data), [
+            (target, word, tooltip, rect.x() / bounds.width(), rect.y() / bounds.height(),
+             rect.width() / bounds.width(), rect.height() / bounds.height())
+            for target, word, tooltip, rect in self.node_links
+        ]
+
     def _shape(self, rect, color, radius, border=None):
         path = QPainterPath()
         path.addRoundedRect(rect, radius, radius)
@@ -304,6 +333,8 @@ class WordMapPane(QWidget):
         node.setCursor(Qt.CursorShape.PointingHandCursor)
         node.linkActivated.connect(self._follow, Qt.ConnectionType.QueuedConnection)
         node.setPos(end - available if is_left else start, y - QFontMetrics(font).height() / 2)
+        label = f"{word}\n{definition}" if definition else word
+        self.node_links.append((target, word, label, node.sceneBoundingRect().united(dot.sceneBoundingRect())))
 
     def _connect_nodes(self, x1, y1, x2, y2, color, thickness):
         middle = (x1 + x2) / 2
