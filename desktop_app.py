@@ -111,7 +111,7 @@ from desktop_tree import (
     SIDEBAR_LAYOUT_MARGINS, SIDEBAR_LAYOUT_SPACING, TREE_ANIMATION_MS,
     TreeDisclosureButton, draw_tree_row_background,
 )
-from desktop_vocabulary import VocabularyWorkspace
+from desktop_vocabulary import VocabularyWorkspace, WordDetailDialog
 from history_store import HistoryStore, TranscriptionRecord
 from vocabulary_context import VocabularyContext
 from vocabulary_store import VocabularyStore
@@ -2560,6 +2560,9 @@ class MainWindow(QMainWindow):
         self.dictionary_workspace = DictionaryLookupWorkspace(self.vocabulary_context)
         self.vocabulary_workspace.register_detail(self.dictionary_workspace.detail)
         self.dictionary_workspace.play_requested.connect(self.media_player.pause)
+        self.reader_word_dialog: WordDetailDialog | None = None
+        if self._notes_workspace is not None:
+            self._notes_workspace.word_lookup_requested.connect(self._open_reader_word)
         self._workspace_buttons = QButtonGroup(self)
         rail = self._workspace_rail = QWidget()
         rail.setObjectName("workspaceRail")
@@ -2623,9 +2626,35 @@ class MainWindow(QMainWindow):
             self.dictionary_workspace.stop_playback()
         if page is self._notes_workspace:
             self._notes_workspace.ensure_loaded()
+        elif self.reader_word_dialog is not None:
+            self.reader_word_dialog.close()
         self._sync_workspace_width()
         if self._integrated_mac_title_bar:
             self._align_mac_title()
+
+    def _open_reader_word(self, word: str, position: QPoint) -> None:
+        if self.reader_word_dialog is None:
+            self.reader_word_dialog = WordDetailDialog(self.vocabulary_context, self)
+            self.vocabulary_workspace.register_detail(self.reader_word_dialog.detail)
+            self.reader_word_dialog.detail.play_requested.connect(self.media_player.pause)
+        dialog = self.reader_word_dialog
+        dialog.open_word(word, None, None, None)
+        screen = QApplication.screenAt(position) or QApplication.primaryScreen()
+        if screen is None:
+            dialog.move(position + QPoint(12, 12))
+            return
+        available = screen.availableGeometry()
+        frame = dialog.frameGeometry()
+        margin = 12
+        x = position.x() + margin
+        y = position.y() + margin
+        if x + frame.width() > available.right() + 1:
+            x = position.x() - frame.width() - margin
+        if y + frame.height() > available.bottom() + 1:
+            y = position.y() - frame.height() - margin
+        x = max(available.left(), min(x, available.right() - frame.width() + 1))
+        y = max(available.top(), min(y, available.bottom() - frame.height() + 1))
+        dialog.move(x, y)
 
     def _sync_workspace_width(self) -> None:
         compact = (

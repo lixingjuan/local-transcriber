@@ -8,11 +8,12 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QEvent, Qt
+from PySide6.QtCore import QEvent, QPoint, Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from desktop_epub import EPUBError, read_epub
-from desktop_notes import NotesWorkspace
+from desktop_notes import NotesPreview, NotesWorkspace
 from mac_translation import TranslationCache
 
 
@@ -97,6 +98,26 @@ class DesktopEPUBTests(unittest.TestCase):
             self.assertIn("你好，读者。", translated)
             self.assertNotIn("shengji-translation", translated)
 
+    def test_double_clicking_an_english_word_requests_lookup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            preview = NotesPreview(Path(directory))
+            self.addCleanup(preview.close)
+            preview.setPlainText("Hello reader.")
+            preview.resize(400, 200)
+            preview.show()
+            self.app.processEvents()
+            cursor = preview.document().find("reader")
+            cursor.setPosition(cursor.selectionStart() + 2)
+            position = preview.cursorRect(cursor).center()
+            requests = []
+            preview.word_lookup_requested.connect(lambda word, point: requests.append((word, point)))
+
+            QTest.mouseDClick(preview.viewport(), Qt.MouseButton.LeftButton, pos=position)
+            self.app.processEvents()
+
+            self.assertEqual(requests[0][0], "reader")
+            self.assertIsInstance(requests[0][1], QPoint)
+
     def test_rejects_non_epub_zip(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "broken.epub"
@@ -123,6 +144,10 @@ class DesktopEPUBTests(unittest.TestCase):
             self.assertIn("Chapter Two", workspace.preview.toPlainText())
             self.assertEqual([action.text() for action in workspace.contents_menu.actions()], ["Opening", "Ending"])
             self.assertFalse(workspace.contents.isHidden())
+            requests = []
+            workspace.word_lookup_requested.connect(lambda word, point: requests.append((word, point)))
+            workspace.preview.word_lookup_requested.emit("reader", QPoint(10, 20))
+            self.assertEqual(requests, [("reader", QPoint(10, 20))])
 
     def test_book_translation_caches_batches_and_continues_missing_segments(self):
         with tempfile.TemporaryDirectory() as directory:

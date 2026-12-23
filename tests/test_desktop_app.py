@@ -89,6 +89,21 @@ class DesktopAppTests(unittest.TestCase):
             self.assertIs(restored._workspace_stack.currentWidget(), restored.dictionary_workspace)
             self.assertEqual(dictionary.text(), "查词")
 
+    def test_reader_lookup_reuses_the_floating_word_detail(self):
+        with tempfile.TemporaryDirectory() as directory:
+            settings = QSettings(str(Path(directory) / "settings.ini"), QSettings.Format.IniFormat)
+            window = MainWindow(settings=settings)
+            self.addCleanup(window.close)
+
+            window._open_reader_word("reader", QPoint(100, 100))
+            dialog = window.reader_word_dialog
+            self.assertIsNotNone(dialog)
+            self.assertEqual(dialog.detail.current_word, "reader")
+
+            window._open_reader_word("book", QPoint(120, 120))
+            self.assertIs(window.reader_word_dialog, dialog)
+            self.assertEqual(dialog.detail.current_word, "book")
+
     def test_restores_maximized_window_state(self):
         with tempfile.TemporaryDirectory() as directory:
             settings_path = str(Path(directory) / "settings.ini")

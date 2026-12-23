@@ -1,8 +1,9 @@
 """Read the shared Shengji notes library from the desktop app."""
 
+import re
 from pathlib import Path
 
-from PySide6.QtCore import QStandardPaths, Qt, QUrl
+from PySide6.QtCore import QPoint, QStandardPaths, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QImage, QTextCursor, QTextDocument
 from PySide6.QtWidgets import (
     QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton, QSplitter, QTextBrowser,
@@ -15,6 +16,9 @@ from mac_translation import MacTranslation, TranslationCache, supported as mac_t
 
 
 class NotesPreview(QTextBrowser):
+    word_lookup_requested = Signal(str, QPoint)
+    LOOKUP_WORD = re.compile(r"[A-Za-z]+(?:['\N{RIGHT SINGLE QUOTATION MARK}-][A-Za-z]+)*")
+
     def __init__(self, root: Path) -> None:
         super().__init__()
         self.root = root.resolve()
@@ -48,6 +52,13 @@ class NotesPreview(QTextBrowser):
         if not url.scheme() and url.hasFragment():
             self.scrollToAnchor(url.fragment())
 
+    def mouseDoubleClickEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        super().mouseDoubleClickEvent(event)
+        word = self.textCursor().selectedText().strip()
+        if self.LOOKUP_WORD.fullmatch(word):
+            position = self.viewport().mapToGlobal(event.position().toPoint())
+            self.word_lookup_requested.emit(word, position)
+
 
 class NotesTree(SidebarTree):
     """Expose the notes list's file rows independently of its folders."""
@@ -77,6 +88,7 @@ class NotesTree(SidebarTree):
 
 
 class NotesWorkspace(QSplitter):
+    word_lookup_requested = Signal(str, QPoint)
     FORMATS = {".md", ".markdown", ".pdf", ".epub"}
 
     def __init__(self, root: Path) -> None:
@@ -165,11 +177,16 @@ class NotesWorkspace(QSplitter):
         detail_layout.addWidget(self.translation_status)
         self.preview = NotesPreview(self.root)
         self.preview.setObjectName("notesPreview")
+        self.preview.word_lookup_requested.connect(self._request_word_lookup)
         detail_layout.addWidget(self.preview, 1)
         self.addWidget(self.detail)
         self.setStretchFactor(1, 1)
         self.setSizes([250, 750])
         self._select(None)
+
+    def _request_word_lookup(self, word: str, position: QPoint) -> None:
+        if self._book is not None:
+            self.word_lookup_requested.emit(word, position)
 
     def ensure_loaded(self) -> None:
         if self._paths is None:
