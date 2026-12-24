@@ -9,13 +9,21 @@ import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from tempfile import TemporaryDirectory
+from urllib.parse import quote, unquote, urlsplit
 
 from word_utils import word_key
 
 
 DATA = Path(__file__).resolve().parent / "vocabulary_data"
+AUDIO_COLLECTIONS_URL = "https://www.yojik.eu/audiocollections/audiocollections.html"
+AUDIO_PACKS = {
+    "eng-balm-judith": ("英音", "Judith Franck · Association Shtooka", "CC BY 3.0 US"),
+    "eng-wcp-us": ("美音", "Wikimedia Commons", ""),
+}
+WIKTIONARY_AUDIO_DB = DATA / "local" / "pronunciation" / "wiktionary.sqlite3"
 
 
 class Textbook:
@@ -377,14 +385,134 @@ class VocabularyStore:
 
 
 def local_recordings(word):
+    key = word_key(word)
     local = []
     for row in curated_recordings():
-        if row["word"] == word:
+        if word_key(row["word"]) == key:
             file = DATA / "audio" / row["filename"]
             if file.is_file():
                 local.append((file.as_uri(), file.name, row["accent"], row["credit"]))
-    return local
+    return local + [
+        recording for path, recording in _pack_recordings(DATA / "local" / "pronunciation").get(key, ())
+        if path.is_file()
+    ]
 
 
-def pronunciation_credit(filename: str) -> str:
+@lru_cache(maxsize=1)
+def _pack_recordings(directory: Path):
+    recordings = {}
+    if not directory.is_dir():
+        return recordings
+
+    import av
+
+    for pack, (accent, default_author, default_license) in AUDIO_PACKS.items():
+        for file in sorted((directory / pack).rglob("*")):
+            if file.suffix.lower() not in {".flac", ".ogg"} or file.name.startswith("."):
+                continue
+            try:
+                with av.open(str(file)) as audio:
+                    stream = next(iter(audio.streams.audio), None)
+                    if stream is None:
+                        continue
+                    tags = {key.casefold(): value.strip()
+                            for key, value in (audio.metadata | stream.metadata).items()}
+            except (OSError, av.error.FFmpegError):
+                continue
+            term = tags.get("swac_text") or tags.get("title")
+            if not term and pack == "eng-wcp-us" and file.stem.casefold().startswith("en-us-"):
+                term = file.stem[6:]
+            if not term or not word_key(term):
+                continue
+            author = tags.get("swac_coll_authors") or tags.get("artist") or default_author
+            license_name = tags.get("license") or tags.get("swac_coll_license") or default_license
+            note = " · ".join(filter(None, (author, license_name)))
+            recording = (file.as_uri(), file.name, accent, note)
+            recordings.setdefault(word_key(term), []).append((file, recording))
+    return recordings
+
+
+def pronunciation_credit(filename: str, source: str = "") -> str:
+    url = urlsplit(source)
+    if url.scheme == "file":
+        directory = DATA / "local" / "pronunciation"
+        if Path(unquote(url.path)).is_relative_to(directory):
+            return AUDIO_COLLECTIONS_URL
     return "https://commons.wikimedia.org/wiki/File:" + quote(filename.replace(" ", "_"), safe="")
+
+
+def import_wiktionary_audio(directory: Path, index: Path = WIKTIONARY_AUDIO_DB) -> int:
+    """Index a downloaded Hugging Face snapshot and keep the audio in place."""
+    directory = directory.resolve()
+    audio_root = directory / "audio"
+    index.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=index.parent) as temporary:
+        pending = Path(temporary) / index.name
+        with closing(sqlite3.connect(pending)) as db, db:
+            db.execute("""
+                CREATE TABLE pronunciations (
+                    word TEXT NOT NULL, path TEXT NOT NULL, filename TEXT NOT NULL,
+                    accent TEXT NOT NULL, ipa TEXT NOT NULL, pos TEXT NOT NULL,
+                    dialect_match INTEGER NOT NULL,
+                    UNIQUE(word, path, accent, ipa, pos)
+                )
+            """)
+            with (directory / "metadata.jsonl").open(encoding="utf-8-sig") as stream:
+                for line in stream:
+                    if not line.strip():
+                        continue
+                    row = json.loads(line)
+                    word = word_key(row["word"])
+                    path = (directory / row["file_name"]).resolve()
+                    if not word or not path.is_relative_to(audio_root) or not path.is_file():
+                        continue
+                    tags = row.get("audio_tags") or []
+                    accent = sound_accent(tags)
+                    if not tags:
+                        prefix = (row.get("audio_filename") or "").casefold()
+                        if prefix.startswith("en-uk-"):
+                            accent = "英音"
+                        elif prefix.startswith("en-us-"):
+                            accent = "美音"
+                    ipa = row.get("ipa_raw") or row.get("ipa") or ""
+                    url_path = unquote(urlsplit(row.get("audio_url") or "").path)
+                    if "/transcoded/" in url_path:
+                        url_path = url_path.rsplit("/", 1)[0]
+                    filename = url_path.rsplit("/", 1)[-1] or row["audio_filename"]
+                    db.execute(
+                        "INSERT OR IGNORE INTO pronunciations VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (word, str(path), filename, accent, ipa, row.get("pos") or "",
+                         row.get("ipa_audio_pairing") == "entry-level-dialect-tag-match"),
+                    )
+            count = db.execute("SELECT COUNT(*) FROM pronunciations").fetchone()[0]
+            if not count:
+                raise ValueError("录音包里没有找到与索引匹配的文件。")
+        pending.replace(index)
+    return count
+
+
+def wiktionary_pronunciations(word: str, index: Path = WIKTIONARY_AUDIO_DB):
+    if not index.is_file():
+        return []
+    with closing(sqlite3.connect(index.as_uri() + "?mode=ro", uri=True)) as db:
+        rows = db.execute(
+            """SELECT path, filename, accent, ipa, pos FROM pronunciations WHERE word = ?
+               ORDER BY dialect_match DESC, rowid""",
+            (word_key(word),),
+        ).fetchall()
+    pronunciations = []
+    for path, filename, accent, ipa, pos in rows:
+        file = Path(path)
+        if file.is_file():
+            note = " · ".join(filter(None, (ipa, pos, "Wiktionary")))
+            pronunciations.append(((file.as_uri(), filename, accent, note), ipa))
+    return pronunciations
+
+
+if __name__ == "__main__":
+    from argparse import ArgumentParser
+
+    parser = ArgumentParser(description="导入本地 Wiktionary 英语录音包")
+    parser.add_argument("directory", type=Path)
+    args = parser.parse_args()
+    print(f"已索引 {import_wiktionary_audio(args.directory):,} 条录音与音标配对。")

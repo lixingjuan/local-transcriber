@@ -22,7 +22,9 @@ from desktop_wordmap import VocabularyComboBox, WordMapPane
 from eudic_etymology import EtymologyDictionary
 from eudic_wordmap import EudicWordMap
 from vocabulary_context import VocabularyContext, WordDetailRequest
-from vocabulary_store import DATA, Textbook, VocabularyStore, local_recordings, pronunciation_credit
+from vocabulary_store import (
+    DATA, Textbook, VocabularyStore, local_recordings, pronunciation_credit, wiktionary_pronunciations,
+)
 from word_detail_web import WordDetailWeb
 from word_utils import word_key
 
@@ -536,11 +538,13 @@ class WordDetail(QWidget):
                 display_entries = [("", meaning) for _, meaning in entries if meaning]
             else:
                 global_entries, recordings = self.context.search.word_details(word)
+                recordings = local_recordings(word) + recordings
                 entries = [
                     (phonetic, "\n".join(filter(None, (name, meaning))))
                     for name, phonetic, meaning in global_entries
                 ]
                 display_entries = [(name, meaning) for name, _, meaning in global_entries if meaning]
+            wiktionary = wiktionary_pronunciations(word)
         except (OSError, sqlite3.Error) as error:
             self._set_status(f"无法读取词条：{error}")
             self._render_body()
@@ -549,15 +553,21 @@ class WordDetail(QWidget):
         self.meaning.setText("\n\n".join(dict.fromkeys(meaning for _, meaning in entries)))
         self.definition_entries = display_entries
         self._render_body()
+        recording_ipas = {}
+        for recording, ipa in wiktionary:
+            recording_ipas.setdefault(recording[2], ipa)
+        recordings = [recording for recording, _ in wiktionary] + recordings
         for url, filename, accent, note in recordings:
             self.recordings.addItem(" · ".join(filter(None, (accent, note))), (url, filename))
             self.recordings.setItemData(self.recordings.count() - 1, accent, Qt.ItemDataRole.UserRole + 1)
             self.accent_indices.setdefault(accent, self.recordings.count() - 1)
         for accent, button in self.accent_buttons.items():
-            ipa = regional.get(accent, "")
+            ipa = recording_ipas.get(accent) or regional.get(accent, "")
             source = "真人发音" if accent in self.accent_indices else "系统发音"
             button.setText(f"{accent}  {ipa}" if ipa else accent)
-            button.setToolTip(f"播放{accent}（{source}）")
+            index = self.accent_indices.get(accent)
+            note = recordings[index][3] if index is not None else ""
+            button.setToolTip("\n".join(filter(None, (f"播放{accent}（{source}）", note))))
             button.setAccessibleName(f"播放{accent}（{source}）")
             button.show()
         self.phonetic.setVisible(not regional and bool(self.phonetic.text()))
@@ -633,6 +643,7 @@ class WordDetail(QWidget):
                 button = self.accent_buttons[accent]
                 button.setText(button.text().replace("真人发音", "系统发音"))
                 button.setToolTip(f"播放{accent}（系统发音）")
+                button.setAccessibleName(f"播放{accent}（系统发音）")
                 self._set_status(f"{accent}录音无法播放，使用系统发音")
                 self._speak(accent)
             else:
@@ -690,7 +701,7 @@ class WordDetail(QWidget):
     def _open_credit(self):
         recording = self.recordings.currentData()
         if recording:
-            QDesktopServices.openUrl(QUrl(pronunciation_credit(recording[1])))
+            QDesktopServices.openUrl(QUrl(pronunciation_credit(recording[1], recording[0])))
 
 
 class WordDetailDialog(QDialog):
