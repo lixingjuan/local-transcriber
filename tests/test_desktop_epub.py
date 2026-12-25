@@ -118,6 +118,28 @@ class DesktopEPUBTests(unittest.TestCase):
             self.assertEqual(requests[0][0], "reader")
             self.assertIsInstance(requests[0][1], QPoint)
 
+    def test_markdown_double_click_requests_lookup_from_the_workspace(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "note.md").write_text("A **lucid** explanation.", encoding="utf-8")
+            workspace = NotesWorkspace(root)
+            self.addCleanup(workspace.close)
+            workspace.resize(800, 500)
+            workspace.refresh()
+            workspace.list.setCurrentRow(0)
+            workspace.show()
+            self.app.processEvents()
+
+            preview = workspace.preview
+            cursor = preview.document().find("lucid")
+            cursor.setPosition(cursor.selectionStart() + 2)
+            position = preview.cursorRect(cursor).center()
+            requests = []
+            workspace.word_lookup_requested.connect(lambda word, point: requests.append((word, point)))
+            QTest.mouseDClick(preview.viewport(), Qt.MouseButton.LeftButton, pos=position)
+
+            self.assertEqual(requests, [("lucid", preview.viewport().mapToGlobal(position))])
+
     def test_markdown_reader_renders_semantic_elements_and_hides_front_matter(self):
         rendered = _render_markdown("""---
 title: Reading note
@@ -189,7 +211,7 @@ Text with `inline code`.
             with self.assertRaisesRegex(EPUBError, "必要的内容文件"):
                 read_epub(path)
 
-    def test_notes_workspace_opens_epub_and_exposes_contents_menu(self):
+    def test_notes_workspace_opens_epub_and_exposes_contents_tree(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             write_epub(root / "book.epub")
@@ -205,12 +227,57 @@ Text with `inline code`.
             self.assertEqual(workspace.title.text(), "Continuous Reader")
             self.assertIn("Chapter One", workspace.preview.toPlainText())
             self.assertIn("Chapter Two", workspace.preview.toPlainText())
-            self.assertEqual([action.text() for action in workspace.contents_menu.actions()], ["Opening", "Ending"])
+            tree = workspace.contents_tree
+            self.assertEqual(
+                [tree.topLevelItem(row).text(0) for row in range(tree.topLevelItemCount())],
+                ["Opening", "Ending"],
+            )
             self.assertFalse(workspace.contents.isHidden())
             requests = []
             workspace.word_lookup_requested.connect(lambda word, point: requests.append((word, point)))
             workspace.preview.word_lookup_requested.emit("reader", QPoint(10, 20))
             self.assertEqual(requests, [("reader", QPoint(10, 20))])
+
+    def test_markdown_outline_is_nested_clickable_and_collapsible(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "note.md").write_text(
+                "### *Start*\n\n"
+                + "Paragraph.\n\n" * 55
+                + "##### `Details`\n\n"
+                + "Paragraph.\n\n" * 55
+                + "## Finish\n\nParagraph.",
+                encoding="utf-8",
+            )
+            (root / "plain.md").write_text("No headings here.", encoding="utf-8")
+            workspace = NotesWorkspace(root)
+            self.addCleanup(workspace.close)
+            workspace.resize(900, 500)
+            workspace.refresh()
+            workspace.list.setCurrentRow(0)
+            workspace.show()
+            self.app.processEvents()
+
+            tree = workspace.contents_tree
+            self.assertTrue(tree.isVisible())
+            self.assertEqual(tree.topLevelItemCount(), 2)
+            start = tree.topLevelItem(0)
+            self.assertEqual(start.text(0), "Start")
+            self.assertEqual(start.child(0).text(0), "Details")
+            self.assertTrue(start.isExpanded())
+            position = tree.visualItemRect(start.child(0)).center()
+            QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=position)
+            scroll = workspace.preview.verticalScrollBar()
+            self.assertGreater(scroll.value(), 0)
+            self.assertLess(scroll.value(), scroll.maximum())
+
+            workspace.contents.click()
+            self.assertTrue(tree.isHidden())
+            workspace.contents.click()
+            self.assertTrue(tree.isVisible())
+            workspace.list.setCurrentRow(1)
+            self.assertTrue(workspace.contents.isHidden())
+            self.assertTrue(tree.isHidden())
 
     def test_book_translation_caches_batches_and_continues_missing_segments(self):
         with tempfile.TemporaryDirectory() as directory:

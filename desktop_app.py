@@ -2352,11 +2352,11 @@ class MainWindow(QMainWindow):
                 border-radius: 7px; padding: 5px 8px; font-size: 12px;
             }
             QLineEdit#notesSearch:focus { border-color: #929292; }
-            QTreeWidget#notesList {
+            QTreeWidget#notesList, QTreeWidget#notesContents {
                 background: transparent; border: none; outline: none;
                 color: #292929; font-size: 13px;
             }
-            QTreeWidget#notesList::item { height: 28px; }
+            QTreeWidget#notesList::item, QTreeWidget#notesContents::item { height: 28px; }
             QTextBrowser#notesPreview { background: white; border: none; color: #25272a; font-size: 14px; }
             QLabel#heading { color: #1d1d1f; font-size: 25px; font-weight: 600; }
             QLabel#workspaceHeading { color: #1d1d1f; font-size: 22px; font-weight: 600; }

@@ -1,17 +1,20 @@
 """Read the shared Shengji notes library from the desktop app."""
 
 import re
+from collections.abc import Iterable
 from pathlib import Path
 
 from markdown_it import MarkdownIt
+from markdown_it.token import Token
 from PySide6.QtCore import QPoint, QStandardPaths, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QImage, QTextCursor
 from PySide6.QtWidgets import (
-    QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton, QTextBrowser,
-    QTreeWidgetItem, QVBoxLayout, QWidget,
+    QApplication, QHBoxLayout, QLabel, QLineEdit, QPushButton, QStackedWidget, QTextBrowser,
+    QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from desktop_epub import EPUBBook, EPUBError, read_epub
+from desktop_pdf import PDFPreview
 from desktop_tree import SIDEBAR_LAYOUT_MARGINS, SIDEBAR_LAYOUT_SPACING, SidebarSplitter, SidebarTree
 from mac_translation import MacTranslation, TranslationCache, supported as mac_translation_supported
 
@@ -68,6 +71,7 @@ img { max-width: 100%; }
 
 _MARKDOWN = MarkdownIt("commonmark", {"breaks": True, "html": False})
 _MARKDOWN.enable("table").enable("strikethrough")
+ContentsEntry = tuple[str, int, str | tuple[int, ...] | None]
 
 
 def _markdown_body(source: str) -> str:
@@ -81,8 +85,32 @@ def _markdown_body(source: str) -> str:
     return source
 
 
-def _render_markdown(source: str) -> str:
-    body = _MARKDOWN.render(_markdown_body(source))
+def _heading_text(tokens: list[Token]) -> str:
+    parts = []
+    for token in tokens:
+        if token.children:
+            parts.append(_heading_text(token.children))
+        elif token.type in {"softbreak", "hardbreak"}:
+            parts.append(" ")
+        else:
+            parts.append(token.content)
+    return "".join(parts)
+
+
+def _render_markdown(source: str, contents: list[ContentsEntry] | None = None) -> str:
+    env = {}
+    tokens = _MARKDOWN.parse(_markdown_body(source), env)
+    if contents is not None:
+        for heading, inline in zip(tokens, tokens[1:]):
+            if heading.type != "heading_open":
+                continue
+            title = " ".join(_heading_text(inline.children or []).split())
+            if title:
+                anchor = f"note-heading-{len(contents)}"
+                marker = Token("html_inline", "", 0, content=f'<a name="{anchor}"></a>')
+                inline.children = [marker, *(inline.children or [])]
+                contents.append((title, int(heading.tag[1:]), anchor))
+    body = _MARKDOWN.renderer.render(tokens, _MARKDOWN.options, env)
     return (
         '<!doctype html><html><head><meta charset="utf-8"><style>'
         + MARKDOWN_STYLESHEET + "</style></head><body>" + body + "</body></html>"
@@ -98,19 +126,24 @@ class NotesPreview(QTextBrowser):
         self.root = root.resolve()
         self._epub_resources: dict[str, QImage] = {}
         self._markdown_layout = False
+        self._lookup_enabled = True
         self.setOpenLinks(False)
         self.anchorClicked.connect(self._open_anchor)
 
-    def set_markdown(self, source: str, path: Path) -> None:
+    def set_markdown(self, source: str, path: Path) -> list[ContentsEntry]:
         self._epub_resources.clear()
         self._markdown_layout = True
+        self._lookup_enabled = True
         self.document().setBaseUrl(QUrl.fromLocalFile(str(path)))
-        self.setHtml(_render_markdown(source))
+        contents: list[ContentsEntry] = []
+        self.setHtml(_render_markdown(source, contents))
         self._update_reader_width()
         self.moveCursor(QTextCursor.MoveOperation.Start)
+        return contents
 
     def set_message(self, message: str) -> None:
         self._markdown_layout = False
+        self._lookup_enabled = False
         self.setViewportMargins(0, 0, 0, 0)
         self.setPlainText(message)
 
@@ -118,6 +151,7 @@ class NotesPreview(QTextBrowser):
         self, book: EPUBBook, translations: dict[str, str] | None = None, *, show_translations: bool = True,
     ) -> None:
         self._markdown_layout = False
+        self._lookup_enabled = True
         self.setViewportMargins(0, 0, 0, 0)
         self._epub_resources = {
             name: image for name, data in book.resources.items()
@@ -155,7 +189,7 @@ class NotesPreview(QTextBrowser):
     def mouseDoubleClickEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         super().mouseDoubleClickEvent(event)
         word = self.textCursor().selectedText().strip()
-        if self.LOOKUP_WORD.fullmatch(word):
+        if self._lookup_enabled and self.LOOKUP_WORD.fullmatch(word):
             position = self.viewport().mapToGlobal(event.position().toPoint())
             self.word_lookup_requested.emit(word, position)
 
@@ -250,11 +284,12 @@ class NotesWorkspace(SidebarSplitter):
         self.open_file = QPushButton("用系统应用打开")
         self.open_file.setObjectName("historyNewButton")
         self.open_file.clicked.connect(self._open_selected)
-        self.contents = QPushButton("目录")
+        self.contents = QPushButton("收起目录")
         self.contents.setObjectName("historyNewButton")
+        self.contents.setCheckable(True)
+        self.contents.setChecked(True)
+        self.contents.toggled.connect(self._toggle_contents)
         self.contents.setVisible(False)
-        self.contents_menu = QMenu(self.contents)
-        self.contents.setMenu(self.contents_menu)
         self.translate_book = QPushButton("翻译本书")
         self.translate_book.setObjectName("historyNewButton")
         self.translate_book.clicked.connect(self._translate_book)
@@ -277,16 +312,60 @@ class NotesWorkspace(SidebarSplitter):
         detail_layout.addWidget(self.translation_status)
         self.preview = NotesPreview(self.root)
         self.preview.setObjectName("notesPreview")
-        self.preview.word_lookup_requested.connect(self._request_word_lookup)
-        detail_layout.addWidget(self.preview, 1)
+        self.preview.word_lookup_requested.connect(self.word_lookup_requested)
+        self._pdf_preview: PDFPreview | None = None
+        self._readers = QStackedWidget()
+        self._readers.addWidget(self.preview)
+        self.contents_tree = QTreeWidget()
+        self.contents_tree.setObjectName("notesContents")
+        self.contents_tree.setAccessibleName("目录")
+        self.contents_tree.setHeaderHidden(True)
+        self.contents_tree.setIndentation(16)
+        self.contents_tree.setUniformRowHeights(True)
+        self.contents_tree.setMinimumWidth(140)
+        self.contents_tree.itemClicked.connect(self._jump_to_contents)
+        self.contents_tree.itemActivated.connect(self._jump_to_contents)
+        reading_splitter = SidebarSplitter(Qt.Orientation.Horizontal)
+        reading_splitter.setChildrenCollapsible(False)
+        reading_splitter.addWidget(self.contents_tree)
+        reading_splitter.addWidget(self._readers)
+        reading_splitter.setStretchFactor(1, 1)
+        reading_splitter.setSizes([190, 560])
+        detail_layout.addWidget(reading_splitter, 1)
         self.addWidget(self.detail)
         self.setStretchFactor(1, 1)
         self.setSizes([250, 750])
         self._select(None)
 
-    def _request_word_lookup(self, word: str, position: QPoint) -> None:
-        if self._book is not None:
+    def _request_pdf_word_lookup(self, word: str, position: QPoint) -> None:
+        if self._readers.currentWidget() is self._pdf_preview and self.preview.LOOKUP_WORD.fullmatch(word):
             self.word_lookup_requested.emit(word, position)
+
+    def _set_contents(self, entries: Iterable[ContentsEntry]) -> None:
+        self.contents_tree.clear()
+        parents: list[tuple[int, QTreeWidgetItem]] = []
+        for title, depth, target in entries:
+            while parents and parents[-1][0] >= depth:
+                parents.pop()
+            parent = parents[-1][1] if parents else self.contents_tree.invisibleRootItem()
+            item = QTreeWidgetItem(parent, [title])
+            item.setToolTip(0, title)
+            item.setData(0, Qt.ItemDataRole.UserRole, target)
+            parents.append((depth, item))
+        self.contents_tree.expandToDepth(0)
+        self.contents.setVisible(self.contents_tree.topLevelItemCount() > 0)
+        self._toggle_contents(self.contents.isChecked())
+
+    def _toggle_contents(self, expanded: bool) -> None:
+        self.contents.setText("收起目录" if expanded else "展开目录")
+        self.contents_tree.setVisible(expanded and self.contents_tree.topLevelItemCount() > 0)
+
+    def _jump_to_contents(self, item: QTreeWidgetItem, _column: int) -> None:
+        target = item.data(0, Qt.ItemDataRole.UserRole)
+        if isinstance(target, str):
+            self.preview.scrollToAnchor(target)
+        elif isinstance(target, tuple) and self._pdf_preview is not None:
+            self._pdf_preview.jump_to_outline(target)
 
     def ensure_loaded(self) -> None:
         if self._paths is None:
@@ -384,8 +463,7 @@ class NotesWorkspace(SidebarSplitter):
             self.mac_translation.cancel()
         self._selected = path
         self.open_file.setVisible(path is not None)
-        self.contents.setVisible(False)
-        self.contents_menu.clear()
+        self._set_contents(())
         self._book = None
         self._book_translation_path = None
         self._book_translations = {}
@@ -394,14 +472,17 @@ class NotesWorkspace(SidebarSplitter):
         self.toggle_translations.setVisible(False)
         self.translation_status.setVisible(False)
         self.preview.clear_epub()
+        if self._pdf_preview is not None and self._readers.currentWidget() is self._pdf_preview:
+            self._pdf_preview.clear()
+            self._readers.setCurrentWidget(self.preview)
         self.title.setText(path.stem if path else "笔记")
         self.title.show()
         if path is None:
             self.preview.set_message("从左侧选择一份笔记开始阅读。")
         elif path.suffix.casefold() == ".epub":
             self._show_epub(path)
-        elif path.suffix.casefold() not in {".md", ".markdown"}:
-            self.preview.set_message("点击「用系统应用打开」阅读这份电子书或 PDF。")
+        elif path.suffix.casefold() == ".pdf":
+            self._show_pdf(path)
         else:
             try:
                 content = path.read_text(encoding="utf-8-sig")
@@ -409,10 +490,32 @@ class NotesWorkspace(SidebarSplitter):
                 self.preview.set_message("暂时无法读取这份笔记。请确认文件已从 iCloud 下载。")
                 return
             rendered_content = _markdown_body(content)
-            self.preview.set_markdown(content, path)
+            self._set_contents(self.preview.set_markdown(content, path))
             first_line = rendered_content.lstrip().partition("\n")[0].strip()
             if first_line.removeprefix("# ") == path.stem and first_line.startswith("# "):
                 self.title.hide()
+
+    def _show_pdf(self, path: Path) -> None:
+        if QApplication.platformName() != "cocoa":
+            self.preview.set_message("点击「用系统应用打开」阅读这份 PDF。")
+            return
+        if self._pdf_preview is None:
+            try:
+                self._pdf_preview = PDFPreview(self._readers)
+            except (OSError, RuntimeError):
+                self.preview.set_message("无法启动 PDF 预览。请用系统应用打开。")
+                return
+            self._pdf_preview.word_lookup_requested.connect(
+                self._request_pdf_word_lookup, Qt.ConnectionType.QueuedConnection
+            )
+            self._readers.addWidget(self._pdf_preview)
+        error = self._pdf_preview.load(path)
+        if error:
+            self.preview.set_message(error)
+        else:
+            self.preview.set_message("")
+            self._readers.setCurrentWidget(self._pdf_preview)
+            self._set_contents(self._pdf_preview.outline())
 
     def _show_epub(self, path: Path) -> None:
         try:
@@ -431,11 +534,7 @@ class NotesWorkspace(SidebarSplitter):
             if key in valid_keys
         }
         self.preview.set_epub(book, self._book_translations)
-        for entry in book.toc:
-            label = f"{'　' * min(entry.depth, 6)}{entry.title}"
-            action = self.contents_menu.addAction(label)
-            action.triggered.connect(lambda _checked=False, anchor=entry.anchor: self.preview.scrollToAnchor(anchor))
-        self.contents.setVisible(bool(book.toc))
+        self._set_contents((entry.title, entry.depth, entry.anchor) for entry in book.toc)
         self._update_translation_controls()
 
     def _translate_book(self) -> None:
