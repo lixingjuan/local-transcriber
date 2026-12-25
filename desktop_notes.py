@@ -28,9 +28,9 @@ QUOTE_FRAME_MARGIN = 10
 QUOTE_BOTTOM_PADDING_TRIM = 5
 MARKDOWN_STYLESHEET = """
 body {
-    color: #25272a;
+    color: #35383d;
     font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
-    font-size: 15px;
+    font-size: 14px;
     line-height: 140%;
     margin: 28px 32px 64px;
 }
