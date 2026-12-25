@@ -8,7 +8,10 @@ import sqlite3
 from sys import platform
 from urllib.parse import quote
 
-from PySide6.QtCore import QEvent, QObject, QPointF, QProcess, QRunnable, QSettings, QSize, Qt, QThreadPool, QTimer, QUrl, Signal
+from PySide6.QtCore import (
+    QEvent, QObject, QPointF, QProcess, QRunnable, QSettings, QSignalBlocker, QSize, Qt,
+    QThreadPool, QTimer, QUrl, Signal,
+)
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
@@ -1231,23 +1234,27 @@ class VocabularyWorkspace(SidebarSplitter):
         except (OSError, sqlite3.Error) as read_error:
             self.detail._set_status(f"课本已导入，但无法刷新列表：{read_error}")
 
-    def _reset_words(self):
+    def _reset_words(self, *, autoplay: bool = True):
         self.filter_timer.stop()
         if self.chapter_tree.topLevelItemCount():
             self._filter_chapter_tree()
             return
         previous = self.words.currentItem()
         selected = previous.text() if previous else ""
-        self.words.clear()
-        self._has_previous_words = False
-        self._has_next_words = False
-        self._show_word("")
-        self._append_words()
-        matches = self.words.findItems(selected, Qt.MatchFlag.MatchExactly)
-        if matches:
-            self.words.setCurrentItem(matches[0])
-        elif self.words.count():
-            self.words.setCurrentRow(0)
+        with QSignalBlocker(self.words):
+            self.words.clear()
+            self._has_previous_words = False
+            self._has_next_words = False
+            self._show_word("")
+            self._append_words()
+            matches = self.words.findItems(selected, Qt.MatchFlag.MatchExactly)
+            if matches:
+                self.words.setCurrentItem(matches[0])
+            elif self.words.count():
+                self.words.setCurrentRow(0)
+        current = self.words.currentItem()
+        if current is not None:
+            self._show_word(current.text(), autoplay=autoplay)
 
     def _filter_chapter_tree(self):
         self.chapter_tree.finish_tree_animations()
@@ -1390,14 +1397,14 @@ class VocabularyWorkspace(SidebarSplitter):
         elif value >= scrollbar.maximum() - margin and self._has_next_words:
             self._append_words()
 
-    def _show_word(self, word: str):
+    def _show_word(self, word: str, *, autoplay: bool = True):
         if self.uses_external_lookup():
             return
         if self.context.primary_library is not None:
-            self.detail.show_request(WordDetailRequest(word=word, autoplay=True))
+            self.detail.show_request(WordDetailRequest(word=word, autoplay=autoplay))
             return
         if self.textbooks.currentData() == FAVORITES_SOURCE:
-            self.detail.show_request(WordDetailRequest(word=word, autoplay=True))
+            self.detail.show_request(WordDetailRequest(word=word, autoplay=autoplay))
             return
         sense_id = None
         book = self._selected_book()
@@ -1409,12 +1416,12 @@ class VocabularyWorkspace(SidebarSplitter):
                 entry = book.by_chapter[chapter][item.data(0, self.BOOK_POSITION_ROLE)]
             self.detail.show_request(WordDetailRequest(
                 word=word, source=book, chapter=chapter, source_entry=entry,
-                sense_id=sense_id, autoplay=True,
+                sense_id=sense_id, autoplay=autoplay,
             ))
         else:
             self.detail.show_request(WordDetailRequest(
                 word=word, source=self.textbooks.currentData(), chapter=chapter,
-                sense_id=sense_id, autoplay=True,
+                sense_id=sense_id, autoplay=autoplay,
             ))
 
     def _favorite_changed(self, word: str, favorite: bool) -> None:
@@ -1424,7 +1431,7 @@ class VocabularyWorkspace(SidebarSplitter):
         if index >= 0:
             self.textbooks.setItemText(index, f"生词本（{self.store.favorite_count():,} 词）")
         if self.textbooks.currentData() == FAVORITES_SOURCE:
-            self._reset_words()
+            self._reset_words(autoplay=False)
 
     def _selected_chapter(self):
         item = self.chapter_tree.currentItem()

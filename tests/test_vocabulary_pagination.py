@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtTest import QTest
 
+from desktop_dictionary import DictionaryLookupWorkspace
 from desktop_vocabulary import (
     FAVORITES_SOURCE, ExtensionDisplayDialog, VocabularyWorkspace, WordDetail, WordDetailDialog,
 )
@@ -275,6 +276,40 @@ class VocabularyPaginationTests(unittest.TestCase):
 
         self.assertEqual(workspace.words.count(), 0)
         self.assertEqual(workspace.textbooks.currentText(), "生词本（0 词）")
+
+    def test_lookup_favorite_refreshes_study_list_without_autoplay(self):
+        self.store.set_favorite("structure", True)
+        workspace = VocabularyWorkspace(self.context)
+        lookup = DictionaryLookupWorkspace(self.context)
+        self.addCleanup(workspace.close)
+        self.addCleanup(lookup.close)
+        workspace.register_detail(lookup.detail)
+        workspace.detail._next_accent = Mock()
+        workspace._refresh_textbooks(FAVORITES_SOURCE)
+        self.assertEqual(workspace.detail.current_word, "structure")
+        workspace.detail._next_accent.assert_called_once()
+        workspace.detail._next_accent.reset_mock()
+
+        lookup.detail.show_request(WordDetailRequest(word="atmosphere"))
+        lookup.detail.favorite_button.click()
+
+        self.assertEqual(workspace.textbooks.currentText(), "生词本（2 词）")
+        self.assertEqual(workspace.words.item(0).text(), "atmosphere")
+        self.assertEqual(workspace.words.currentItem().text(), "structure")
+        self.assertEqual(workspace.detail.current_word, "structure")
+        workspace.detail._next_accent.assert_not_called()
+
+        workspace.words.setCurrentRow(0)
+
+        self.assertEqual(workspace.detail.current_word, "atmosphere")
+        workspace.detail._next_accent.assert_called_once()
+        workspace.detail._next_accent.reset_mock()
+
+        lookup.detail.favorite_button.click()
+
+        self.assertEqual(workspace.words.currentItem().text(), "structure")
+        self.assertEqual(workspace.detail.current_word, "structure")
+        workspace.detail._next_accent.assert_not_called()
 
     def test_extension_display_preferences_apply_to_both_views_and_persist(self):
         root = Path(self.temporary_directory.name)

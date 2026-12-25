@@ -260,6 +260,12 @@ class VocabularyStore:
             ).fetchall()
         return [word for (word,) in reversed(rows)]
 
+    def favorite_words_by_recency(self) -> list[str]:
+        with closing(self.connect()) as db:
+            rows = db.execute("SELECT word, created_at FROM favorite_words ORDER BY word_key").fetchall()
+        rows.sort(key=lambda row: datetime.fromisoformat(row[1]), reverse=True)
+        return [word for word, _ in rows]
+
     def global_details(self, word: str):
         """Return all locally imported definitions and recordings for one word."""
         with closing(self.connect()) as db:

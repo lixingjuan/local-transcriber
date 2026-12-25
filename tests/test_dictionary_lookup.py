@@ -40,6 +40,55 @@ class DictionaryLookupWorkspaceTests(unittest.TestCase):
         self.assertEqual(self.workspace.results.count(), 2)
         self.assertEqual(self.workspace.detail.current_request, WordDetailRequest(word="structure"))
 
+    def test_empty_query_shows_recent_favorites_without_autoplay(self):
+        self.store.set_favorite("atmosphere", True)
+        self.store.set_favorite("structure", True)
+        self.workspace.detail._next_accent = Mock()
+
+        self.workspace.ensure_loaded()
+
+        self.assertEqual(self.workspace.status.text(), "生词本")
+        self.assertEqual(self.workspace.results.item(0).text(), "structure")
+        self.assertEqual(self.workspace.results.item(1).text(), "atmosphere")
+        self.assertIsNone(self.workspace.results.currentItem())
+        self.assertEqual(self.workspace.detail.current_word, "")
+        self.context.search.search.assert_not_called()
+
+        self.workspace.results.setCurrentRow(0)
+
+        self.assertEqual(self.workspace.detail.current_request, WordDetailRequest(word="structure"))
+        self.workspace.detail._next_accent.assert_not_called()
+
+        self.workspace.detail.favorite_button.click()
+
+        self.assertEqual(self.workspace.results.count(), 1)
+        self.assertEqual(self.workspace.results.item(0).text(), "atmosphere")
+        self.assertEqual(self.workspace.detail.current_word, "structure")
+
+    def test_clearing_search_shows_new_favorite(self):
+        self.store.set_favorite("structure", True)
+        self.workspace.ensure_loaded()
+        self.context.search.search.return_value = DictionarySearchResults(
+            words=(WordSearchResult("atmosphere", ("主要词库",)),),
+        )
+
+        self.workspace.search.setText("atm")
+        self.assertEqual(self.workspace.results.count(), 0)
+        self.workspace.search.returnPressed.emit()
+        self.workspace.detail.favorite_button.click()
+
+        self.assertEqual(self.workspace.search.text(), "atm")
+        self.assertEqual(self.workspace.detail.current_word, "atmosphere")
+        self.assertEqual(self.workspace.results.item(0).text(), "单词")
+        self.assertEqual(self.workspace.results.item(1).text(), "atmosphere")
+
+        self.workspace.search.clear()
+
+        self.assertEqual(self.workspace.status.text(), "生词本")
+        self.assertEqual(self.workspace.results.item(0).text(), "atmosphere")
+        self.assertEqual(self.workspace.results.item(1).text(), "structure")
+        self.assertEqual(self.workspace.detail.current_word, "")
+
     def test_return_can_directly_query_an_unindexed_word(self):
         self.context.search.search.return_value = DictionarySearchResults(())
         self.workspace.search.setText("unindexed")

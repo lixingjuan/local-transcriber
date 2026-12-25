@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QTimer, Signal
+import sqlite3
+
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QLabel, QLineEdit, QListWidget, QListWidgetItem, QVBoxLayout, QWidget,
@@ -26,7 +28,6 @@ class DictionaryLookupWorkspace(SidebarSplitter):
     ):
         super().__init__(Qt.Orientation.Horizontal)
         self.context = context
-        self.loaded = False
         self.setChildrenCollapsible(False)
         self.setStyleSheet(VOCABULARY_STYLE)
 
@@ -48,14 +49,14 @@ class DictionaryLookupWorkspace(SidebarSplitter):
         self.search.setClearButtonEnabled(True)
         left.addWidget(self.search)
 
-        self.status = QLabel("输入单词或词语搭配开始查询")
+        self.status = QLabel("生词本")
         self.status.setObjectName("vocabSecondary")
         self.status.setWordWrap(True)
         left.addWidget(self.status)
 
         self.results = QListWidget()
         self.results.setObjectName("vocabWords")
-        self.results.setAccessibleName("查词结果")
+        self.results.setAccessibleName("生词本")
         self.results.setWordWrap(True)
         left.addWidget(self.results, 1)
         self.addWidget(sidebar)
@@ -73,25 +74,43 @@ class DictionaryLookupWorkspace(SidebarSplitter):
         self.search.textChanged.connect(self._schedule_search)
         self.search.returnPressed.connect(self._open_from_keyboard)
         self.results.currentItemChanged.connect(self._show_result)
+        self.detail.favorite_changed.connect(self._favorite_changed)
         self.detail.show_request(WordDetailRequest(word=""))
 
     def ensure_loaded(self) -> None:
-        if self.loaded:
-            self.search.setFocus(Qt.FocusReason.OtherFocusReason)
-            return
-        if self.context.primary_library is None:
-            self.status.setText("尚未安装主要词库")
-        else:
-            self.loaded = True
+        if not self.search.text().strip():
+            self._show_favorites()
         self.search.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _show_favorites(self) -> None:
+        self.results.setAccessibleName("生词本")
+        with QSignalBlocker(self.results):
+            self.results.clear()
+            try:
+                words = self.context.store.favorite_words_by_recency()
+            except (OSError, sqlite3.Error) as error:
+                self.status.setText(f"无法读取生词本：{error}")
+                return
+            for word in words:
+                self._result_item(WordSearchResult(word, ()))
+            matches = self.results.findItems(self.detail.current_word, Qt.MatchFlag.MatchExactly)
+            if matches:
+                self.results.setCurrentItem(matches[0])
+        self.status.setText("生词本" if words else "生词本暂无单词")
+
+    def _favorite_changed(self, _word: str, _favorite: bool) -> None:
+        if not self.search.text().strip():
+            self._show_favorites()
 
     def _schedule_search(self, text: str) -> None:
         self.search_timer.stop()
         if not text.strip():
-            self.results.clear()
-            self.status.setText("输入单词或词语搭配开始查询")
             self.detail.show_request(WordDetailRequest(word=""))
+            self._show_favorites()
             return
+        self.results.clear()
+        self.results.setAccessibleName("查词结果")
+        self.status.setText("正在查词…")
         self.search_timer.start()
 
     def _heading_item(self, text: str) -> None:
@@ -102,32 +121,36 @@ class DictionaryLookupWorkspace(SidebarSplitter):
         item.setFont(font)
         self.results.addItem(item)
 
-    def _result_item(self, text: str, result, sources: tuple[str, ...]) -> None:
-        item = QListWidgetItem(text)
+    def _result_item(self, result: WordSearchResult) -> QListWidgetItem:
+        item = QListWidgetItem(result.word)
         item.setData(self.RESULT_ROLE, result)
-        if sources:
-            item.setToolTip(" · ".join(sources))
+        if result.sources:
+            item.setToolTip(" · ".join(result.sources))
         self.results.addItem(item)
+        return item
 
     def _search_now(self) -> None:
         query = self.search.text().strip()
         if not query:
             return
         results = self.context.search.search(query)
-        self.results.blockSignals(True)
-        self.results.clear()
         first = None
-        if results.words:
-            self._heading_item("单词")
-            for result in results.words:
-                self._result_item(result.word, result, result.sources)
-                first = first or self.results.item(self.results.count() - 1)
-        self.results.blockSignals(False)
+        with QSignalBlocker(self.results):
+            self.results.clear()
+            if results.words:
+                self._heading_item("单词")
+                for result in results.words:
+                    item = self._result_item(result)
+                    first = first or item
         count = len(results.words)
-        self.status.setText(f"找到 {count} 条结果" if count else "没有匹配结果；按回车可直接查询这个词")
+        if count:
+            self.status.setText(f"找到 {count} 条结果")
+        elif self.context.primary_library is None:
+            self.status.setText("尚未安装主要词库")
+        else:
+            self.status.setText("没有匹配结果；按回车可直接查询这个词")
         if first is not None:
             self.results.setCurrentItem(first)
-            self._show_result(first)
 
     def _show_result(self, current: QListWidgetItem | None, _previous=None) -> None:
         if current is None:
