@@ -1,18 +1,19 @@
 """Read the shared Shengji notes library from the desktop app."""
 
 import re
+import sys
 from collections.abc import Iterable
 from pathlib import Path
 
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
-from PySide6.QtCore import QPoint, QRectF, QStandardPaths, Qt, QUrl, Signal
+from PySide6.QtCore import QPoint, QProcess, QRectF, QStandardPaths, Qt, QUrl, Signal
 from PySide6.QtGui import (
     QColor, QDesktopServices, QImage, QPainter, QPainterPath, QTextBlockFormat, QTextCursor, QTextFrame,
     QTextLength, QTextTable,
 )
 from PySide6.QtWidgets import (
-    QApplication, QHBoxLayout, QLabel, QLineEdit, QPushButton, QStackedWidget, QTextBrowser,
+    QApplication, QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton, QStackedWidget, QTextBrowser,
     QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -359,6 +360,7 @@ class NotesTree(SidebarTree):
 class NotesWorkspace(SidebarSplitter):
     word_lookup_requested = Signal(str, QPoint)
     FORMATS = {".md", ".markdown", ".pdf", ".epub"}
+    DIRECTORY_ROLE = Qt.ItemDataRole.UserRole + 1
 
     def __init__(self, root: Path) -> None:
         super().__init__(Qt.Orientation.Horizontal)
@@ -402,6 +404,9 @@ class NotesWorkspace(SidebarSplitter):
         self.list = NotesTree()
         self.list.setObjectName("notesList")
         self.list.currentItemChanged.connect(self._select)
+        if sys.platform == "darwin":
+            self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            self.list.customContextMenuRequested.connect(self._show_note_menu)
         sidebar_layout.addWidget(self.list, 1)
         self.status = QLabel()
         self.status.setObjectName("secondaryText")
@@ -541,7 +546,7 @@ class NotesWorkspace(SidebarSplitter):
                     if folder is None:
                         folder = QTreeWidgetItem(parent, [parts[depth]])
                         folder.setFlags(folder.flags() & ~Qt.ItemFlag.ItemIsSelectable)
-                        folder.setData(0, Qt.ItemDataRole.UserRole + 1, "/".join(key))
+                        folder.setData(0, self.DIRECTORY_ROLE, "/".join(key))
                         folder.setToolTip(0, "/".join(key))
                         folders[key] = folder
                     parent = folder
@@ -573,7 +578,7 @@ class NotesWorkspace(SidebarSplitter):
         stack = [root.child(index) for index in range(root.childCount())]
         while stack:
             item = stack.pop()
-            directory = item.data(0, Qt.ItemDataRole.UserRole + 1)
+            directory = item.data(0, self.DIRECTORY_ROLE)
             if directory and item.isExpanded():
                 expanded.add(directory)
             stack.extend(item.child(index) for index in range(item.childCount()))
@@ -774,6 +779,29 @@ class NotesWorkspace(SidebarSplitter):
         has_translations = bool(self._book_translations)
         self.toggle_translations.setVisible(available and has_translations)
         self.toggle_translations.setText("隐藏译文" if self._show_translations else "显示译文")
+
+    def _show_note_menu(self, position: QPoint) -> None:
+        item = self.list.itemAt(position)
+        if item is None:
+            return
+        path = item.data(0, Qt.ItemDataRole.UserRole)
+        if path is None:
+            directory = item.data(0, self.DIRECTORY_ROLE)
+            if directory is None:
+                return
+            path = self.root / directory
+        menu = QMenu(self.list)
+        reveal = menu.addAction("在 Finder 中显示")
+        action = menu.exec(self.list.viewport().mapToGlobal(position))
+        menu.deleteLater()
+        if action != reveal:
+            return
+        if not path.exists():
+            self.status.setText("找不到该文件或文件夹。请刷新笔记列表。")
+            return
+        started, _ = QProcess.startDetached("/usr/bin/open", ["-R", str(path)])
+        if not started:
+            self.status.setText("无法在 Finder 中显示该项目。")
 
     def _open_selected(self) -> None:
         if self._selected is not None and not QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._selected))):
