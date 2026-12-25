@@ -12,6 +12,7 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QSettings, Qt, QVariantAnimation
+from PySide6.QtGui import QImage, QTextTable
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
@@ -32,7 +33,7 @@ from desktop_app import (
     MainWindow,
     TranscriptionWorker,
 )
-from desktop_notes import NotesWorkspace
+from desktop_notes import NotesPreview, NotesWorkspace, _quote_frames
 from desktop_tree import (
     SIDEBAR_HANDLE_WIDTH, SIDEBAR_LAYOUT_MARGINS, TREE_ANIMATION_MS, SidebarSplitter,
 )
@@ -728,6 +729,93 @@ class DesktopAppTests(unittest.TestCase):
                 window._workspace_buttons.button(0).click()
                 self.assertEqual(library.search.text(), "听写")
                 self.assertIn("今天的例句。", library.preview.toPlainText())
+
+    def test_notes_preview_styles_quotes_without_styling_inline_images(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            image = QImage(1286, 1468, QImage.Format.Format_RGB32)
+            image.fill(Qt.GlobalColor.white)
+            self.assertTrue(image.save(str(root / "diagram.png")))
+            preview = NotesPreview(root)
+
+            preview.set_markdown(
+                "# Heading\n\n> Question\n问题\n\nAnswer\n\n"
+                "![Diagram](diagram.png)\n\n> Second question\n",
+                root / "note.md",
+            )
+
+            frames = list(_quote_frames(preview.document().rootFrame()))
+            self.assertEqual(
+                [frame.firstCursorPosition().block().text() for frame in frames],
+                ["Question\u2028问题", "Second question"],
+            )
+
+    def test_notes_preview_fits_large_images_after_resize(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            image = QImage(1600, 900, QImage.Format.Format_RGB32)
+            image.fill(Qt.GlobalColor.white)
+            self.assertTrue(image.save(str(root / "diagram.png")))
+            preview = NotesPreview(root)
+            self.addCleanup(preview.close)
+            preview.show()
+            sections = ("> Question\n问题\n\n" + ("A long answer. " * 12 + "\n\n") * 5) * 14
+            before_image = "Text immediately before the image."
+            after_image = "Text immediately after the image."
+            preview.set_markdown(
+                sections + f"{before_image}\n\n![Diagram](diagram.png)\n\n{after_image}\n\n"
+                "> ![Diagram](diagram.png)\n\n"
+                "| Diagram | Diagram |\n| --- | --- |\n| ![](diagram.png) | ![](diagram.png) |\n",
+                root / "note.md",
+            )
+            document = preview.document()
+            layout = document.documentLayout()
+            before = document.find(before_image).block()
+            diagram = before.next()
+            after = diagram.next()
+            self.assertEqual(after.text(), after_image)
+            heights = []
+            for width in (600, 320, 900):
+                preview.resize(width, 500)
+                self.app.processEvents()
+                self.assertEqual(preview.horizontalScrollBar().maximum(), 0)
+                block = document.firstBlock()
+                while block.isValid():
+                    if block.text():
+                        self.assertGreater(layout.blockBoundingRect(block).height(), 0, block.text())
+                    block = block.next()
+                image_rect = layout.blockBoundingRect(diagram)
+                self.assertLess(image_rect.top() - layout.blockBoundingRect(before).bottom(), 30)
+                self.assertLess(layout.blockBoundingRect(after).top() - image_rect.bottom(), 30)
+                heights.append(image_rect.height())
+            self.assertLess(heights[1], heights[0])
+            self.assertLess(heights[0], heights[2])
+
+    def test_notes_preview_groups_code_lines_under_one_background(self):
+        preview = NotesPreview(Path.cwd())
+        self.addCleanup(preview.close)
+        preview.resize(500, 500)
+        preview.show()
+        preview.set_markdown(
+            "```python\nfirst\n\n    second\n```\n\n    third\n    fourth\n",
+            Path.cwd() / "note.md",
+        )
+        frames = preview.document().rootFrame().childFrames()
+        self.assertEqual(len(frames), 2)
+        screen = preview.viewport().grab().toImage()
+        scale = screen.devicePixelRatio()
+        for frame, expected in zip(frames, ("first\n\n    second", "third\nfourth")):
+            self.assertIsInstance(frame, QTextTable)
+            self.assertEqual(frame.frameFormat().background().color().name(), "#f3f5f6")
+            cursor = frame.firstCursorPosition()
+            first_y = preview.cursorRect(cursor).center().y()
+            cursor.setPosition(frame.lastPosition(), cursor.MoveMode.KeepAnchor)
+            self.assertEqual(cursor.selectedText().replace("\u2029", "\n"), expected)
+            last_y = preview.cursorRect(cursor).center().y()
+            self.assertTrue(all(
+                screen.pixelColor(round(150 * scale), round(y * scale)).name() == "#f3f5f6"
+                for y in range(first_y, last_y + 1)
+            ))
 
     def test_notes_workspace_groups_files_in_a_directory_tree(self):
         with tempfile.TemporaryDirectory() as directory:

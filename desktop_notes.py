@@ -6,8 +6,11 @@ from pathlib import Path
 
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
-from PySide6.QtCore import QPoint, QStandardPaths, Qt, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QImage, QTextCursor
+from PySide6.QtCore import QPoint, QRectF, QStandardPaths, Qt, QUrl, Signal
+from PySide6.QtGui import (
+    QColor, QDesktopServices, QImage, QPainter, QPainterPath, QTextBlockFormat, QTextCursor, QTextFrame,
+    QTextLength, QTextTable,
+)
 from PySide6.QtWidgets import (
     QApplication, QHBoxLayout, QLabel, QLineEdit, QPushButton, QStackedWidget, QTextBrowser,
     QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
@@ -20,31 +23,29 @@ from mac_translation import MacTranslation, TranslationCache, supported as mac_t
 
 
 MARKDOWN_READER_WIDTH = 1000
+QUOTE_FRAME_PADDING = 8
+QUOTE_FRAME_MARGIN = 10
+QUOTE_BOTTOM_PADDING_TRIM = 5
 MARKDOWN_STYLESHEET = """
 body {
     color: #25272a;
     font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
     font-size: 15px;
-    line-height: 1.65;
+    line-height: 140%;
     margin: 28px 32px 64px;
 }
 h1 { color: #1d2329; font-size: 28px; font-weight: 700; margin: 0 0 22px; }
 h2 { color: #20262c; font-size: 22px; font-weight: 650; margin: 34px 0 14px; }
 h3 { color: #252b31; font-size: 18px; font-weight: 650; margin: 28px 0 11px; }
 h4, h5, h6 { color: #2b3035; font-size: 16px; font-weight: 650; margin: 24px 0 9px; }
-p { margin: 0 0 13px; }
+p { margin: 0 0 10px; }
 a { color: #176b9b; text-decoration: none; }
 strong { color: #202428; font-weight: 650; }
-ul, ol { margin: 4px 0 15px; padding-left: 26px; }
-li { margin: 4px 0; }
-blockquote {
-    color: #58636c;
-    background-color: #f5f7f8;
-    border-left: 4px solid #b8c5ce;
-    margin: 18px 0;
-    padding: 11px 16px;
-}
-blockquote p { margin: 0; }
+ul, ol { margin: 3px 0 9px; padding-left: 26px; }
+li, li p { margin: 0 0 2px; line-height: 125%; }
+li p { margin-bottom: 5px; }
+blockquote { margin: 0 4px; }
+blockquote p { margin: 0; line-height: 125%; }
 code {
     color: #ad3b3b;
     background-color: #f2f3f4;
@@ -54,10 +55,7 @@ code {
 }
 pre {
     color: #2c3338;
-    background-color: #f3f5f6;
-    border: 1px solid #e1e5e8;
-    margin: 18px 0;
-    padding: 14px 16px;
+    margin: 0;
     white-space: pre-wrap;
 }
 pre code { color: #2c3338; background-color: transparent; padding: 0; }
@@ -65,12 +63,34 @@ table { border-collapse: collapse; margin: 18px 0 22px; }
 th, td { border: 1px solid #d9dee2; padding: 8px 11px; }
 th { color: #252b30; background-color: #f2f4f5; font-weight: 650; }
 tr:nth-child(even) td { background-color: #fafafa; }
+.quote-frame > tr > td { background-color: transparent; border: 0; padding: 0; }
+.code-block { background-color: #f3f5f6; border: 1px solid #e1e5e8; margin: 12px 0; }
 hr { background-color: #dfe3e6; border: 0; height: 1px; margin: 30px 0; }
-img { max-width: 100%; }
 """
 
 _MARKDOWN = MarkdownIt("commonmark", {"breaks": True, "html": False})
 _MARKDOWN.enable("table").enable("strikethrough")
+# QTextDocument imports this wrapper as a frame, keeping the quote's blocks together.
+_MARKDOWN.renderer.rules["blockquote_open"] = lambda *_: (
+    '<table class="quote-frame" style="-qt-table-type: frame"><tr><td><blockquote>\n'
+)
+_MARKDOWN.renderer.rules["blockquote_close"] = lambda *_: "</blockquote></td></tr></table>\n"
+
+
+def _render_code_block(tokens, index, options, env):
+    # Qt imports each preformatted line as a separate text block.
+    render = getattr(_MARKDOWN.renderer, tokens[index].type)
+    code = render(tokens, index, options, env).replace("\n</code></pre>", "</code></pre>")
+    return (
+        '<table class="code-block" width="100%" cellspacing="0" cellpadding="12"><tr>'
+        '<td style="background-color: #f3f5f6; border: 0">'
+        + code
+        + "</td></tr></table>\n"
+    )
+
+
+_MARKDOWN.renderer.rules["fence"] = _render_code_block
+_MARKDOWN.renderer.rules["code_block"] = _render_code_block
 ContentsEntry = tuple[str, int, str | tuple[int, ...] | None]
 
 
@@ -117,6 +137,16 @@ def _render_markdown(source: str, contents: list[ContentsEntry] | None = None) -
     )
 
 
+def _quote_frames(parent: QTextFrame) -> Iterable[QTextFrame]:
+    for frame in parent.childFrames():
+        # Qt also exposes inline images as frames with an empty text range.
+        if frame.firstPosition() > frame.lastPosition():
+            continue
+        if not isinstance(frame, QTextTable):
+            yield frame
+        yield from _quote_frames(frame)
+
+
 class NotesPreview(QTextBrowser):
     word_lookup_requested = Signal(str, QPoint)
     LOOKUP_WORD = re.compile(r"[A-Za-z]+(?:['\N{RIGHT SINGLE QUOTATION MARK}-][A-Za-z]+)*")
@@ -126,18 +156,28 @@ class NotesPreview(QTextBrowser):
         self.root = root.resolve()
         self._epub_resources: dict[str, QImage] = {}
         self._markdown_layout = False
+        self._markdown_image_width = None
         self._lookup_enabled = True
         self.setOpenLinks(False)
         self.anchorClicked.connect(self._open_anchor)
 
     def set_markdown(self, source: str, path: Path) -> list[ContentsEntry]:
         self._epub_resources.clear()
-        self._markdown_layout = True
+        self._markdown_layout = False
         self._lookup_enabled = True
         self.document().setBaseUrl(QUrl.fromLocalFile(str(path)))
         contents: list[ContentsEntry] = []
         self.setHtml(_render_markdown(source, contents))
+        self._markdown_image_width = None
+        for frame in _quote_frames(self.document().rootFrame()):
+            frame_format = frame.frameFormat()
+            frame_format.setPadding(QUOTE_FRAME_PADDING)
+            frame_format.setTopMargin(QUOTE_FRAME_MARGIN)
+            frame_format.setBottomMargin(QUOTE_FRAME_MARGIN)
+            frame.setFrameFormat(frame_format)
+        self._markdown_layout = True
         self._update_reader_width()
+        self._fit_markdown_images()
         self.moveCursor(QTextCursor.MoveOperation.Start)
         return contents
 
@@ -167,12 +207,107 @@ class NotesPreview(QTextBrowser):
     def resizeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         super().resizeEvent(event)
         self._update_reader_width()
+        self._fit_markdown_images()
+
+    def paintEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        if self._markdown_layout:
+            document = self.document()
+            layout = document.documentLayout()
+            scroll_x = self.horizontalScrollBar().value()
+            scroll_y = self.verticalScrollBar().value()
+            with QPainter(self.viewport()) as painter:
+                painter.setClipRegion(event.region())
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                for frame in _quote_frames(document.rootFrame()):
+                    frame_format = frame.frameFormat()
+                    rect = layout.frameBoundingRect(frame).translated(-scroll_x, -scroll_y)
+                    rect.adjust(
+                        frame_format.leftMargin(), frame_format.topMargin(),
+                        -frame_format.rightMargin(), -frame_format.bottomMargin() - QUOTE_BOTTOM_PADDING_TRIM,
+                    )
+                    if not rect.intersects(event.rect()):
+                        continue
+                    radius = min(6, rect.width(), rect.height() / 2)
+                    outline = QPainterPath()
+                    outline.moveTo(rect.topLeft())
+                    outline.lineTo(rect.right() - radius, rect.top())
+                    outline.quadTo(rect.right(), rect.top(), rect.right(), rect.top() + radius)
+                    outline.lineTo(rect.right(), rect.bottom() - radius)
+                    outline.quadTo(rect.right(), rect.bottom(), rect.right() - radius, rect.bottom())
+                    outline.lineTo(rect.bottomLeft())
+                    outline.closeSubpath()
+                    painter.fillPath(outline, QColor("#f8f9fa"))
+                    rule = QRectF(rect.left(), rect.top(), 3, rect.height())
+                    painter.fillRect(rule, QColor("#c5d2df"))
+        super().paintEvent(event)
 
     def _update_reader_width(self) -> None:
         if not self._markdown_layout:
             return
         margin = max(0, (self.width() - MARKDOWN_READER_WIDTH + 1) // 2)
         self.setViewportMargins(margin, 0, margin, 0)
+
+    def _fit_markdown_images(self) -> None:
+        if not self._markdown_layout:
+            return
+        # Reserve space for the scrollbar even when the images are still being laid out.
+        width = max(1, self.maximumViewportSize().width() - self.verticalScrollBar().sizeHint().width())
+        if width == self._markdown_image_width:
+            return
+        self._markdown_image_width = width
+
+        document = self.document()
+        images = []
+        image_blocks = []
+        tables = set()
+        block = document.begin()
+        while block.isValid():
+            has_image = False
+            for item in block:
+                fragment = item.fragment()
+                if fragment.charFormat().isImageFormat():
+                    has_image = True
+                    cursor = QTextCursor(document)
+                    cursor.setPosition(fragment.position())
+                    cursor.setPosition(fragment.position() + fragment.length(), QTextCursor.MoveMode.KeepAnchor)
+                    images.append((cursor, fragment.charFormat().toImageFormat()))
+                    if (table := cursor.currentTable()) is not None:
+                        tables.add(table)
+            if has_image:
+                image_blocks.append(block)
+            block = block.next()
+        if not images:
+            return
+
+        edit = QTextCursor(document)
+        edit.beginEditBlock()
+        for table in tables:
+            table_format = table.format()
+            table_format.setWidth(QTextLength(QTextLength.Type.PercentageLength, 100))
+            table.setFormat(table_format)
+        for block in image_blocks:
+            block_format = block.blockFormat()
+            # Proportional text leading otherwise adds a fraction of the image height.
+            block_format.setLineHeight(100, QTextBlockFormat.LineHeightTypes.ProportionalHeight.value)
+            QTextCursor(block).setBlockFormat(block_format)
+
+        # Measure each text block without the image forcing the document wider.
+        for cursor, image_format in images:
+            image_format.setMaximumWidth(QTextLength(QTextLength.Type.FixedLength, 1))
+            cursor.setCharFormat(image_format)
+        edit.endEditBlock()
+        document.markContentsDirty(0, document.characterCount())
+        layout = document.documentLayout()
+        reserve = max(0, self.viewport().width() - width)
+        limits = [layout.blockBoundingRect(cursor.block()).width() - reserve for cursor, _ in images]
+        edit.beginEditBlock()
+        for (cursor, image_format), limit in zip(images, limits):
+            image_format.setMaximumWidth(QTextLength(QTextLength.Type.FixedLength, max(1, int(limit))))
+            cursor.setCharFormat(image_format)
+        edit.endEditBlock()
+        # Image size changes also move surrounding frames. Qt can retain zero-height
+        # text blocks after an incremental layout, so invalidate the full document.
+        document.markContentsDirty(0, document.characterCount())
 
     def loadResource(self, resource_type, url):  # type: ignore[no-untyped-def]
         if url.scheme() == "epub-resource":
