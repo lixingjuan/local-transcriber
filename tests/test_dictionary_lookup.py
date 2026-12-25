@@ -1,12 +1,11 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 from PySide6.QtWidgets import QApplication
 
 from desktop_dictionary import DictionaryLookupWorkspace
-from desktop_vocabulary import WordDetail
 from dictionary_search import DictionarySearchResults, WordSearchResult
 from vocabulary_context import VocabularyContext, WordDetailRequest
 from vocabulary_store import VocabularyStore
@@ -25,8 +24,8 @@ class DictionaryLookupWorkspaceTests(unittest.TestCase):
         self.context = VocabularyContext(self.store)
         self.context.search = Mock()
         self.context.search.word_details.side_effect = self.store.global_details
-        with patch.object(WordDetail, "_next_accent"):
-            self.workspace = DictionaryLookupWorkspace(self.context)
+        self.workspace = DictionaryLookupWorkspace(self.context)
+        self.workspace.detail._next_accent = Mock()
         self.addCleanup(self.workspace.close)
 
     def test_lists_words_and_opens_shared_detail(self):
@@ -39,15 +38,22 @@ class DictionaryLookupWorkspaceTests(unittest.TestCase):
 
         self.assertEqual(self.workspace.results.count(), 2)
         self.assertEqual(self.workspace.detail.current_request, WordDetailRequest(word="structure"))
+        self.workspace.detail._next_accent.assert_not_called()
+
+        result = self.workspace.results.currentItem()
+        self.workspace.results.itemClicked.emit(result)
+        self.workspace.results.itemClicked.emit(result)
+
+        self.assertEqual(self.workspace.detail._next_accent.call_count, 2)
+        self.assertEqual(self.workspace.detail.pending_accents, ["英音", "美音"])
 
     def test_empty_query_shows_recent_favorites_without_autoplay(self):
         self.store.set_favorite("atmosphere", True)
         self.store.set_favorite("structure", True)
-        self.workspace.detail._next_accent = Mock()
-
         self.workspace.ensure_loaded()
 
-        self.assertEqual(self.workspace.status.text(), "生词本")
+        self.assertTrue(self.workspace.status.isHidden())
+        self.assertEqual(self.workspace.results.accessibleName(), "生词本")
         self.assertEqual(self.workspace.results.item(0).text(), "structure")
         self.assertEqual(self.workspace.results.item(1).text(), "atmosphere")
         self.assertIsNone(self.workspace.results.currentItem())
@@ -59,13 +65,22 @@ class DictionaryLookupWorkspaceTests(unittest.TestCase):
         self.assertEqual(self.workspace.detail.current_request, WordDetailRequest(word="structure"))
         self.workspace.detail._next_accent.assert_not_called()
 
+        self.workspace.results.itemClicked.emit(self.workspace.results.currentItem())
+
+        self.workspace.detail._next_accent.assert_called_once()
+        self.assertEqual(self.workspace.detail.pending_accents, ["英音", "美音"])
+
         self.workspace.detail.favorite_button.click()
 
         self.assertEqual(self.workspace.results.count(), 1)
         self.assertEqual(self.workspace.results.item(0).text(), "atmosphere")
         self.assertEqual(self.workspace.detail.current_word, "structure")
+        self.workspace.detail._next_accent.assert_called_once()
 
     def test_clearing_search_shows_new_favorite(self):
+        self.workspace.ensure_loaded()
+        self.assertFalse(self.workspace.status.isHidden())
+        self.assertEqual(self.workspace.status.text(), "生词本暂无单词")
         self.store.set_favorite("structure", True)
         self.workspace.ensure_loaded()
         self.context.search.search.return_value = DictionarySearchResults(
@@ -74,6 +89,7 @@ class DictionaryLookupWorkspaceTests(unittest.TestCase):
 
         self.workspace.search.setText("atm")
         self.assertEqual(self.workspace.results.count(), 0)
+        self.assertFalse(self.workspace.status.isHidden())
         self.workspace.search.returnPressed.emit()
         self.workspace.detail.favorite_button.click()
 
@@ -84,7 +100,7 @@ class DictionaryLookupWorkspaceTests(unittest.TestCase):
 
         self.workspace.search.clear()
 
-        self.assertEqual(self.workspace.status.text(), "生词本")
+        self.assertTrue(self.workspace.status.isHidden())
         self.assertEqual(self.workspace.results.item(0).text(), "atmosphere")
         self.assertEqual(self.workspace.results.item(1).text(), "structure")
         self.assertEqual(self.workspace.detail.current_word, "")
@@ -95,7 +111,9 @@ class DictionaryLookupWorkspaceTests(unittest.TestCase):
 
         self.workspace._open_from_keyboard()
 
-        self.assertEqual(self.workspace.detail.current_request, WordDetailRequest(word="unindexed"))
+        self.assertEqual(self.workspace.detail.current_request, WordDetailRequest(word="unindexed", autoplay=True))
+        self.workspace.detail._next_accent.assert_called_once()
+        self.assertEqual(self.workspace.detail.pending_accents, ["英音", "美音"])
 
     def test_typing_debounces_search_but_return_searches_immediately(self):
         self.context.search.search.return_value = DictionarySearchResults(())

@@ -587,8 +587,12 @@ class WordDetail(QWidget):
         else:
             self._set_status("")
         if request.autoplay:
-            self.pending_accents = ["英音", "美音"]
-            self._next_accent()
+            self.play_pronunciations()
+
+    def play_pronunciations(self) -> None:
+        self.stop_playback()
+        self.pending_accents = ["英音", "美音"]
+        self._next_accent()
 
     def _advance_speaker(self):
         if self.active_speaker is not None:
