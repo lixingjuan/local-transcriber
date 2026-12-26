@@ -23,6 +23,10 @@ _ID = ctypes.c_void_p
 _BOOL = ctypes.c_bool
 _INTEGER = ctypes.c_long
 _STRING = ctypes.c_char_p
+_KEY_DOWN = 10  # NSEventTypeKeyDown
+_SHORTCUT_MODIFIERS = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20)  # Shift, Control, Option, Command
+_COMMAND = 1 << 20
+_CASE_INSENSITIVE = 1  # NSCaseInsensitiveSearch
 _readers = WeakValueDictionary()
 _event_monitor = None
 
@@ -54,7 +58,9 @@ def _class(name):
 
 
 @ctypes.CFUNCTYPE(_ID, _ID, _ID)
-def _observe_click(_block, event):
+def _observe_event(_block, event):
+    if _send(event, b"type", _INTEGER) == _KEY_DOWN:
+        return _observe_find_shortcut(event)
     if _send(event, b"clickCount", _INTEGER) != 2:
         return event
     window = _send(event, b"window", _ID)
@@ -79,6 +85,26 @@ def _observe_click(_block, event):
     return event  # Let PDFKit handle its normal selection gesture.
 
 
+def _observe_find_shortcut(event):
+    # The embedded AppKit view can receive keys before Qt's shortcuts do.
+    if (_send(event, b"modifierFlags", _INTEGER) & _SHORTCUT_MODIFIERS) != _COMMAND:
+        return event
+    key = _send(event, b"charactersIgnoringModifiers", _ID)
+    if (_send(key, b"UTF8String", _STRING) or b"").lower() != b"f":
+        return event
+    window = _send(event, b"window", _ID)
+    responder = _send(window, b"firstResponder", _ID)
+    if not _send(responder, b"isKindOfClass:", _BOOL, (_ID,), _class(b"NSView")):
+        return event
+    for view, reader in list(_readers.items()):
+        if reader.isVisible() and (
+            responder == view or _send(responder, b"isDescendantOf:", _BOOL, (_ID,), view)
+        ):
+            reader.find_requested.emit()
+            return None
+    return event
+
+
 class _BlockDescriptor(ctypes.Structure):
     _fields_ = [("reserved", ctypes.c_ulong), ("size", ctypes.c_ulong)]
 
@@ -91,17 +117,18 @@ class _Block(ctypes.Structure):
 
 
 @lru_cache(maxsize=1)
-def _click_handler():
+def _event_handler():
     # A global Objective-C block has no captures. Keep its storage alive as
     # long as AppKit can call it, including after AppKit copies the block.
     descriptor = _BlockDescriptor(0, ctypes.sizeof(_Block))
     isa = ctypes.addressof(ctypes.c_char.in_dll(ctypes.CDLL(None), "_NSConcreteGlobalBlock"))
-    return _Block(isa, 1 << 28, 0, ctypes.cast(_observe_click, _ID), ctypes.pointer(descriptor))
+    return _Block(isa, 1 << 28, 0, ctypes.cast(_observe_event, _ID), ctypes.pointer(descriptor))
 
 
-def _remove_reader(view):
+def _remove_reader(view, matches):
     global _event_monitor
     _readers.pop(view, None)
+    _send(matches, b"release")
     if not _readers and _event_monitor:
         _send(_class(b"NSEvent"), b"removeMonitor:", None, (_ID,), _event_monitor)
         _event_monitor = None
@@ -109,6 +136,7 @@ def _remove_reader(view):
 
 class PDFPreview(QWidget):
     word_lookup_requested = Signal(str, QPoint)
+    find_requested = Signal()
 
     def __init__(self, parent=None):
         global _event_monitor
@@ -127,12 +155,14 @@ class PDFPreview(QWidget):
         _send(view, b"setAutoresizingMask:", None, (_INTEGER,), (1 << 1) | (1 << 4))
         _send(view, b"setDisplayMode:", None, (_INTEGER,), 1)  # kPDFDisplaySinglePageContinuous
         _send(view, b"setAutoScales:", None, (_BOOL,), True)
+        matches = _send(_send(_class(b"NSMutableArray"), b"alloc", _ID), b"init", _ID)
+        self._find_matches = matches
         _readers[view] = self
-        self.destroyed.connect(lambda: _remove_reader(view))
+        self.destroyed.connect(lambda: _remove_reader(view, matches))
         if _event_monitor is None:
             _event_monitor = _send(
                 _class(b"NSEvent"), b"addLocalMonitorForEventsMatchingMask:handler:",
-                _ID, (_INTEGER, _ID), 1 << 1, ctypes.byref(_click_handler()),
+                _ID, (_INTEGER, _ID), (1 << 1) | (1 << _KEY_DOWN), ctypes.byref(_event_handler()),
             )
 
     def load(self, path: Path) -> str | None:
@@ -157,7 +187,30 @@ class PDFPreview(QWidget):
         return None
 
     def clear(self) -> None:
+        self.clear_find()
         _send(self._view, b"setDocument:", None, (_ID,), None)
+
+    def find_matches(self, query: str) -> int:
+        self.clear_find()
+        document = _send(self._view, b"document", _ID)
+        if not document or not query:
+            return 0
+        needle = _send(_class(b"NSString"), b"stringWithUTF8String:", _ID, (_STRING,), query.encode("utf-8"))
+        matches = _send(document, b"findString:withOptions:", _ID, (_ID, _INTEGER), needle, _CASE_INSENSITIVE)
+        _send(self._find_matches, b"setArray:", None, (_ID,), matches)
+        return _send(self._find_matches, b"count", _INTEGER)
+
+    def show_find_match(self, index: int) -> None:
+        match = _send(self._find_matches, b"objectAtIndex:", _ID, (_INTEGER,), index)
+        color = _send(_class(b"NSColor"), b"systemOrangeColor", _ID)
+        _send(match, b"setColor:", None, (_ID,), color)
+        highlighted = _send(_class(b"NSArray"), b"arrayWithObject:", _ID, (_ID,), match)
+        _send(self._view, b"setHighlightedSelections:", None, (_ID,), highlighted)
+        _send(self._view, b"goToSelection:", None, (_ID,), match)
+
+    def clear_find(self) -> None:
+        _send(self._view, b"setHighlightedSelections:", None, (_ID,), None)
+        _send(self._find_matches, b"removeAllObjects")
 
     def outline(self) -> Iterator[tuple[str, int, tuple[int, ...] | None]]:
         document = _send(self._view, b"document", _ID)

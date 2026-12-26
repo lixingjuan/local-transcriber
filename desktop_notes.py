@@ -8,14 +8,14 @@ from pathlib import Path
 
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
-from PySide6.QtCore import QPoint, QProcess, QRectF, QStandardPaths, Qt, QUrl, Signal
+from PySide6.QtCore import QPoint, QProcess, QRectF, QSize, QStandardPaths, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
-    QColor, QDesktopServices, QImage, QPainter, QPainterPath, QTextBlockFormat, QTextCursor, QTextFrame,
-    QTextCharFormat, QTextLength, QTextTable,
+    QColor, QDesktopServices, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut,
+    QTextBlockFormat, QTextCharFormat, QTextCursor, QTextFrame, QTextLength, QTextTable,
 )
 from PySide6.QtWidgets import (
     QApplication, QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton, QStackedWidget,
-    QTextBrowser, QTextEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QTextBrowser, QTextEdit, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from desktop_epub import EPUBBook, EPUBError, read_epub
@@ -151,6 +151,24 @@ def _quote_frames(parent: QTextFrame) -> Iterable[QTextFrame]:
         yield from _quote_frames(frame)
 
 
+def _find_icon(*strokes: tuple[tuple[int, int], ...]) -> QIcon:
+    pixmap = QPixmap(32, 32)
+    pixmap.setDevicePixelRatio(2)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(QPen(QColor("#454545"), 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                        Qt.PenJoinStyle.RoundJoin))
+    for points in strokes:
+        path = QPainterPath()
+        path.moveTo(*points[0])
+        for point in points[1:]:
+            path.lineTo(*point)
+        painter.drawPath(path)
+    painter.end()
+    return QIcon(pixmap)
+
+
 class NotesPreview(QTextBrowser):
     word_lookup_requested = Signal(str, QPoint)
     LOOKUP_WORD = re.compile(r"[A-Za-z]+(?:['\N{RIGHT SINGLE QUOTATION MARK}-][A-Za-z]+)*")
@@ -162,6 +180,8 @@ class NotesPreview(QTextBrowser):
         self._markdown_layout = False
         self._markdown_image_width = None
         self._lookup_enabled = True
+        self._favorite_selections: list[QTextEdit.ExtraSelection] = []
+        self._find_selection: QTextEdit.ExtraSelection | None = None
         self.setOpenLinks(False)
         self.anchorClicked.connect(self._open_anchor)
 
@@ -190,7 +210,8 @@ class NotesPreview(QTextBrowser):
         self._lookup_enabled = False
         self.setViewportMargins(0, 0, 0, 0)
         self.setPlainText(message)
-        self.setExtraSelections([])
+        self._favorite_selections = []
+        self.show_find_match(None)
 
     def set_epub(
         self, book: EPUBBook, translations: dict[str, str] | None = None, *, show_translations: bool = True,
@@ -209,10 +230,41 @@ class NotesPreview(QTextBrowser):
     def clear_epub(self) -> None:
         self._epub_resources.clear()
 
+    def find_matches(self, query: str) -> list[QTextCursor]:
+        document = self.document()
+        matches = []
+        match = document.find(query)
+        while not match.isNull():
+            matches.append(match)
+            match = document.find(query, match)
+        return matches
+
+    def show_find_match(self, match: QTextCursor | None, *, reveal: bool = True) -> None:
+        self._find_selection = None
+        if match is not None:
+            selection = QTextEdit.ExtraSelection()
+            selection.cursor = match
+            selection.format.setBackground(QColor("#ffb85c"))
+            selection.format.setForeground(QColor("#292929"))
+            self._find_selection = selection
+            if reveal:
+                cursor = QTextCursor(match)
+                cursor.clearSelection()
+                self.setTextCursor(cursor)
+                self.ensureCursorVisible()
+        self._update_text_highlights()
+
+    def _update_text_highlights(self) -> None:
+        selections = self._favorite_selections.copy()
+        if self._find_selection is not None:
+            selections.append(self._find_selection)
+        self.setExtraSelections(selections)
+
     def set_favorite_highlights(self, words: Iterable[str], *, reveal_word: str | None = None) -> None:
         terms = {" ".join(word.split()) for word in words if word.strip()}
         if not self._lookup_enabled or not terms:
-            self.setExtraSelections([])
+            self._favorite_selections = []
+            self._update_text_highlights()
             return
         pattern = re.compile(r"\w+")
         single_words = {term for term in terms if pattern.fullmatch(term)}
@@ -245,7 +297,8 @@ class NotesPreview(QTextBrowser):
                 selections.append(selection)
                 previous_end = match.end()
             block = block.next()
-        self.setExtraSelections(selections)
+        self._favorite_selections = selections
+        self._update_text_highlights()
         if reveal_word is None:
             return
         cursor = self.textCursor()
@@ -509,12 +562,19 @@ class NotesWorkspace(SidebarSplitter):
         self.toggle_translations.setObjectName("historyNewButton")
         self.toggle_translations.clicked.connect(self._toggle_translations)
         self.toggle_translations.setVisible(False)
+        self.find_button = QPushButton("查找")
+        self.find_button.setObjectName("historyNewButton")
+        self.find_button.setEnabled(False)
+        find_key = QKeySequence(QKeySequence.StandardKey.Find)
+        self.find_button.setToolTip(f"在当前文档中查找（{find_key.toString(QKeySequence.SequenceFormat.NativeText)}）")
+        self.find_button.clicked.connect(self._open_find)
         top = QHBoxLayout()
         top.addWidget(self.title, 1)
         top.addWidget(self.contents, alignment=Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
         top.addWidget(self.highlight_favorites, alignment=Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
         top.addWidget(self.translate_book, alignment=Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
         top.addWidget(self.toggle_translations, alignment=Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
+        top.addWidget(self.find_button, alignment=Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
         top.addWidget(self.open_file, alignment=Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
         detail_layout.addLayout(top)
         self.translation_status = QLabel()
@@ -528,6 +588,9 @@ class NotesWorkspace(SidebarSplitter):
         self._pdf_preview: PDFPreview | None = None
         self._readers = QStackedWidget()
         self._readers.addWidget(self.preview)
+        self.find_bar = self._create_find_bar()
+        detail_layout.addWidget(self.find_bar, alignment=Qt.AlignmentFlag.AlignRight)
+        QShortcut(find_key, self, self._open_find, context=Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self.contents_tree = QTreeWidget()
         self.contents_tree.setObjectName("notesContents")
         self.contents_tree.setAccessibleName("目录")
@@ -548,6 +611,132 @@ class NotesWorkspace(SidebarSplitter):
         self.setStretchFactor(1, 1)
         self.setSizes([250, 750])
         self._select(None)
+
+    def _create_find_bar(self) -> QWidget:
+        bar = QWidget()
+        bar.setObjectName("notesFindBar")
+        bar.setMaximumWidth(360)
+        bar.setStyleSheet("""
+            QWidget#notesFindBar { background: #fff; border: 1px solid #dedede; border-radius: 12px; }
+            QLineEdit { background: transparent; color: #202020; border: 1px solid transparent;
+                        placeholder-text-color: #626262; border-radius: 7px; padding: 4px 7px; font-size: 13px; }
+            QLineEdit:focus { border-color: #8f8f8f; }
+            QLabel { color: #626262; font-size: 12px; }
+            QToolButton { background: transparent; border: 1px solid transparent; border-radius: 7px; }
+            QToolButton:hover { background: #f0f0f0; }
+            QToolButton:focus { border-color: #8f8f8f; }
+        """)
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(5, 4, 5, 4)
+        layout.setSpacing(4)
+        self.find_input = QLineEdit(placeholderText="在文档中查找")
+        self.find_input.setAccessibleName("在当前文档中查找")
+        layout.addWidget(self.find_input, 1)
+        self.find_count = QLabel()
+        self.find_count.setMinimumWidth(52)
+        self.find_count.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.find_count)
+        self.find_previous = QToolButton(icon=_find_icon(((4, 10), (8, 6), (12, 10))),
+                                         accessibleName="上一处匹配", toolTip="上一处（Shift + Enter）")
+        self.find_next = QToolButton(icon=_find_icon(((4, 6), (8, 10), (12, 6))),
+                                     accessibleName="下一处匹配", toolTip="下一处（Enter）")
+        close = QToolButton(icon=_find_icon(((5, 5), (11, 11)), ((11, 5), (5, 11))),
+                            accessibleName="关闭查找", toolTip="关闭查找（Esc）")
+        for button in (self.find_previous, self.find_next, close):
+            button.setFixedSize(28, 28)
+            button.setIconSize(QSize(16, 16))
+            button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+            layout.addWidget(button)
+        self.find_previous.clicked.connect(lambda: self._step_find(-1))
+        self.find_next.clicked.connect(lambda: self._step_find(1))
+        close.clicked.connect(self._close_find)
+        self.find_input.returnPressed.connect(lambda: self._step_find(1))
+        for key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            QShortcut(QKeySequence(Qt.Modifier.SHIFT | key), self.find_input, lambda: self._step_find(-1),
+                      context=Qt.ShortcutContext.WidgetShortcut)
+        self._find_escape = QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self._close_find,
+                                      context=Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._find_escape.setEnabled(False)
+        self._find_timer = QTimer(bar, singleShot=True, interval=160)
+        self._find_timer.timeout.connect(self._run_find)
+        self.find_input.textChanged.connect(self._schedule_find)
+        self._find_matches: list[QTextCursor] = []
+        self._find_total = 0
+        self._find_index = 0
+        self._update_find_count()
+        bar.hide()
+        return bar
+
+    def _open_find(self) -> None:
+        if not self.find_button.isEnabled():
+            return
+        self.find_bar.show()
+        self._find_escape.setEnabled(True)
+        self.find_input.setFocus()
+        self.find_input.selectAll()
+
+    def _close_find(self) -> None:
+        if self.find_bar.isHidden():
+            return
+        self._reset_find()
+        self._readers.currentWidget().setFocus()
+
+    def _reset_find(self) -> None:
+        if self.find_bar.isHidden():
+            return
+        self.find_bar.hide()
+        self._find_escape.setEnabled(False)
+        self.find_input.clear()
+
+    def _schedule_find(self, query: str) -> None:
+        self._find_timer.stop()
+        self._find_matches = []
+        self._find_total = self._find_index = 0
+        if self._readers.currentWidget() is self.preview:
+            self.preview.show_find_match(None)
+        elif self._pdf_preview is not None:
+            self._pdf_preview.clear_find()
+        self.find_count.clear()
+        self.find_previous.setEnabled(False)
+        self.find_next.setEnabled(False)
+        if query.strip():
+            self._find_timer.start()
+
+    def _run_find(self, *, reveal: bool = True) -> None:
+        self._find_timer.stop()
+        query = self.find_input.text().strip()
+        if not query:
+            return
+        if self._readers.currentWidget() is self.preview:
+            self._find_matches = self.preview.find_matches(query)
+            self._find_total = len(self._find_matches)
+        elif self._pdf_preview is not None:
+            self._find_total = self._pdf_preview.find_matches(query)
+        self._find_index = min(self._find_index, max(0, self._find_total - 1))
+        self._show_find_match(reveal=reveal)
+
+    def _step_find(self, step: int) -> None:
+        if self._find_timer.isActive():
+            self._run_find()
+        elif self._find_total:
+            self._find_index = (self._find_index + step) % self._find_total
+            self._show_find_match()
+
+    def _show_find_match(self, *, reveal: bool = True) -> None:
+        if self._readers.currentWidget() is self.preview:
+            match = self._find_matches[self._find_index] if self._find_total else None
+            self.preview.show_find_match(match, reveal=reveal)
+        elif self._find_total and self._pdf_preview is not None:
+            self._pdf_preview.show_find_match(self._find_index)
+        self._update_find_count()
+
+    def _update_find_count(self) -> None:
+        self.find_previous.setEnabled(self._find_total > 1)
+        self.find_next.setEnabled(self._find_total > 1)
+        if self._find_total:
+            self.find_count.setText(f"{self._find_index + 1} / {self._find_total}")
+        else:
+            self.find_count.setText("无匹配" if self.find_input.text().strip() else "")
 
     def _request_pdf_word_lookup(self, word: str, position: QPoint) -> None:
         if self._readers.currentWidget() is self._pdf_preview and self.preview.LOOKUP_WORD.fullmatch(word):
@@ -691,6 +880,8 @@ class NotesWorkspace(SidebarSplitter):
         path = item.data(0, Qt.ItemDataRole.UserRole) if item else None
         if path is None and item is not None:
             return
+        self._reset_find()
+        self.find_button.setEnabled(False)
         if path != self._selected and self._translation_path is not None:
             self.mac_translation.cancel()
         self._selected = path
@@ -724,6 +915,7 @@ class NotesWorkspace(SidebarSplitter):
                 return
             rendered_content = _markdown_body(content)
             self._set_contents(self.preview.set_markdown(content, path))
+            self.find_button.setEnabled(True)
             self.highlight_favorites.setVisible(self.vocabulary is not None)
             self.refresh_favorite_highlights()
             first_line = rendered_content.lstrip().partition("\n")[0].strip()
@@ -743,6 +935,7 @@ class NotesWorkspace(SidebarSplitter):
             self._pdf_preview.word_lookup_requested.connect(
                 self._request_pdf_word_lookup, Qt.ConnectionType.QueuedConnection
             )
+            self._pdf_preview.find_requested.connect(self._open_find, Qt.ConnectionType.QueuedConnection)
             self._readers.addWidget(self._pdf_preview)
         error = self._pdf_preview.load(path)
         if error:
@@ -750,6 +943,7 @@ class NotesWorkspace(SidebarSplitter):
         else:
             self.preview.set_message("")
             self._readers.setCurrentWidget(self._pdf_preview)
+            self.find_button.setEnabled(True)
             self._set_contents(self._pdf_preview.outline())
 
     def _show_epub(self, path: Path) -> None:
@@ -769,6 +963,7 @@ class NotesWorkspace(SidebarSplitter):
             if key in valid_keys
         }
         self.preview.set_epub(book, self._book_translations)
+        self.find_button.setEnabled(True)
         self.highlight_favorites.setVisible(self.vocabulary is not None)
         self.refresh_favorite_highlights()
         self._set_contents((entry.title, entry.depth, entry.anchor) for entry in book.toc)
@@ -856,6 +1051,8 @@ class NotesWorkspace(SidebarSplitter):
         self.preview.set_epub(self._book, self._book_translations, show_translations=self._show_translations)
         self.refresh_favorite_highlights()
         bar.setValue(round(ratio * bar.maximum()))
+        if not self.find_bar.isHidden():
+            self._run_find(reveal=False)
 
     def _update_translation_controls(self) -> None:
         book = self._book
