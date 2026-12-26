@@ -12,8 +12,8 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QSettings, Qt, QVariantAnimation
-from PySide6.QtGui import QImage, QTextTable
+from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QSettings, Qt, QVariantAnimation
+from PySide6.QtGui import QImage, QTextTable, QWheelEvent
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
@@ -1816,6 +1816,85 @@ print(json.dumps({{"done": True}}), flush=True)
 
         self.assertEqual(fake_player.position, 3250)
         self.assertTrue(fake_player.played)
+
+    def test_transcript_clicks_stay_in_place_and_follow_pauses_when_scrolled(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            audio = root / "audio.wav"
+            with wave.open(str(audio), "wb") as stream:
+                stream.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+                stream.writeframes(bytes(50 * 8000 * 2))
+            settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
+            window = MainWindow(HistoryStore(root / "history.json"), settings=settings)
+            try:
+                window.resize(1000, 780)
+                window._show_transcript_result(str(audio), [
+                    {"start": row, "end": row + 1, "text": f"Sentence {row}."}
+                    for row in range(50)
+                ])
+                window.show()
+                self.app.processEvents()
+                view = window.transcript_list
+                scrollbar = view.verticalScrollBar()
+                viewport = view.viewport()
+                scrollbar.setValue(view.visualItemRect(view.item(8)).top())
+                initial_scroll = scrollbar.value()
+                self.assertGreater(initial_scroll, 0)
+                position = 0
+
+                def seek(value):
+                    nonlocal position
+                    position = value
+                    window._on_player_position_changed(value)
+
+                with (
+                    patch.object(window.media_player, "mediaStatus", return_value=QMediaPlayer.MediaStatus.LoadedMedia),
+                    patch.object(window.media_player, "isSeekable", return_value=True),
+                    patch.object(window.media_player, "position", side_effect=lambda: position),
+                    patch.object(window.media_player, "setPosition", side_effect=seek),
+                    patch.object(window.media_player, "play") as play,
+                ):
+                    for row in (9, 10, 11):
+                        rect = view.visualItemRect(view.item(row))
+                        self.assertTrue(viewport.rect().contains(rect))
+                        QTest.mouseClick(viewport, Qt.MouseButton.LeftButton, pos=rect.center())
+                        self.assertEqual(position, row * 1000)
+                        self.assertEqual(view.currentRow(), row)
+                        self.assertEqual(scrollbar.value(), initial_scroll)
+                    self.assertEqual(play.call_count, 3)
+
+                    last_visible = max(
+                        row for row in range(view.count())
+                        if viewport.rect().contains(view.visualItemRect(view.item(row)))
+                    )
+                    seek(last_visible * 1000)
+                    self.assertEqual(scrollbar.value(), initial_scroll)
+                    seek((last_visible + 1) * 1000)
+                    self.assertGreater(scrollbar.value(), initial_scroll)
+                    self.assertTrue(viewport.rect().contains(view.visualItemRect(view.currentItem())))
+
+                    point = viewport.rect().center()
+                    event = QWheelEvent(
+                        QPointF(point), QPointF(viewport.mapToGlobal(point)),
+                        QPoint(), QPoint(0, -360), Qt.MouseButton.NoButton,
+                        Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False,
+                    )
+                    QCoreApplication.sendEvent(viewport, event)
+                    manually_scrolled = scrollbar.value()
+                    self.assertGreater(manually_scrolled, initial_scroll)
+                    seek(1000)
+                    self.assertEqual(view.currentRow(), 1)
+                    self.assertEqual(scrollbar.value(), manually_scrolled)
+                    self.assertTrue(window.return_to_playback_button.isVisible())
+
+                    QTest.mouseClick(window.return_to_playback_button, Qt.MouseButton.LeftButton)
+                    self.assertEqual(position, 1000)
+                    self.assertTrue(viewport.rect().contains(view.visualItemRect(view.currentItem())))
+                    self.assertFalse(window.return_to_playback_button.isVisible())
+                    seek(40000)
+                    self.assertTrue(viewport.rect().contains(view.visualItemRect(view.currentItem())))
+            finally:
+                window.close()
 
     def test_cloud_marks_update_open_mac_preview(self):
         with tempfile.TemporaryDirectory() as directory:

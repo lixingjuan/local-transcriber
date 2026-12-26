@@ -86,6 +86,7 @@ class SubtitleDelegate(QStyledItemDelegate):
 class SelectableSubtitles(QListWidget):
     mark_requested = Signal(list)
     selection_finished = Signal()
+    manual_scroll = Signal()
 
     def __init__(self) -> None:
         super().__init__()
@@ -102,6 +103,39 @@ class SelectableSubtitles(QListWidget):
         self.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setMouseTracking(True)
+        self.verticalScrollBar().actionTriggered.connect(self._scrollbar_action)
+
+    def _scrollbar_action(self, _action: int) -> None:
+        scrollbar = self.verticalScrollBar()
+        if scrollbar.sliderPosition() != scrollbar.value():
+            self.manual_scroll.emit()
+
+    def set_playback_row(self, row: int) -> None:
+        auto_scroll = self.hasAutoScroll()
+        self.setAutoScroll(False)
+        try:
+            self.setCurrentRow(row)
+        finally:
+            self.setAutoScroll(auto_scroll)
+
+    def _playback_scroll_offset(self, row: int) -> int:
+        rect = self.visualItemRect(self.item(row))
+        height = self.viewport().height()
+        if rect.height() > height:
+            # Keep a long row still if it already fills the viewport.
+            return max(0, rect.top()) + min(0, rect.bottom() - height + 1)
+        if rect.top() < 0:
+            return rect.top()
+        return max(0, rect.bottom() - height + 1)
+
+    def reveal_playback_row(self, row: int) -> None:
+        offset = self._playback_scroll_offset(row)
+        if offset:
+            scrollbar = self.verticalScrollBar()
+            # Leave room for the adjacent text after crossing the viewport edge.
+            spare_height = self.viewport().height() - self.visualItemRect(self.item(row)).height()
+            padding = min(32, max(0, spare_height))
+            scrollbar.setValue(scrollbar.value() + offset + (padding if offset > 0 else -padding))
 
     @property
     def holding_selection(self) -> bool:
@@ -222,9 +256,12 @@ class SelectableSubtitles(QListWidget):
         else:
             item = self.itemAt(point)
             clicked = not self._dragged and item is not None and item is self.itemAt(self._press)
-            self.cancel_selection()
             if clicked:
+                self._press = self._anchor = None
                 self.itemClicked.emit(item)
+                self.selection_finished.emit()
+            else:
+                self.cancel_selection()
         event.accept()
 
     def mouseDoubleClickEvent(self, event) -> None:
@@ -235,7 +272,11 @@ class SelectableSubtitles(QListWidget):
             self.cancel_selection()
             event.accept()
             return
+        scrollbar = self.verticalScrollBar()
+        position = scrollbar.value()
         super().keyPressEvent(event)
+        if scrollbar.value() != position:
+            self.manual_scroll.emit()
 
     def hideEvent(self, event) -> None:
         self.cancel_selection()

@@ -1750,6 +1750,7 @@ class MainWindow(QMainWindow):
         self._transcript_starts: list[int] = []
         self._transcript_ends: list[int] = []
         self._active_transcript_row = -1
+        self._transcript_following = True
         self._player_duration = 0
         self._pending_seek_position: int | None = None
         self._play_after_pending_seek = False
@@ -2312,7 +2313,8 @@ class MainWindow(QMainWindow):
         )
         self.transcript_list.itemClicked.connect(self._on_transcript_item_clicked)
         self.transcript_list.mark_requested.connect(self._mark_selection)
-        self.transcript_list.selection_finished.connect(self._resume_transcript_follow)
+        self.transcript_list.selection_finished.connect(self._on_transcript_selection_finished)
+        self.transcript_list.manual_scroll.connect(self._pause_transcript_follow)
         self._transcript_marks: list[list[dict[str, object]]] = []
 
         self.marks_button = PointerButton("标记 (0)")
@@ -2375,6 +2377,14 @@ class MainWindow(QMainWindow):
         playback_settings_row = QHBoxLayout()
         playback_settings_row.setSpacing(8)
         playback_settings_row.addWidget(self.playing_title, 1)
+        self.return_to_playback_button = PointerButton("回到播放位置")
+        self.return_to_playback_button.setObjectName("softButton")
+        self.return_to_playback_button.clicked.connect(self._return_to_playback)
+        self.return_to_playback_button.hide()
+        playback_settings_row.addWidget(self.return_to_playback_button)
+        transcript_scrollbar = self.transcript_list.verticalScrollBar()
+        transcript_scrollbar.valueChanged.connect(self._update_return_to_playback)
+        transcript_scrollbar.rangeChanged.connect(self._update_return_to_playback)
         self.repeat_status_label = QLabel("正常播放")
         self.repeat_status_label.setObjectName("repeatStatus")
         self.repeat_status_label.hide()
@@ -3918,6 +3928,8 @@ class MainWindow(QMainWindow):
                 if not item.get("translation") and (text := cached.get(str(index))):
                     item["translation"] = text
         self._active_transcript_row = -1
+        self._transcript_following = True
+        self.return_to_playback_button.hide()
         self.transcript_list.clear()
         for item_data in transcript_items:
             start = float(item_data["start"])
@@ -4111,7 +4123,7 @@ class MainWindow(QMainWindow):
 
     def _on_mark_clicked(self, item: QListWidgetItem) -> None:
         time = self._transcript_marks[self.marks_list.row(item)][0]["time"]
-        self._load_preview_audio()
+        self._load_preview_audio(restore_position=False)
         row = self._segment_row_at_position(time)
         self._play_transcript_position(time, row)
         if row >= 0:
@@ -4132,14 +4144,37 @@ class MainWindow(QMainWindow):
             self._transcript_marks.remove(mark)
             self._save_transcript_marks()
 
-    def _resume_transcript_follow(self) -> None:
+    def _on_transcript_selection_finished(self) -> None:
         translations = self._deferred_preview_translations
         self._deferred_preview_translations = {}
         if translations:
             self._display_synced_translations(translations)
             self._update_translation_controls()
-        if self._playing_key is not None and self._playing_key == self._preview_key:
+        if (
+            self._playing_key is not None
+            and self._playing_key == self._preview_key
+            and self._pending_seek_position is None
+        ):
             self._highlight_transcript_row(self._segment_row_at_position(self.media_player.position()))
+
+    def _pause_transcript_follow(self) -> None:
+        self._transcript_following = False
+        self._update_return_to_playback()
+
+    def _update_return_to_playback(self) -> None:
+        view = self.transcript_list
+        current = view.item(self._active_transcript_row)
+        self.return_to_playback_button.setVisible(
+            not self._transcript_following
+            and current is not None
+            and not view.visualItemRect(current).intersects(view.viewport().rect())
+        )
+
+    def _return_to_playback(self) -> None:
+        self._transcript_following = True
+        self.return_to_playback_button.hide()
+        if self._active_transcript_row >= 0:
+            self.transcript_list.reveal_playback_row(self._active_transcript_row)
 
     @Slot()
     def _translate_preview(self) -> None:
@@ -4305,12 +4340,11 @@ class MainWindow(QMainWindow):
             position = 0
         self.settings.setValue(self._playback_position_setting(self._playing_key, self._playing_revision), position)
 
-    def _load_preview_audio(self) -> None:
+    def _load_preview_audio(self, *, restore_position: bool = True) -> None:
         if self._preview_media is None or self._playing_key == self._preview_key:
             return
         self._save_playback_position()
         self.media_player.stop()
-        self._playing_key = self._preview_key
         self._playing_revision = self._preview_revision
         self._set_playing_title(self.reader_title.fullText())
         self._transcript_items = self._preview_items
@@ -4323,15 +4357,19 @@ class MainWindow(QMainWindow):
         self._reset_repeat_progress()
         self._on_player_duration_changed(0)
         self.current_time_label.setText("00:00")
-        position = self.settings.value(
-            self._playback_position_setting(self._playing_key, self._playing_revision), 0, type=int,
-        )
         source = QUrl.fromLocalFile(self._preview_media)
         if self.media_player.source() == source:
-            self.media_player.setPosition(0)
+            if restore_position:
+                self.media_player.setPosition(0)
             self._on_player_duration_changed(self.media_player.duration())
         else:
             self.media_player.setSource(source)
+        self._playing_key = self._preview_key
+        if not restore_position:
+            return
+        position = self.settings.value(
+            self._playback_position_setting(self._playing_key, self._playing_revision), 0, type=int,
+        )
         if position > 0:
             self._pending_seek_position = position
             self._apply_pending_seek()
@@ -4356,10 +4394,11 @@ class MainWindow(QMainWindow):
         self._play_transcript_position(int(item.data(Qt.ItemDataRole.UserRole) or 0), row)
 
     def _play_transcript_position(self, position: int, row: int) -> None:
-        self._load_preview_audio()
+        self._load_preview_audio(restore_position=False)
         self._reset_repeat_progress(row)
         self._pending_seek_position = position
         self._play_after_pending_seek = True
+        self._highlight_transcript_row(row, follow=False)
         self._apply_pending_seek()
 
     @Slot()
@@ -4389,6 +4428,8 @@ class MainWindow(QMainWindow):
         if not self.player_slider.isSliderDown():
             self.player_slider.setValue(position)
         self.current_time_label.setText(self._format_player_time(position))
+        if self._pending_seek_position is not None:
+            return
         if self._handle_segment_repeat(position):
             return
         row = self._segment_row_at_position(position)
@@ -4397,20 +4438,14 @@ class MainWindow(QMainWindow):
         if self._playing_key == self._preview_key:
             self._highlight_transcript_row(row)
 
-    def _highlight_transcript_row(self, row: int) -> None:
+    def _highlight_transcript_row(self, row: int, *, follow: bool = True) -> None:
         if self.transcript_list.holding_selection or row == self._active_transcript_row:
             return
         self._active_transcript_row = row
-        if row < 0:
-            self.transcript_list.clearSelection()
-            self.transcript_list.setCurrentItem(None)
-            return
-        self.transcript_list.setCurrentRow(row)
-        current = self.transcript_list.item(row)
-        if current is not None:
-            self.transcript_list.scrollToItem(
-                current, QListWidget.ScrollHint.PositionAtCenter
-            )
+        self.transcript_list.set_playback_row(row)
+        if row >= 0 and follow and self._transcript_following:
+            self.transcript_list.reveal_playback_row(row)
+        self._update_return_to_playback()
 
     @Slot(int)
     def _on_player_duration_changed(self, duration: int) -> None:
