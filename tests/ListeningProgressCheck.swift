@@ -59,6 +59,15 @@ struct ListeningProgressCheck {
         library = ListeningProgressLibrary(defaults: defaults)
         precondition(library.entry(for: refreshed)?.completed == true)
         precondition(library.resumePosition(for: refreshed) == nil)
+        var replacement = refreshed
+        replacement.transcriptRevision = "new-version"
+        precondition(replacement.recordingKey == refreshed.recordingKey)
+        precondition(library.entry(for: replacement) == nil)
+        library.mergeCloudEntries([refreshed.storageKey: finished])
+        precondition(library.entry(for: replacement) == nil)
+        library.save(for: replacement, position: 5)
+        precondition(library.resumePosition(for: replacement) == 5)
+        precondition(library.entry(for: refreshed)?.completed == true)
         print("Listening progress checks passed, including cloud rewind, completion, and local-only records.")
     }
 }

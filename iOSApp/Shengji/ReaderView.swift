@@ -60,6 +60,7 @@ struct Transcript: Decodable {
 
         let duration_seconds: Double?
         let bbc_episode: BBCEpisode?
+        let transcript_revision: String?
     }
     let metadata: Metadata?
     let chapters: [Chapter]?
@@ -381,6 +382,11 @@ struct SentenceRepeatProgress {
                 await self?.synchronizeListeningProgress()
                 try Task.checkCancellation()
                 self?.cloudRecords = result.records
+                if let reader = self, let selected = reader.selectedRecord,
+                   let replacement = result.records.first(where: { $0.recordingKey == selected.recordingKey }),
+                   let revision = replacement.transcriptRevision, revision != selected.transcriptRevision {
+                    reader.selectRecording(replacement)
+                }
                 self?.cloudConnected = true
                 self?.refreshingCloudRecords = false
                 self?.finishedInitialCloudScan = true
@@ -478,7 +484,7 @@ struct SentenceRepeatProgress {
             let episode = transcript?.metadata?.bbc_episode
             let episodeTitle = episode?.title
             let title = episodeTitle.flatMap { $0.isEmpty ? nil : $0 } ?? folder.lastPathComponent
-            found.append(SavedRecord(id: UUID(uuidString: folder.lastPathComponent) ?? UUID(), title: title, jsonName: json.lastPathComponent, audioName: audio.lastPathComponent, addedAt: (try? folder.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date(), cloudFolder: relativeFolder, hasTranslation: hasTranslation, bbcEpisodeID: episode.map { $0.id ?? "" }, bbcProgrammeSlug: episode?.programme))
+            found.append(SavedRecord(id: UUID(uuidString: folder.lastPathComponent) ?? UUID(), title: title, jsonName: json.lastPathComponent, audioName: audio.lastPathComponent, addedAt: (try? folder.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date(), cloudFolder: relativeFolder, hasTranslation: hasTranslation, bbcEpisodeID: episode.map { $0.id ?? "" }, bbcProgrammeSlug: episode?.programme, transcriptRevision: transcript?.metadata?.transcript_revision))
         }
         return (found.sorted { $0.addedAt > $1.addedAt }, stale ? try root.bookmarkData() : nil, migrations)
     }
@@ -616,13 +622,23 @@ struct SentenceRepeatProgress {
         translationFingerprint = recording.translationFingerprint
         cachedTranslations = recording.cachedTranslations
         transcript = recording.transcript
-        openRecord = record
+        var current = record
+        if current.cloudFolder != nil {
+            current.transcriptRevision = recording.transcript.metadata?.transcript_revision
+            if current.transcriptRevision != record.transcriptRevision {
+                selectedRecord = current
+                if let index = cloudRecords.firstIndex(where: { $0.recordingKey == current.recordingKey }) {
+                    cloudRecords[index].transcriptRevision = current.transcriptRevision
+                }
+            }
+        }
+        openRecord = current
         if let key = markKey, let data = UserDefaults.standard.data(forKey: key) {
             marks = (try? TranscriptMarks.decode(data)) ?? TranscriptMarks()
         }
         Task { await synchronizeMarks() }
         nowPlayingArtwork = recordingArtwork(for: record)
-        if let position = listeningProgress.resumePosition(for: record), position < recording.player.duration {
+        if let position = listeningProgress.resumePosition(for: current), position < recording.player.duration {
             recording.player.currentTime = position
             currentSegment = segmentIndex(at: position, in: recording.transcript.segments)
         }

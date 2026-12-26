@@ -34,10 +34,11 @@ class TranslationCache:
     def __init__(self, directory: Path) -> None:
         self.directory = directory
 
-    def path_for(self, items: list[dict[str, object]]) -> Path:
+    def path_for(self, items: list[dict[str, object]], revision: object = None) -> Path:
         # Include the segment order, text and timing so revised transcripts get a fresh cache.
         parts = [(item["start"], item["end"], item["text"]) for item in items]
-        key = sha256(json.dumps(parts, ensure_ascii=False).encode("utf-8")).hexdigest()
+        content = (revision, parts) if isinstance(revision, str) and revision else parts
+        key = sha256(json.dumps(content, ensure_ascii=False).encode("utf-8")).hexdigest()
         return self.directory / f"{key}{TRANSLATION_SUFFIX}"
 
     @staticmethod
@@ -183,10 +184,13 @@ class CloudTranslationSync(QObject):
                     continue
                 try:
                     data = candidate.read_bytes()
-                    items, _ = parse_transcript(json.loads(data))
+                    payload = json.loads(data)
+                    items, _ = parse_transcript(payload)
+                    metadata = payload.get("metadata") if isinstance(payload, dict) else None
+                    revision = metadata.get("transcript_revision") if isinstance(metadata, dict) else None
                 except (OSError, ValueError):
                     continue
-                if cache.path_for(items) != cache_path:
+                if cache.path_for(items, revision) != cache_path:
                     continue
                 return folder, sha256(data).hexdigest(), len(items)
         return None

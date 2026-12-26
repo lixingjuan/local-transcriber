@@ -29,15 +29,21 @@ struct SavedRecord: Codable, Identifiable, Hashable {
     var hasTranslation: Bool? = nil
     var bbcEpisodeID: String? = nil
     var bbcProgrammeSlug: String? = nil
+    var transcriptRevision: String? = nil
 
     private var cloudFolderName: String? {
         cloudFolder?.split(separator: "/").last.map(String.init)
     }
 
-    var storageKey: String {
+    var recordingKey: String {
         guard let folder = cloudFolderName else { return id.uuidString }
         // Keep the same identity when refreshing iCloud or moving a legacy folder.
         return ["icloud", folder, jsonName, audioName].joined(separator: "\u{0}")
+    }
+
+    var storageKey: String {
+        guard cloudFolder != nil, let transcriptRevision, !transcriptRevision.isEmpty else { return recordingKey }
+        return recordingKey + "\u{0}" + transcriptRevision
     }
 
     func isSameRecording(as candidate: SavedRecord) -> Bool {

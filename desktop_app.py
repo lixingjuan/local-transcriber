@@ -20,9 +20,10 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from hashlib import sha256
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import TYPE_CHECKING, Callable
 from urllib.parse import parse_qs, urlparse
+from uuid import uuid4
 
 # Qt must choose the macOS system WebKit backend before any PySide module is
 # imported; otherwise Qt WebView may try the optional WebEngine backend.
@@ -611,6 +612,74 @@ def _prepare_bbc_audio(source: str, episode: Episode | None, cancelled: Callable
         raise BBCDownloadError(message) from exc
 
 
+@dataclass(frozen=True)
+class Retranscription:
+    record_id: str
+    result: Path
+    previous_result: Path
+    metadata: dict[str, object]
+    cloud_result: Path | None = None
+
+
+def replace_transcript_files(
+    task: Retranscription, generated: list[Path], media: Path, begin_install: Callable[[], None],
+) -> list[Path]:
+    """Install all exports after generation, with rollback on a write failure."""
+    result = task.result
+    destinations = {result.parent / path.name: path for path in generated}
+    changes: dict[Path, Path | None] = dict(destinations)
+    for suffix in (".dialogue.json", ".dialogue.txt", ".dialogue.md"):
+        stale = result.with_name(result.stem + suffix)
+        if stale not in changes and stale.is_file():
+            changes[stale] = None
+
+    with contextlib.ExitStack() as stack:
+        directories = {}
+        operations = []
+        cloud_result = task.cloud_result
+        for target in dict.fromkeys([*changes, *([cloud_result] if cloud_result else [])]):
+            if target.parent not in directories:
+                directories[target.parent] = Path(stack.enter_context(
+                    TemporaryDirectory(prefix=".retranscribe-", dir=target.parent)
+                ))
+            staging = directories[target.parent]
+            backup = None
+            if target.is_file():
+                backup = staging / ("previous-" + target.name)
+                shutil.copy2(target, backup)
+            source = changes.get(target)
+            pending = staging / ("new-" + target.name) if source or target == cloud_result else None
+            if target == cloud_result:
+                payload = json.loads(destinations[result].read_text(encoding="utf-8"))
+                old_payload = json.loads(target.read_text(encoding="utf-8"))
+                old_metadata = old_payload.get("metadata") or {}
+                payload["metadata"]["source"] = old_metadata.get("source") or media.name
+                pending.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            elif pending is not None:
+                shutil.copy2(source, pending)
+            operations.append((target, pending, backup))
+
+        begin_install()
+        installed = []
+        try:
+            # Publish the primary JSON last so readers see the new revision after its exports.
+            for target, pending, backup in sorted(operations, key=lambda item: item[0] == result):
+                if pending is None:
+                    target.unlink()
+                else:
+                    pending.replace(target)
+                installed.append((target, backup))
+        except OSError:
+            for target, backup in reversed(installed):
+                if backup is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    backup.replace(target)
+            raise
+
+    return list(destinations)
+
+
 class TranscriptionWorker(QObject):
     log = Signal(str)
     stage = Signal(str)
@@ -631,6 +700,7 @@ class TranscriptionWorker(QObject):
         bbc_episode: Episode | None = None,
         bbc_download: Future[PreparedBBCAudio] | None = None,
         model_loader: Callable[[str], WhisperModel] | None = None,
+        retranscription: Retranscription | None = None,
     ) -> None:
         super().__init__()
         self.source = source
@@ -643,7 +713,9 @@ class TranscriptionWorker(QObject):
         self.bbc_episode = bbc_episode
         self.bbc_download = bbc_download
         self.model_loader = model_loader
+        self.retranscription = retranscription
         self._cancel_event = threading.Event()
+        self._installing = False
 
     def request_cancel(self) -> None:
         self._cancel_event.set()
@@ -655,11 +727,16 @@ class TranscriptionWorker(QObject):
         if self.is_cancelled():
             raise RuntimeError("操作已取消。")
 
+    def _begin_retranscription_install(self) -> None:
+        self._ensure_active()
+        self._installing = True
+        self.stage.emit("正在替换旧稿…")
+
     @Slot()
     def run(self) -> None:
         writer = SignalWriter(self.log)
         try:
-            with contextlib.redirect_stdout(writer), contextlib.redirect_stderr(writer):
+            with contextlib.redirect_stdout(writer), contextlib.redirect_stderr(writer), contextlib.ExitStack() as staging:
                 self.stage.emit("正在准备素材…")
                 media_path = self._resolve_media()
                 self._ensure_active()
@@ -683,10 +760,18 @@ class TranscriptionWorker(QObject):
                     output_stem = "transcript"
                     result_dir = self.output_dir / self.bbc_episode.folder
                     metadata["bbc_episode"] = self.bbc_episode.metadata()
+                write_dir = result_dir
+                if task := self.retranscription:
+                    result_dir = task.result.parent
+                    output_stem = task.result.stem
+                    write_dir = Path(staging.enter_context(
+                        TemporaryDirectory(prefix=".retranscribe-", dir=result_dir)
+                    ))
+                    metadata = task.metadata | metadata | {"transcript_revision": uuid4().hex}
                 paths = write_outputs(
                     segments=segments,
                     metadata=metadata,
-                    output_dir=result_dir,
+                    output_dir=write_dir,
                     stem=output_stem,
                 )
                 if self.dialogue:
@@ -703,11 +788,13 @@ class TranscriptionWorker(QObject):
                         raise RuntimeError("无法把转写内容匹配到说话人。")
                     paths.extend(
                         write_dialogue_outputs(
-                            turns, result_dir, output_stem
+                            turns, write_dir, output_stem
                         )
                     )
                 writer.flush()
                 self._ensure_active()
+                if task is not None:
+                    paths = replace_transcript_files(task, paths, media_path, self._begin_retranscription_install)
                 transcript_items = [
                     {"start": item.start, "end": item.end, "text": item.text}
                     for item in segments
@@ -720,7 +807,7 @@ class TranscriptionWorker(QObject):
                 )
         except Exception as exc:  # Keep third-party model errors visible in the UI.
             writer.flush()
-            if self.is_cancelled():
+            if self.is_cancelled() and not self._installing:
                 self.cancelled.emit()
             else:
                 if not isinstance(exc, BBCDownloadError):
@@ -1294,6 +1381,7 @@ class InteractiveHistoryList(QListWidget):
 
 class HistoryLibrary(QWidget):
     open_requested = Signal(str)
+    retranscribe_requested = Signal(str)
     rename_requested = Signal(str)
     remove_requested = Signal(str)
     collapsed_groups_changed = Signal(list)
@@ -1554,11 +1642,14 @@ class HistoryLibrary(QWidget):
         if record_id is None:
             return
         menu = QMenu(self)
+        retranscribe = menu.addAction("重新转写…")
         rename = menu.addAction("修改标题…")
         menu.addSeparator()
         remove = menu.addAction("移除记录…")
         action = menu.exec(self.record_list.viewport().mapToGlobal(position))
-        if action == rename:
+        if action == retranscribe:
+            self.retranscribe_requested.emit(str(record_id))
+        elif action == rename:
             self.rename_requested.emit(str(record_id))
         elif action == remove:
             self.remove_requested.emit(str(record_id))
@@ -1619,12 +1710,15 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.thread: QThread | None = None
         self.worker: TranscriptionWorker | None = None
+        self._retranscription: Retranscription | None = None
         self.last_output_dir: Path | None = None
         self._reader_output_dir: Path | None = None
         self._preview_media: str | None = None
         self._preview_items: list[dict[str, object]] = []
         self._preview_key: str | None = None
         self._playing_key: str | None = None
+        self._playing_revision: str | None = None
+        self._preview_revision: str | None = None
         self._library_width = 265
         self._library_expanded = True
         self._library_animation: QPropertyAnimation | None = None
@@ -1751,6 +1845,7 @@ class MainWindow(QMainWindow):
             lambda groups: self.settings.setValue("historyCollapsedGroups", groups)
         )
         self.library.open_requested.connect(self._play_history_record)
+        self.library.retranscribe_requested.connect(self._prepare_retranscription)
         self.library.rename_requested.connect(self._rename_history_record)
         self.library.remove_requested.connect(self._remove_history_record)
         self.library_splitter.addWidget(self.library)
@@ -2016,12 +2111,12 @@ class MainWindow(QMainWindow):
         self.output_summary.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
         )
-        choose_output = PointerButton("更改…")
-        choose_output.setObjectName("linkButton")
-        choose_output.setFlat(True)
-        choose_output.clicked.connect(self.choose_output_dir)
+        self.choose_output = PointerButton("更改…")
+        self.choose_output.setObjectName("linkButton")
+        self.choose_output.setFlat(True)
+        self.choose_output.clicked.connect(self.choose_output_dir)
         output_row.addWidget(self.output_summary, 1)
-        output_row.addWidget(choose_output)
+        output_row.addWidget(self.choose_output)
         output_widget = QWidget()
         output_widget.setLayout(output_row)
         output_label = QLabel("保存位置")
@@ -2414,13 +2509,21 @@ class MainWindow(QMainWindow):
                 color: #155d9c; background: #e3f1fc;
             }
             QLabel#historyHeading { color: #202831; font-size: 17px; font-weight: 600; padding: 0 3px 3px; }
-            QPushButton#historyNewButton {
+            QPushButton#historyNewButton, QPushButton#notesHighlightFavorites {
                 color: #526273; background: transparent; border: none;
                 border-radius: 6px; padding: 4px 7px; font-size: 12px;
             }
-            QPushButton#historyNewButton:hover, QPushButton#historyNewButton:focus { background: #eaf0f5; }
-            QPushButton#historyNewButton:pressed { background: #dceaf5; }
+            QPushButton#historyNewButton:hover, QPushButton#historyNewButton:focus,
+            QPushButton#notesHighlightFavorites:hover, QPushButton#notesHighlightFavorites:focus {
+                background: #eaf0f5;
+            }
+            QPushButton#historyNewButton:pressed, QPushButton#notesHighlightFavorites:pressed { background: #dceaf5; }
             QPushButton#historyNewButton:disabled { color: #8a949e; background: transparent; }
+            QPushButton#notesHighlightFavorites:checked { color: #6b531e; background: #f9edc5; }
+            QPushButton#notesHighlightFavorites:checked:hover, QPushButton#notesHighlightFavorites:checked:focus {
+                background: #f5e5ae;
+            }
+            QPushButton#notesHighlightFavorites:checked:pressed { background: #efdaa0; }
             QPushButton#historyDisclosure {
                 text-align: left; color: #303030; background: transparent;
                 border: none; padding: 0;
@@ -2823,6 +2926,7 @@ class MainWindow(QMainWindow):
             return
         if navigate:
             self._clear_bbc_batch()
+        self._reset_retranscription()
         self._reset_task_feedback(keep_log=not navigate)
         self.source_edit.setText(source)
         self._selected_bbc_episode = bbc_episode
@@ -2939,6 +3043,7 @@ class MainWindow(QMainWindow):
         if self.thread is not None:
             return
         self._clear_bbc_batch()
+        self._reset_retranscription()
         self.source_edit.clear()
         self.drop_area.clear_source()
         self.start_button.setEnabled(False)
@@ -3117,6 +3222,67 @@ class MainWindow(QMainWindow):
             self._play_preview()
 
     @Slot(str)
+    def _prepare_retranscription(self, record_id: str) -> None:
+        if self.thread is not None or (record := self.history_store.get(record_id)) is None:
+            return
+        previous = relocated_cloud_record_file(Path(record.result_path)).resolve()
+        result = previous.with_name(self._result_title(previous) + ".json")
+        try:
+            payload = json.loads(result.read_text(encoding="utf-8")) if result.is_file() else None
+            metadata = payload.get("metadata") if isinstance(payload, dict) else None
+            metadata = metadata if isinstance(metadata, dict) else {}
+            media = self._resolve_record_media(metadata.get("source"), result, Path(record.media_path))
+            cloud_result = None
+            if payload is not None and result.parent.parent not in (CLOUD_ROOT, CLOUD_RECORDINGS_DIR):
+                items, _ = self._parse_transcript_payload(payload)
+                cache_path = self.translation_cache.path_for(items, metadata.get("transcript_revision"))
+                match = CloudTranslationSync.match_record(
+                    result, cache_path, self.translation_cache, CLOUD_ROOT, CLOUD_RECORDINGS_DIR,
+                    self._parse_transcript_payload,
+                )
+                if match:
+                    folder, fingerprint, _ = match
+                    cloud_result = next(
+                        path for name in dict.fromkeys(("transcript.json", result.name))
+                        if (path := folder / name).is_file() and sha256(path.read_bytes()).hexdigest() == fingerprint
+                    )
+                    if media is None:
+                        cloud_payload = json.loads(cloud_result.read_text(encoding="utf-8"))
+                        _, cloud_source = self._parse_transcript_payload(cloud_payload)
+                        media = self._resolve_record_media(cloud_source, cloud_result, None)
+            if media is None:
+                selected, _ = QFileDialog.getOpenFileName(
+                    self, "选择这条记录的源音视频", str(result.parent), MEDIA_FILTER,
+                )
+                if not selected:
+                    return
+                media = Path(selected).resolve()
+        except (OSError, ValueError, StopIteration) as exc:
+            QMessageBox.warning(self, "无法准备重新转写", str(exc) or "找不到对应的 iCloud 转写稿。")
+            return
+
+        self.set_source(str(media))
+        self._retranscription = Retranscription(record_id, result, previous, metadata, cloud_result)
+        self.workspace_source_name.setText(record.title)
+        self.execution_source_name.setText(record.title)
+        self.config_title.setText("准备重新转写")
+        self.config_intro.setText("转写成功后将覆盖旧稿，并重置这条记录的标记、译文和播放进度。")
+        self.output_name_edit.setReadOnly(True)
+        self.output_name_edit.setText(result.stem)
+        self.output_name_hint.setText("使用原转写稿的文件名和保存位置。")
+        self.choose_output.setEnabled(False)
+        self._update_output_summary(result.parent)
+        self.dialogue_check.setChecked(True)
+        self.start_button.setText("重新转写")
+
+    def _reset_retranscription(self) -> None:
+        if self._retranscription is None:
+            return
+        self._retranscription = None
+        self.choose_output.setEnabled(True)
+        self._update_output_summary(Path(self.output_edit.text()))
+
+    @Slot(str)
     def _rename_history_record(self, record_id: str) -> None:
         record = self.history_store.get(record_id)
         if record is None:
@@ -3166,6 +3332,9 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def _remove_history_record(self, record_id: str) -> None:
+        if self.thread and self._retranscription and record_id == self._retranscription.record_id:
+            self.statusBar().showMessage("请等待这条记录重新转写完成。", 5000)
+            return
         prompt = QMessageBox(self)
         prompt.setWindowTitle("移除转写记录？")
         prompt.setText("只会移除应用中的记录，不会删除音视频或转写结果文件。")
@@ -3295,7 +3464,7 @@ class MainWindow(QMainWindow):
     def _find_recorded_media(
         recorded_source: str | None, result_path: Path
     ) -> Path | None:
-        if not recorded_source or is_url(recorded_source):
+        if not isinstance(recorded_source, str) or not recorded_source or is_url(recorded_source):
             return None
         source_path = Path(recorded_source).expanduser()
         candidates = [result_path.parent / source_path.name, relocated_cloud_record_file(source_path)]
@@ -3305,6 +3474,21 @@ class MainWindow(QMainWindow):
             if candidate.is_file():
                 return candidate.resolve()
         return None
+
+    def _resolve_record_media(
+        self, recorded_source: str | None, result_path: Path, fallback_media: Path | None,
+    ) -> Path | None:
+        media_path = self._find_recorded_media(recorded_source, result_path)
+        if media_path is None and fallback_media is not None:
+            candidate = relocated_cloud_record_file(fallback_media)
+            if candidate.is_file():
+                media_path = candidate.resolve()
+        if media_path is None and result_path.parent.parent in (CLOUD_ROOT, CLOUD_RECORDINGS_DIR):
+            candidates = [file for file in result_path.parent.iterdir()
+                          if file.is_file() and file.suffix.lower() in MEDIA_EXTENSIONS]
+            if len(candidates) == 1:
+                media_path = candidates[0].resolve()
+        return media_path
 
     def _open_existing_result_path(
         self, result_path: Path, *, fallback_media: Path | None = None,
@@ -3329,16 +3513,7 @@ class MainWindow(QMainWindow):
                         if isinstance(metadata.get("source"), str):
                             recorded_source = metadata["source"]
 
-        media_path = self._find_recorded_media(recorded_source, result_path)
-        if media_path is None and fallback_media is not None:
-            candidate = relocated_cloud_record_file(fallback_media)
-            if candidate.is_file():
-                media_path = candidate
-        if media_path is None and result_path.parent.parent == CLOUD_RECORDINGS_DIR:
-            candidates = [file for file in result_path.parent.iterdir()
-                          if file.is_file() and file.suffix.lower() in MEDIA_EXTENSIONS]
-            if len(candidates) == 1:
-                media_path = candidates[0]
+        media_path = self._resolve_record_media(recorded_source, result_path, fallback_media)
         if media_path is None:
             selected_media, _ = QFileDialog.getOpenFileName(
                 self,
@@ -3384,6 +3559,8 @@ class MainWindow(QMainWindow):
     def _validate_output_name(self, text: str) -> bool:
         value = text.strip()
         error = ""
+        if self._retranscription is not None:
+            value = ""
         if value in {".", ".."}:
             error = "请输入有效的文件名。"
         elif any(char in value for char in "/\\:") or any(
@@ -3415,7 +3592,10 @@ class MainWindow(QMainWindow):
         self._set_details_visible(False)
         self.page_stack.setCurrentWidget(self.workspace_page)
         self.config_title.setText("准备重新转写")
-        self.config_intro.setText("调整设置后，可以使用当前素材重新转写。")
+        self.config_intro.setText(
+            "转写成功后将覆盖旧稿，并重置这条记录的标记、译文和播放进度。"
+            if self._retranscription else "调整设置后，可以使用当前素材重新转写。"
+        )
         self.status_label.setVisible(False)
         self.open_output_button.setVisible(False)
         self.back_to_settings_button.setVisible(False)
@@ -3458,6 +3638,10 @@ class MainWindow(QMainWindow):
             self._set_stage_state("preparing")
         elif "识别" in stage or "说话人" in stage:
             self._set_stage_state("transcribing")
+        elif "替换旧稿" in stage:
+            self.cancel_button.setEnabled(False)
+            self.cancel_button.setText("正在替换旧稿…")
+            self._set_stage_state("writing")
         elif "写入" in stage or "生成" in stage:
             self._set_stage_state("writing")
 
@@ -3482,7 +3666,8 @@ class MainWindow(QMainWindow):
             self.output_name_edit.setFocus()
             return
 
-        output_dir = Path(self.output_edit.text()).expanduser().resolve()
+        task = self._retranscription
+        output_dir = task.result.parent if task else Path(self.output_edit.text()).expanduser().resolve()
         try:
             output_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
@@ -3494,7 +3679,8 @@ class MainWindow(QMainWindow):
                 QMessageBox.critical(self, "无法创建目录", str(exc))
             return
 
-        self.settings.setValue("output_dir", str(output_dir))
+        if task is None:
+            self.settings.setValue("output_dir", str(output_dir))
         self._task_outcome = None
         self._update_execution_summary()
         if continuing_batch:
@@ -3550,6 +3736,7 @@ class MainWindow(QMainWindow):
             bbc_episode=episode,
             bbc_download=download,
             model_loader=batch.model_loader if batch else None,
+            retranscription=task,
         )
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
@@ -3708,21 +3895,23 @@ class MainWindow(QMainWindow):
             self.reader_title.setText(title)
         self._show_transcript_result(
             media, items, record_key=str(result), source_language="en" if metadata.get("bbc_episode") else None,
-            cloud_record=result,
+            cloud_record=result, revision=metadata.get("transcript_revision"),
         )
 
     def _show_transcript_result(
         self, media_path: str, transcript_items: list[dict[str, object]], *,
         record_key: str | None = None, source_language: str | None = None, cloud_record: Path | None = None,
+        revision: object = None,
     ) -> None:
         self.transcript_list.cancel_selection()
         self._preview_media = media_path
         self._preview_items = transcript_items
         self._preview_key = record_key or media_path
+        self._preview_revision = revision if isinstance(revision, str) and revision else None
         self._preview_source_language = source_language
         self._preview_cloud_record = cloud_record
         self._preview_inline_translations = {index for index, item in enumerate(transcript_items) if item.get("translation")}
-        self._preview_translation_path = self.translation_cache.path_for(transcript_items) if record_key else None
+        self._preview_translation_path = self.translation_cache.path_for(transcript_items, self._preview_revision) if record_key else None
         if self._preview_translation_path is not None:
             cached = self.translation_cache.read(self._preview_translation_path)
             for index, item in enumerate(transcript_items):
@@ -3746,7 +3935,10 @@ class MainWindow(QMainWindow):
                 self.log_edit.appendPlainText("本地标记格式异常，已备份。将尝试从 iCloud 恢复。")
         else:
             migrated_key = key + "-migrated"
-            legacy = [] if self.settings.contains(migrated_key) else self.settings.value(key, [], type=list)
+            legacy = (
+                [] if self._preview_revision or self.settings.contains(migrated_key)
+                else self.settings.value(key, [], type=list)
+            )
             migrated = [self._relative_parts(mark) for mark in legacy]
             self._mark_state = cloud_marks.reconcile(cloud_marks.merge(), list(filter(None, migrated)))
             if legacy:
@@ -4097,8 +4289,9 @@ class MainWindow(QMainWindow):
         self.header_title.setText(title)
 
     @staticmethod
-    def _playback_position_setting(record_key: str) -> str:
-        return f"playbackPositions/{sha256(record_key.encode()).hexdigest()}"
+    def _playback_position_setting(record_key: str, revision: str | None = None) -> str:
+        identity = f"{record_key}\0{revision}" if revision else record_key
+        return f"playbackPositions/{sha256(identity.encode()).hexdigest()}"
 
     def _save_playback_position(self) -> None:
         if self._playing_key is None:
@@ -4110,7 +4303,7 @@ class MainWindow(QMainWindow):
             position = self.media_player.position()
         if self._player_duration and position >= self._player_duration:
             position = 0
-        self.settings.setValue(self._playback_position_setting(self._playing_key), position)
+        self.settings.setValue(self._playback_position_setting(self._playing_key, self._playing_revision), position)
 
     def _load_preview_audio(self) -> None:
         if self._preview_media is None or self._playing_key == self._preview_key:
@@ -4118,6 +4311,7 @@ class MainWindow(QMainWindow):
         self._save_playback_position()
         self.media_player.stop()
         self._playing_key = self._preview_key
+        self._playing_revision = self._preview_revision
         self._set_playing_title(self.reader_title.fullText())
         self._transcript_items = self._preview_items
         self._transcript_starts = [round(float(item["start"]) * 1000) for item in self._transcript_items]
@@ -4129,7 +4323,9 @@ class MainWindow(QMainWindow):
         self._reset_repeat_progress()
         self._on_player_duration_changed(0)
         self.current_time_label.setText("00:00")
-        position = self.settings.value(self._playback_position_setting(self._playing_key), 0, type=int)
+        position = self.settings.value(
+            self._playback_position_setting(self._playing_key, self._playing_revision), 0, type=int,
+        )
         source = QUrl.fromLocalFile(self._preview_media)
         if self.media_player.source() == source:
             self.media_player.setPosition(0)
@@ -4294,6 +4490,9 @@ class MainWindow(QMainWindow):
             self.back_to_settings_button.hide()
             self.new_task_button.hide()
             self.open_output_button.hide()
+        if task := self._retranscription:
+            self._finish_retranscription(task, Path(media_path), transcript_items)
+            return
         if result_path is not None:
             metadata: dict[str, object] = {}
             try:
@@ -4333,6 +4532,34 @@ class MainWindow(QMainWindow):
             )
             if record is not None and record.title_is_custom:
                 self._update_record_title(result_path, record.title)
+
+    def _finish_retranscription(
+        self, task: Retranscription, media: Path, items: list[dict[str, object]],
+    ) -> None:
+        metadata = json.loads(task.result.read_text(encoding="utf-8"))["metadata"]
+        keys = {str(task.previous_result), str(task.result)}
+        if task.cloud_result:
+            keys.add(str(task.cloud_result))
+        if self._playing_key in keys:
+            self._playing_key = None
+            self.media_player.stop()
+        previous_revision = task.metadata.get("transcript_revision")
+        for key in keys:
+            self.settings.remove(self._playback_position_setting(key))
+            if isinstance(previous_revision, str) and previous_revision:
+                self.settings.remove(self._playback_position_setting(key, previous_revision))
+            mark_key = f"transcriptMarks/{sha256(key.encode()).hexdigest()}"
+            self.settings.remove(mark_key)
+            self.settings.remove(mark_key + "-v2")
+            self.settings.setValue(mark_key + "-migrated", True)
+        self._deferred_preview_translations.clear()
+        old_record = self.history_store.get(task.record_id)
+        title = old_record.title if old_record else None
+        self._register_history_record(
+            task.result, media, items, metadata, title=title, record_id=task.record_id,
+        )
+        self._show_record_preview(task.result, str(media), items, metadata, title=title)
+        self.execution_description.setText("已覆盖旧稿，并重置这条记录的听读状态。")
 
     def _sync_bbc_record_in_reader(self, result_path: Path, media_path: Path) -> None:
         viewing_result = self._preview_key == str(result_path)
@@ -4443,7 +4670,10 @@ class MainWindow(QMainWindow):
         self.remove_source_button.setEnabled(True)
         self.settings_box.setEnabled(True)
         self.start_button.setEnabled(bool(self.source_edit.text().strip()))
-        self.start_button.setText("加入听读" if episode_id(self.source_edit.text()) else "开始转写")
+        self.start_button.setText(
+            "重新转写" if self._retranscription else
+            ("加入听读" if episode_id(self.source_edit.text()) else "开始转写")
+        )
         self.start_button.setVisible(True)
         self.cancel_button.setVisible(False)
         self.cancel_button.setEnabled(True)

@@ -7,6 +7,7 @@ import wave
 from hashlib import sha256
 from pathlib import Path
 from threading import Event
+from time import sleep
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -31,14 +32,17 @@ from desktop_app import (
     INTERNAL_APP_NAME,
     LinkImportDialog,
     MainWindow,
+    Retranscription,
     TranscriptionWorker,
+    replace_transcript_files,
 )
 from desktop_notes import NotesPreview, NotesWorkspace, _quote_frames
 from desktop_tree import (
     SIDEBAR_HANDLE_WIDTH, SIDEBAR_LAYOUT_MARGINS, TREE_ANIMATION_MS, SidebarSplitter,
 )
 from history_store import HistoryStore
-from transcribe import TranscriptSegment
+from mac_translation import TranslationCache
+from transcribe import SpeakerSpan, TranscriptSegment, TranscriptWord
 
 
 class DesktopAppTests(unittest.TestCase):
@@ -197,6 +201,137 @@ class DesktopAppTests(unittest.TestCase):
                 self.assertTrue(window.bbc_resource_buttons["worksheet_url"].isVisibleTo(window))
                 self.assertTrue(window.bbc_resource_buttons["video_url"].isHidden())
                 self.assertEqual(len(window.history_store.list_records()), 1)
+
+    def test_retranscription_overwrites_record_and_resets_state_even_with_identical_segments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            folder = root / "BBC-6ME-260910"
+            folder.mkdir()
+            media = folder / "audio.wav"
+            with wave.open(str(media), "wb") as audio:
+                audio.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+                audio.writeframes(b"\0" * 16000)
+            episode = {"id": "260910", "title": "Episode"}
+            items = [{"start": 0.0, "end": 1.0, "text": "Hello"}]
+            result = folder / "transcript.json"
+            result.write_text(json.dumps({
+                "metadata": {"source": str(media), "bbc_episode": episode},
+                "segments": items,
+            }), encoding="utf-8")
+            cloud_root = root / "cloud"
+            cloud = cloud_root / "转写资料" / folder.name
+            cloud.mkdir(parents=True)
+            mobile = cloud / "transcript.json"
+            mobile.write_text(json.dumps({
+                "metadata": {"source": media.name, "bbc_episode": episode},
+                "segments": items,
+            }), encoding="utf-8")
+            cloud_audio = cloud / media.name
+            cloud_audio.write_bytes(media.read_bytes())
+            history = HistoryStore(root / "history.json")
+            record = history.upsert(title="Episode", result_path=result, media_path=media)
+            history.rename_title(record.id, "My episode")
+            settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
+            window = MainWindow(history, settings)
+            window.translation_cache = TranslationCache(root / "cache")
+            window.translation_cache.write(window.translation_cache.path_for(items), {"0": "旧译文"})
+            position_key = window._playback_position_setting(str(result))
+            settings.setValue(position_key, 400)
+            settings.setValue("transcriptMarks/" + sha256(str(result).encode()).hexdigest(), [{"old": True}])
+            with (
+                patch("desktop_app.CLOUD_ROOT", cloud_root),
+                patch("desktop_app.CLOUD_RECORDINGS_DIR", cloud.parent),
+                patch("desktop_app.download_episode_audio") as download,
+                patch("desktop_app.transcribe", return_value=(
+                    [TranscriptSegment(0.0, 1.0, "Hello")],
+                    [TranscriptWord(0.0, 1.0, "Hello")],
+                    {"source": str(cloud_audio), "model": "small"},
+                )) as transcribe,
+                patch("desktop_app.diarize", return_value=[SpeakerSpan(0.0, 1.0, "SPEAKER_00")]),
+            ):
+                window.library.retranscribe_requested.emit(record.id)
+                self.assertEqual(window.source_edit.text(), str(media))
+                media.unlink()
+                window.library.retranscribe_requested.emit(record.id)
+                self.assertEqual(window.source_edit.text(), str(cloud_audio))
+                self.assertTrue(window.dialogue_check.isChecked())
+                self.assertEqual(window.start_button.text(), "重新转写")
+                window.start_button.click()
+                for _ in range(200):
+                    if window.thread is None:
+                        break
+                    self.app.processEvents()
+                    sleep(0.01)
+                self.assertIsNone(window.thread, window.log_edit.toPlainText())
+                download.assert_not_called()
+                self.assertEqual(transcribe.call_args.kwargs["media_path"], cloud_audio)
+            self.assertTrue((folder / "transcript.dialogue.json").is_file())
+            records = history.list_records()
+            self.assertEqual([(entry.id, entry.title) for entry in records], [(record.id, "My episode")])
+            self.assertFalse(settings.contains(position_key))
+            self.assertEqual(window._transcript_marks, [])
+            self.assertNotIn("translation", window._preview_items[0])
+            metadata = json.loads(result.read_text(encoding="utf-8"))["metadata"]
+            cloud_metadata = json.loads(mobile.read_text(encoding="utf-8"))["metadata"]
+            self.assertEqual(metadata["bbc_episode"], episode)
+            self.assertEqual(cloud_metadata["transcript_revision"], metadata["transcript_revision"])
+            window.close()
+
+    def test_failed_speaker_detection_keeps_existing_transcript_and_exports(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            audio = folder / "audio.mp3"
+            audio.touch()
+            result = folder / "transcript.json"
+            result.write_text("original", encoding="utf-8")
+            export = folder / "transcript.txt"
+            export.write_text("original export", encoding="utf-8")
+            worker = TranscriptionWorker(
+                str(audio), "small", "en", folder, True, None,
+                retranscription=Retranscription("record", result, result, {}),
+            )
+            errors = []
+            worker.failed.connect(errors.append)
+            with (
+                patch("desktop_app.transcribe", return_value=(
+                    [TranscriptSegment(0.0, 1.0, "Hello")],
+                    [TranscriptWord(0.0, 1.0, "Hello")], {},
+                )),
+                patch("desktop_app.diarize", side_effect=RuntimeError("Speaker detection failed")),
+            ):
+                worker.run()
+            self.assertEqual(errors, ["Speaker detection failed"])
+            self.assertEqual(result.read_text(encoding="utf-8"), "original")
+            self.assertEqual(export.read_text(encoding="utf-8"), "original export")
+            self.assertEqual(set(folder.iterdir()), {audio, result, export})
+
+    def test_retranscription_rolls_back_exports_if_replacing_json_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            staging = folder / "generated"
+            staging.mkdir()
+            result = folder / "transcript.json"
+            export = folder / "transcript.txt"
+            dialogue = folder / "transcript.dialogue.txt"
+            for old in (result, export, dialogue):
+                old.write_text("old", encoding="utf-8")
+            generated = [staging / result.name, staging / export.name]
+            for path in generated:
+                path.write_text("new", encoding="utf-8")
+            replace = Path.replace
+
+            def fail_on_json(source, target):
+                if target == result:
+                    raise PermissionError("Cannot replace transcript")
+                return replace(source, target)
+
+            with patch.object(Path, "replace", fail_on_json):
+                with self.assertRaisesRegex(PermissionError, "Cannot replace transcript"):
+                    replace_transcript_files(
+                        Retranscription("record", result, result, {}), generated, folder / "audio.mp3", lambda: None,
+                    )
+            for old in (result, export, dialogue):
+                self.assertEqual(old.read_text(encoding="utf-8"), "old")
 
     def test_bbc_catalog_keeps_multiple_selections_and_counts_only_new_episodes(self):
         episodes = [Episode(identity, identity, "") for identity in ("261126", "261119", "261112")]
