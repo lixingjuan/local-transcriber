@@ -84,6 +84,15 @@ function send(action, value) {
   document.title = token + JSON.stringify([++sequence, action, value]);
 }
 
+document.addEventListener('keydown', event => {
+  if (event.defaultPrevented || !event.isTrusted || !event.metaKey ||
+      event.ctrlKey || event.altKey || event.shiftKey || event.key.toLowerCase() !== 'c') return;
+  if (!window.getSelection()?.toString()) return;
+  // The embedded WebView receives Command-C without a native menu action.
+  // Run WebKit's copy command while the key gesture is still active.
+  if (document.execCommand('copy')) event.preventDefault();
+});
+
 document.addEventListener('click', event => {
   const button = event.target.closest('button[data-action]');
   if (button) send(button.dataset.action, button.dataset.value || '');
