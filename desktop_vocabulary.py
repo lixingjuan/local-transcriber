@@ -762,6 +762,7 @@ class WordDetailDialog(QDialog):
 class VocabularyWorkspace(SidebarSplitter):
     play_requested = Signal()
     lookup_mode_changed = Signal()
+    favorite_changed = Signal(str, bool)
     BATCH_SIZE = 300
     MAX_LOADED_WORDS = BATCH_SIZE * 3
     FILTER_DEBOUNCE_MS = 180
@@ -1436,6 +1437,7 @@ class VocabularyWorkspace(SidebarSplitter):
             self.textbooks.setItemText(index, f"生词本（{self.store.favorite_count():,} 词）")
         if self.textbooks.currentData() == FAVORITES_SOURCE:
             self._reset_words(autoplay=False)
+        self.favorite_changed.emit(word, favorite)
 
     def _selected_chapter(self):
         item = self.chapter_tree.currentItem()

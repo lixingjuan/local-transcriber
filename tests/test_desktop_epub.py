@@ -8,13 +8,17 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QEvent, QPoint, Qt
+from PySide6.QtCore import QEvent, QPoint, QSettings, Qt
+from PySide6.QtGui import QTextDocument
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from desktop_epub import EPUBError, read_epub
 from desktop_notes import NotesPreview, NotesWorkspace, _render_markdown
+from desktop_vocabulary import VocabularyWorkspace, WordDetailDialog
 from mac_translation import TranslationCache
+from vocabulary_context import VocabularyContext
+from vocabulary_store import VocabularyStore
 
 
 PNG = base64.b64decode(
@@ -48,7 +52,8 @@ def write_epub(path: Path) -> None:
             <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
               <body><nav epub:type="toc"><ol>
                 <li><a href="text/one.xhtml#opening">Opening</a></li>
-                <li><a href="text/two.xhtml">Ending</a></li>
+                <li><a href="text/two.xhtml">Second chapter</a></li>
+                <li><a href="text/two.xhtml#closing">Ending</a></li>
               </ol></nav></body>
             </html>
         """,
@@ -60,7 +65,7 @@ def write_epub(path: Path) -> None:
         """,
         "OPS/text/two.xhtml": """
             <html xmlns="http://www.w3.org/1999/xhtml"><body>
-              <h1>Chapter Two</h1><p>The end.</p>
+              <div id="second-chapter"><h1 id="second-title">Chapter Two</h1><p id="closing">The end.</p></div>
             </body></html>
         """,
         "OPS/images/cover.png": PNG,
@@ -84,7 +89,7 @@ class DesktopEPUBTests(unittest.TestCase):
 
             self.assertEqual(book.title, "Continuous Reader")
             self.assertEqual(book.language, "en")
-            self.assertEqual([entry.title for entry in book.toc], ["Opening", "Ending"])
+            self.assertEqual([entry.title for entry in book.toc], ["Opening", "Second chapter", "Ending"])
             self.assertEqual(book.toc[0].anchor, "chapter-0--opening")
             self.assertLess(book.html.index("Chapter One"), book.html.index("Chapter Two"))
             self.assertIn("Hello <em>reader</em>.", book.html)
@@ -97,6 +102,101 @@ class DesktopEPUBTests(unittest.TestCase):
             translated = book.render({"1": "你好，读者。"})
             self.assertIn("你好，读者。", translated)
             self.assertNotIn("shengji-translation", translated)
+
+    def test_favorite_highlights_follow_reader_lookup_and_keep_scroll_position(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "a.md").write_text(
+                "😀 Reader, reader, R**EA**DER, readers, eReader, Turn the page.\n\n" + "Read on.\n\n" * 80,
+                encoding="utf-8",
+            )
+            write_epub(root / "b.epub")
+            settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
+            context = VocabularyContext(VocabularyStore(root / "vocabulary.sqlite3"), settings)
+            context.store.set_favorite("turn the page", True)
+            workspace = NotesWorkspace(root, vocabulary=context)
+            study = VocabularyWorkspace(context)
+            lookup = WordDetailDialog(context, study)
+            self.addCleanup(workspace.close)
+            self.addCleanup(study.close)
+            self.addCleanup(lookup.close)
+            study.register_detail(lookup.detail)
+            study.favorite_changed.connect(workspace.refresh_favorite_highlights)
+            workspace.word_lookup_requested.connect(lambda word, _point: lookup.open_word(word, None, None, None))
+            workspace.resize(960, 520)
+            workspace.show()
+            workspace.refresh()
+            workspace.list.setCurrentRow(0)
+            self.app.processEvents()
+            scroll = workspace.preview.verticalScrollBar()
+            self.assertTrue(workspace.highlight_favorites.isVisible())
+            self.assertTrue(workspace.highlight_favorites.isChecked())
+            self.assertEqual(workspace.highlight_favorites.text(), "高亮生词 · 开")
+            self.assertEqual([item.cursor.selectedText() for item in workspace.preview.extraSelections()],
+                             ["Turn the page"])
+
+            cursor = workspace.preview.document().find("Reader", options=QTextDocument.FindFlag.FindCaseSensitively)
+            cursor.setPosition(cursor.selectionStart() + 1)
+            QTest.mouseDClick(workspace.preview.viewport(), Qt.MouseButton.LeftButton,
+                             pos=workspace.preview.cursorRect(cursor).center())
+            self.assertEqual(lookup.detail.current_word, "Reader")
+            self.assertEqual(workspace.preview.textCursor().selectedText(), "Reader")
+            scroll.setValue(scroll.maximum() // 2)
+            position = scroll.value()
+            self.assertGreater(position, 0)
+            lookup.detail.favorite_button.click()
+
+            self.assertFalse(workspace.preview.textCursor().hasSelection())
+            self.assertEqual([item.cursor.selectedText() for item in workspace.preview.extraSelections()],
+                             ["Reader", "reader", "READER", "Turn the page"])
+            self.assertEqual(scroll.value(), position)
+            workspace.highlight_favorites.click()
+            self.assertEqual(workspace.preview.extraSelections(), [])
+            self.assertEqual(workspace.highlight_favorites.text(), "高亮生词 · 关")
+            self.assertEqual(scroll.value(), position)
+            self.assertFalse(settings.value(NotesWorkspace.HIGHLIGHT_FAVORITES_SETTING, type=bool))
+            workspace.highlight_favorites.click()
+            self.assertEqual(len(workspace.preview.extraSelections()), 4)
+            self.assertEqual(workspace.highlight_favorites.text(), "高亮生词 · 开")
+            self.assertEqual(scroll.value(), position)
+
+            lookup.detail.favorite_button.click()
+
+            self.assertEqual([item.cursor.selectedText() for item in workspace.preview.extraSelections()],
+                             ["Turn the page"])
+            self.assertEqual(scroll.value(), position)
+            workspace.resize(960, 240)
+            workspace.list.setCurrentRow(1)
+            self.app.processEvents()
+            cursor = workspace.preview.document().find("reader")
+            cursor.setPosition(cursor.selectionStart() + 1)
+            QTest.mouseDClick(workspace.preview.viewport(), Qt.MouseButton.LeftButton,
+                             pos=workspace.preview.cursorRect(cursor).center())
+            self.assertEqual(lookup.detail.current_word, "reader")
+            self.assertEqual(workspace.preview.textCursor().selectedText(), "reader")
+            scroll.setValue(scroll.maximum() // 2)
+            epub_position = scroll.value()
+            self.assertGreater(epub_position, 0)
+            lookup.detail.favorite_button.click()
+            self.assertFalse(workspace.preview.textCursor().hasSelection())
+            self.assertEqual([item.cursor.selectedText() for item in workspace.preview.extraSelections()], ["reader"])
+            self.assertEqual(scroll.value(), epub_position)
+            workspace._toggle_translations()
+            self.assertEqual([item.cursor.selectedText() for item in workspace.preview.extraSelections()], ["reader"])
+            epub_position = scroll.value()
+            lookup.detail.favorite_button.click()
+            self.assertEqual(workspace.preview.extraSelections(), [])
+            self.assertEqual(scroll.value(), epub_position)
+
+            with patch.object(context.store, "favorite_words_by_recency",
+                              wraps=context.store.favorite_words_by_recency) as read_favorites:
+                lookup.detail.favorite_button.click()
+                self.assertEqual([item.cursor.selectedText() for item in workspace.preview.extraSelections()],
+                                 ["reader"])
+                lookup.detail.favorite_button.click()
+                self.assertEqual(workspace.preview.extraSelections(), [])
+                self.assertEqual(read_favorites.call_count, 2)
+            self.assertEqual(scroll.value(), epub_position)
 
     def test_double_clicking_an_english_word_requests_lookup(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -220,6 +320,8 @@ Text with `inline code`.
             self.addCleanup(self.app.sendPostedEvents, None, QEvent.Type.DeferredDelete)
             self.addCleanup(workspace.close)
 
+            workspace.resize(900, 240)
+            workspace.show()
             workspace.refresh()
             workspace.list.setCurrentRow(0)
             self.app.processEvents()
@@ -230,9 +332,16 @@ Text with `inline code`.
             tree = workspace.contents_tree
             self.assertEqual(
                 [tree.topLevelItem(row).text(0) for row in range(tree.topLevelItemCount())],
-                ["Opening", "Ending"],
+                ["Opening", "Second chapter", "Ending"],
             )
             self.assertFalse(workspace.contents.isHidden())
+            scroll = workspace.preview.verticalScrollBar()
+            for row in (1, 2):
+                with self.subTest(target=tree.topLevelItem(row).text(0)):
+                    scroll.setValue(0)
+                    target = tree.topLevelItem(row)
+                    QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=tree.visualItemRect(target).center())
+                    self.assertGreater(scroll.value(), 0)
             requests = []
             workspace.word_lookup_requested.connect(lambda word, point: requests.append((word, point)))
             workspace.preview.word_lookup_requested.emit("reader", QPoint(10, 20))

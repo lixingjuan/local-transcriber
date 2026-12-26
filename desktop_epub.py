@@ -195,7 +195,7 @@ def read_epub(path: Path) -> EPUBBook:
                 rendered = html.escape(body.text) + rendered
             if heading == "":
                 rendered = f"<h2>{html.escape(chapter_title)}</h2>" + rendered
-            chapter_html.append(f'<a name="chapter-{index}"></a><section>{rendered}</section>')
+            chapter_html.append(f'<div class="epub-chapter" id="chapter-{index}">{rendered}</div>')
 
         if not chapter_html:
             raise EPUBError("这本 EPUB 没有可显示的流式正文。")
@@ -204,7 +204,7 @@ def read_epub(path: Path) -> EPUBBook:
             toc = tuple(fallback_toc)
         stylesheet = """
             body { color: #25272a; font-size: 15px; line-height: 1.65; margin: 20px 34px 60px; }
-            section { margin: 0 auto 44px; max-width: 760px; }
+            .epub-chapter { margin: 0 auto 44px; max-width: 760px; }
             h1, h2, h3 { margin-top: 1.4em; margin-bottom: .65em; }
             p { margin: .7em 0; }
             .translation { color: #64707a; margin: -.25em 0 .95em; }
@@ -259,7 +259,7 @@ def _render_element(
         return content + html.escape(element.tail or "")
     attributes: list[str] = []
     if identifier := element.attrib.get("id"):
-        attributes.append(f'name="chapter-{chapter}--{html.escape(identifier, quote=True)}"')
+        attributes.append(f'id="chapter-{chapter}--{html.escape(identifier, quote=True)}"')
     if tag == "a" and (href := element.attrib.get("href")):
         resolved = _archive_path(href, document_path)
         if resolved and resolved[0] in chapter_index:

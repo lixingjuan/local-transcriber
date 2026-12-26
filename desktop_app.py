@@ -2554,11 +2554,12 @@ class MainWindow(QMainWindow):
         self._workspace_stack.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         self._compact_vocabulary = False
         self._wide_workspace_width = self.width()
-        self._notes_workspace = (
-            NotesWorkspace(CLOUD_ROOT / "英语笔记") if QApplication.platformName() == "cocoa" else None
-        )
         self.vocabulary_context = VocabularyContext(
             VocabularyStore(self.history_store.path.parent / "vocabulary.sqlite3"), self.settings,
+        )
+        self._notes_workspace = (
+            NotesWorkspace(CLOUD_ROOT / "英语笔记", vocabulary=self.vocabulary_context)
+            if QApplication.platformName() == "cocoa" else None
         )
         self.vocabulary_workspace = VocabularyWorkspace(self.vocabulary_context)
         self.vocabulary_workspace.play_requested.connect(self.media_player.pause)
@@ -2569,6 +2570,7 @@ class MainWindow(QMainWindow):
         self.reader_word_dialog: WordDetailDialog | None = None
         if self._notes_workspace is not None:
             self._notes_workspace.word_lookup_requested.connect(self._open_reader_word)
+            self.vocabulary_workspace.favorite_changed.connect(self._notes_workspace.refresh_favorite_highlights)
         self._workspace_buttons = QButtonGroup(self)
         rail = self._workspace_rail = QWidget()
         rail.setObjectName("workspaceRail")

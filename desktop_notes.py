@@ -1,6 +1,7 @@
 """Read the shared Shengji notes library from the desktop app."""
 
 import re
+import sqlite3
 import sys
 from collections.abc import Iterable
 from pathlib import Path
@@ -10,17 +11,19 @@ from markdown_it.token import Token
 from PySide6.QtCore import QPoint, QProcess, QRectF, QStandardPaths, Qt, QUrl, Signal
 from PySide6.QtGui import (
     QColor, QDesktopServices, QImage, QPainter, QPainterPath, QTextBlockFormat, QTextCursor, QTextFrame,
-    QTextLength, QTextTable,
+    QTextCharFormat, QTextLength, QTextTable,
 )
 from PySide6.QtWidgets import (
-    QApplication, QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton, QStackedWidget, QTextBrowser,
-    QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QApplication, QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton, QStackedWidget,
+    QTextBrowser, QTextEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from desktop_epub import EPUBBook, EPUBError, read_epub
 from desktop_pdf import PDFPreview
 from desktop_tree import SIDEBAR_LAYOUT_MARGINS, SIDEBAR_LAYOUT_SPACING, SidebarSplitter, SidebarTree
 from mac_translation import MacTranslation, TranslationCache, supported as mac_translation_supported
+from transcript_marks import utf16_length
+from vocabulary_context import VocabularyContext
 
 
 MARKDOWN_READER_WIDTH = 1000
@@ -187,6 +190,7 @@ class NotesPreview(QTextBrowser):
         self._lookup_enabled = False
         self.setViewportMargins(0, 0, 0, 0)
         self.setPlainText(message)
+        self.setExtraSelections([])
 
     def set_epub(
         self, book: EPUBBook, translations: dict[str, str] | None = None, *, show_translations: bool = True,
@@ -204,6 +208,60 @@ class NotesPreview(QTextBrowser):
 
     def clear_epub(self) -> None:
         self._epub_resources.clear()
+
+    def set_favorite_highlights(self, words: Iterable[str], *, reveal_word: str | None = None) -> None:
+        terms = {" ".join(word.split()) for word in words if word.strip()}
+        if not self._lookup_enabled or not terms:
+            self.setExtraSelections([])
+            return
+        pattern = re.compile(r"\w+")
+        single_words = {term for term in terms if pattern.fullmatch(term)}
+        word_keys = {term.casefold() for term in single_words}
+        other_terms = sorted(terms - single_words, key=lambda term: (-len(term), term))
+        if other_terms:
+            alternatives = [r"\s+".join(re.escape(part) for part in term.split()) for term in other_terms]
+            pattern = re.compile(r"(?<!\w)(?:(?P<term>" + "|".join(alternatives) + r")|\w+)(?!\w)", re.IGNORECASE)
+        highlight = QTextCharFormat()
+        highlight.setBackground(QColor("#f9e6a2"))
+        selections = []
+        document = self.document()
+        block = document.begin()
+        while block.isValid():
+            text = block.text()
+            position = block.position()
+            previous_end = 0
+            for match in pattern.finditer(text):
+                if match.lastgroup is None and match.group().casefold() not in word_keys:
+                    continue
+                # QTextCursor positions count UTF-16 code units.
+                position += utf16_length(text[previous_end:match.start()])
+                cursor = QTextCursor(document)
+                cursor.setPosition(position)
+                position += utf16_length(match.group())
+                cursor.setPosition(position, QTextCursor.MoveMode.KeepAnchor)
+                selection = QTextEdit.ExtraSelection()
+                selection.cursor = cursor
+                selection.format = highlight
+                selections.append(selection)
+                previous_end = match.end()
+            block = block.next()
+        self.setExtraSelections(selections)
+        if reveal_word is None:
+            return
+        cursor = self.textCursor()
+        if cursor.selectedText().strip().casefold() != reveal_word.casefold():
+            return
+        if not any(cursor.selectionStart() <= selection.cursor.selectionStart()
+                   and selection.cursor.selectionEnd() <= cursor.selectionEnd() for selection in selections):
+            return
+        # The lookup selection is painted above the vocabulary highlight.
+        horizontal = self.horizontalScrollBar()
+        vertical = self.verticalScrollBar()
+        x, y = horizontal.value(), vertical.value()
+        cursor.clearSelection()
+        self.setTextCursor(cursor)
+        horizontal.setValue(x)
+        vertical.setValue(y)
 
     def resizeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         super().resizeEvent(event)
@@ -361,10 +419,12 @@ class NotesWorkspace(SidebarSplitter):
     word_lookup_requested = Signal(str, QPoint)
     FORMATS = {".md", ".markdown", ".pdf", ".epub"}
     DIRECTORY_ROLE = Qt.ItemDataRole.UserRole + 1
+    HIGHLIGHT_FAVORITES_SETTING = "notes/highlightFavorites"
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, vocabulary: VocabularyContext | None = None) -> None:
         super().__init__(Qt.Orientation.Horizontal)
         self.root = root.resolve()
+        self.vocabulary = vocabulary
         self._paths: list[Path] | None = None
         self._selected: Path | None = None
         data_root = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation))
@@ -430,6 +490,17 @@ class NotesWorkspace(SidebarSplitter):
         self.contents.setChecked(True)
         self.contents.toggled.connect(self._toggle_contents)
         self.contents.setVisible(False)
+        self.highlight_favorites = QPushButton()
+        self.highlight_favorites.setObjectName("notesHighlightFavorites")
+        self.highlight_favorites.setCheckable(True)
+        self.highlight_favorites.setAccessibleName("高亮生词")
+        settings = vocabulary.settings if vocabulary is not None else None
+        self.highlight_favorites.setChecked(
+            settings.value(self.HIGHLIGHT_FAVORITES_SETTING, True, type=bool) if settings is not None else True
+        )
+        self._update_favorite_highlight_button(self.highlight_favorites.isChecked())
+        self.highlight_favorites.toggled.connect(self._toggle_favorite_highlights)
+        self.highlight_favorites.hide()
         self.translate_book = QPushButton("翻译本书")
         self.translate_book.setObjectName("historyNewButton")
         self.translate_book.clicked.connect(self._translate_book)
@@ -441,6 +512,7 @@ class NotesWorkspace(SidebarSplitter):
         top = QHBoxLayout()
         top.addWidget(self.title, 1)
         top.addWidget(self.contents, alignment=Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
+        top.addWidget(self.highlight_favorites, alignment=Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
         top.addWidget(self.translate_book, alignment=Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
         top.addWidget(self.toggle_translations, alignment=Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
         top.addWidget(self.open_file, alignment=Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
@@ -480,6 +552,26 @@ class NotesWorkspace(SidebarSplitter):
     def _request_pdf_word_lookup(self, word: str, position: QPoint) -> None:
         if self._readers.currentWidget() is self._pdf_preview and self.preview.LOOKUP_WORD.fullmatch(word):
             self.word_lookup_requested.emit(word, position)
+
+    def _toggle_favorite_highlights(self, enabled: bool) -> None:
+        self._update_favorite_highlight_button(enabled)
+        if self.vocabulary is not None and self.vocabulary.settings is not None:
+            self.vocabulary.settings.setValue(self.HIGHLIGHT_FAVORITES_SETTING, enabled)
+        self.refresh_favorite_highlights()
+
+    def _update_favorite_highlight_button(self, enabled: bool) -> None:
+        self.highlight_favorites.setText("高亮生词 · 开" if enabled else "高亮生词 · 关")
+        self.highlight_favorites.setToolTip("关闭正文生词高亮" if enabled else "在正文中高亮生词本里的词")
+
+    def refresh_favorite_highlights(self, word: str | None = None, favorite: bool = False) -> None:
+        words = []
+        if (self.vocabulary is not None and not self.highlight_favorites.isHidden()
+                and self.highlight_favorites.isChecked()):
+            try:
+                words = self.vocabulary.store.favorite_words_by_recency()
+            except (OSError, sqlite3.Error):
+                pass
+        self.preview.set_favorite_highlights(words, reveal_word=word if favorite else None)
 
     def _set_contents(self, entries: Iterable[ContentsEntry]) -> None:
         self.contents_tree.clear()
@@ -603,6 +695,7 @@ class NotesWorkspace(SidebarSplitter):
             self.mac_translation.cancel()
         self._selected = path
         self.open_file.setVisible(path is not None)
+        self.highlight_favorites.hide()
         self._set_contents(())
         self._book = None
         self._book_translation_path = None
@@ -631,6 +724,8 @@ class NotesWorkspace(SidebarSplitter):
                 return
             rendered_content = _markdown_body(content)
             self._set_contents(self.preview.set_markdown(content, path))
+            self.highlight_favorites.setVisible(self.vocabulary is not None)
+            self.refresh_favorite_highlights()
             first_line = rendered_content.lstrip().partition("\n")[0].strip()
             if first_line.removeprefix("# ") == path.stem and first_line.startswith("# "):
                 self.title.hide()
@@ -674,6 +769,8 @@ class NotesWorkspace(SidebarSplitter):
             if key in valid_keys
         }
         self.preview.set_epub(book, self._book_translations)
+        self.highlight_favorites.setVisible(self.vocabulary is not None)
+        self.refresh_favorite_highlights()
         self._set_contents((entry.title, entry.depth, entry.anchor) for entry in book.toc)
         self._update_translation_controls()
 
@@ -757,6 +854,7 @@ class NotesWorkspace(SidebarSplitter):
         bar = self.preview.verticalScrollBar()
         ratio = bar.value() / bar.maximum() if bar.maximum() else 0
         self.preview.set_epub(self._book, self._book_translations, show_translations=self._show_translations)
+        self.refresh_favorite_highlights()
         bar.setValue(round(ratio * bar.maximum()))
 
     def _update_translation_controls(self) -> None:
