@@ -12,6 +12,7 @@ from dictionary_article import (
     ARTICLE_EXPANSION, OFFSCREEN, NativeWebViewHost, QWebView, QWebViewSettings,
     parse_article,
 )
+from dictionary_library import exchange_items
 
 STYLE = """
 body {
@@ -24,8 +25,9 @@ main { padding: 0 30px 18px; min-width: 0; }
 main, .definition { display: flow-root; }
 .definition { padding: 8px 16px 12px; }
 .definition + .definition { border-top: 1px solid #e3e3e6; }
-.definition h2 { margin: 0 0 8px; font-size: 11px; color: #6f7078; }
 .definition p { margin: 0 0 5px; }
+.definition .word-forms { font-size: 12px; color: #5f6068; }
+.definition .word-forms + p:not(.word-forms) { margin-top: 8px; }
 .definition .english { font-size: 13px; color: #4b4c53; }
 .chip, .pos {
   display: inline-block; background: #ececef; color: #55565d; border-radius: 6px;
@@ -47,8 +49,6 @@ details.section > summary { cursor: pointer; font-size: 17px; font-weight: 600; 
   background: transparent; cursor: pointer;
 }
 .graph button:hover, .graph button:focus-visible { background: #43526919; }
-.source { margin: 12px 0 0; padding: 0; border: 0; background: none;
-  color: #666871; font: inherit; font-size: 11px; cursor: pointer; }
 """
 
 INTERACTION = r"""
@@ -116,43 +116,65 @@ window.updateWordGraph = (page, markup) => {
 
 META_KEYS = {
     "词性分布": "词性", "柯林斯": "柯林斯", "标签": "标签",
-    "BNC 词频": "BNC", "当代词频": "当代", "词形": "词形变化",
+    "BNC 词频": "BNC", "当代词频": "当代",
 }
 FORM_KEYS = {
-    "i": "现在分词", "3": "第三人称", "p": "过去式", "d": "过去分词",
+    "i": "现在分词", "3": "第三人称单数", "p": "过去式", "d": "过去分词",
     "r": "比较级", "t": "最高级", "s": "复数",
 }
+FORM_ALIASES = {"b": "r", "z": "t", "f": "s"}
+
+
+def _format_exchange(value):
+    items = list(exchange_items(value))
+    lemmas = dict.fromkeys(form for code, form in items if code == "0")
+    kinds = dict.fromkeys(
+        FORM_KEYS.get(FORM_ALIASES.get(character, character), character)
+        for code, form in items if code == "1"
+        for character in form
+    )
+    forms = [f"原形 {lemma}" for lemma in lemmas]
+    if kinds:
+        forms.append(f"当前词形 {'、'.join(kinds)}")
+    for code, form in items:
+        if code in {"0", "1"}:
+            continue
+        kind = FORM_ALIASES.get(code, code)
+        label = FORM_KEYS.get(kind, kind)
+        forms.append(f"{label} {form}" if label else form)
+    return "  ·  ".join(dict.fromkeys(forms))
 
 
 def definition_html(entries):
     result = []
-    for source, meaning in entries:
-        chip = f' <span class="chip">{escape(source)}</span>' if source else ""
-        result.append(f'<section class="definition"><h2>释义{chip}</h2>')
+    for _, meaning in entries:
+        result.append('<section class="definition">')
+        forms = []
+        paragraphs = []
         metadata = []
         blocks = re.split(r"\n\s*\n", meaning.strip())
         for index, block in enumerate(blocks):
             for line in filter(None, map(str.strip, block.splitlines())):
                 key, _, value = line.partition("：")
+                if key in {"词形", "原形词形"}:
+                    if formatted := _format_exchange(value):
+                        forms.append(f'<p class="word-forms">{escape(formatted)}</p>')
+                    continue
                 if key in META_KEYS or line == "牛津核心词":
                     metadata.append((key, value))
                     continue
                 match = re.match(r"^([a-z]+(?:\.[a-z]+)*\.)\s*(.+)$", line, re.IGNORECASE)
                 if match:
                     pos, translation = map(escape, match.groups())
-                    result.append(f'<p><span class="pos">{pos}</span>{translation}</p>')
+                    paragraphs.append(f'<p><span class="pos">{pos}</span>{translation}</p>')
                 else:
                     style = ' class="english"' if index else ""
-                    result.append(f'<p{style}>{escape(line)}</p>')
+                    paragraphs.append(f'<p{style}>{escape(line)}</p>')
+        result.extend(forms)
+        result.extend(paragraphs)
         if metadata:
             result.append('<div class="metadata">')
             for key, value in metadata:
-                if key == "词形":
-                    forms = []
-                    for item in value.split("/"):
-                        code, separator, form = item.partition(":")
-                        forms.append(f"{FORM_KEYS.get(code, code)}  {form}" if separator else item)
-                    value = "  ·  ".join(forms)
                 if key in {"标签", "柯林斯", "牛津核心词"}:
                     if key == "标签":
                         label = " · ".join(tag.upper() for tag in value.split())
@@ -188,9 +210,6 @@ def detail_document(entries, sections, token):
             f'<details class="section" data-section="{escape(key)}" data-open="{str(expanded).lower()}"'
             f'{open_attribute}><summary>{escape(title)}</summary>{content}</details>'
         )
-    if entries or sections:
-        markup.append('<button class="source" data-action="source">ECDICT</button>')
-
     return f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">

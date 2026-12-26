@@ -300,33 +300,30 @@ class WordDetail(QWidget):
             button.clicked.connect(lambda checked=False, a=accent: self._play_accent(a))
             self.accent_buttons[accent] = button
             accents.addWidget(button)
-        right.addLayout(accents)
         self.phonetic = QLabel()
+        self.phonetic.setObjectName("vocabSecondary")
         self.phonetic.setTextFormat(Qt.TextFormat.PlainText)
         self.phonetic.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.phonetic.setWordWrap(True)
-        right.addWidget(self.phonetic)
+        accents.addWidget(self.phonetic)
+        right.addLayout(accents)
         self.meaning = QLabel(self)
         self.meaning.setTextFormat(Qt.TextFormat.PlainText)
         self.meaning.setAccessibleName("单词释义")
         self.meaning.hide()
-        self.playback_row = QWidget()
-        playback = QHBoxLayout(self.playback_row)
-        playback.setContentsMargins(0, 0, 0, 0)
-        self.recordings = QComboBox()
-        self.recordings.setAccessibleName("真人录音")
-        self.recordings.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.recordings.setMinimumContentsLength(12)
-        playback.addWidget(self.recordings, 1)
-        self.play_button = QPushButton("播放发音")
-        self.play_button.clicked.connect(self._play)
+        self.recordings = []
+        self.selected_recording = None
+        self.more_pronunciations = QPushButton("更多发音")
+        self.more_pronunciations.setObjectName("vocabSmallAction")
+        self.pronunciation_menu = QMenu(self.more_pronunciations)
+        self.more_pronunciations.setMenu(self.pronunciation_menu)
+        self.more_pronunciations.hide()
         self.credit = QPushButton("录音来源")
         self.credit.setObjectName("vocabSmallAction")
         self.credit.clicked.connect(self._open_credit)
         accents.addStretch()
+        accents.addWidget(self.more_pronunciations)
         accents.addWidget(self.credit)
-        playback.addWidget(self.play_button)
-        right.addWidget(self.playback_row)
         self.status = QLabel()
         self.status.setObjectName("vocabStatus")
         self.status.setTextFormat(Qt.TextFormat.PlainText)
@@ -486,8 +483,6 @@ class WordDetail(QWidget):
                     self.collapsed_sections.discard(key)
                 else:
                     self.collapsed_sections.add(key)
-        elif action == "source":
-            QDesktopServices.openUrl(QUrl("https://github.com/skywind3000/ECDICT"))
 
     def show_request(self, request: WordDetailRequest):
         self.current_request = request
@@ -495,6 +490,9 @@ class WordDetail(QWidget):
         source = request.source
         self.stop_playback()
         self.recordings.clear()
+        self.selected_recording = None
+        self.pronunciation_menu.clear()
+        self.more_pronunciations.hide()
         self.current_word = word
         self.definition_entries = []
         self.graph_resize_timer.stop()
@@ -514,13 +512,8 @@ class WordDetail(QWidget):
         self.phonetic.clear()
         self.meaning.clear()
         self._set_status("从左侧选择单词" if source is not None else "输入单词开始查询")
-        self.play_button.setEnabled(False)
-        self.play_button.hide()
-        self.playback_row.hide()
         self.credit.setEnabled(False)
         self.credit.hide()
-        self.recordings.setEnabled(False)
-        self.recordings.hide()
         if not word:
             self._render_body()
             return
@@ -552,36 +545,44 @@ class WordDetail(QWidget):
             self._set_status(f"无法读取词条：{error}")
             self._render_body()
             return
-        self.phonetic.setText("   ".join(dict.fromkeys(ipa for ipa, _ in entries if ipa)))
+        phonetics = dict.fromkeys(
+            ipa if "/" in ipa or ipa.startswith("[") else f"/{ipa}/"
+            for phonetic, _ in entries
+            if (ipa := phonetic.strip())
+        )
+        self.phonetic.setText("   ".join(phonetics))
         self.meaning.setText("\n\n".join(dict.fromkeys(meaning for _, meaning in entries)))
         self.definition_entries = display_entries
         self._render_body()
         recording_ipas = {}
         for recording, ipa in wiktionary:
             recording_ipas.setdefault(recording[2], ipa)
-        recordings = [recording for recording, _ in wiktionary] + recordings
-        for url, filename, accent, note in recordings:
-            self.recordings.addItem(" · ".join(filter(None, (accent, note))), (url, filename))
-            self.recordings.setItemData(self.recordings.count() - 1, accent, Qt.ItemDataRole.UserRole + 1)
-            self.accent_indices.setdefault(accent, self.recordings.count() - 1)
+        self.recordings = [recording for recording, _ in wiktionary] + recordings
+        for index, (_, _, accent, note) in enumerate(self.recordings):
+            if accent in self.accent_buttons and accent not in self.accent_indices:
+                self.accent_indices[accent] = index
+            else:
+                action = self.pronunciation_menu.addAction(" · ".join(filter(None, (accent, note))))
+                action.triggered.connect(lambda checked=False, index=index: self._play_extra_recording(index))
+        accent_ipas = {
+            accent: recording_ipas.get(accent) or regional.get(accent, "")
+            for accent in self.accent_buttons
+        }
         for accent, button in self.accent_buttons.items():
-            ipa = recording_ipas.get(accent) or regional.get(accent, "")
+            ipa = accent_ipas[accent]
             source = "真人发音" if accent in self.accent_indices else "系统发音"
             button.setText(f"{accent}  {ipa}" if ipa else accent)
             index = self.accent_indices.get(accent)
-            note = recordings[index][3] if index is not None else ""
+            note = self.recordings[index][3] if index is not None else ""
             button.setToolTip("\n".join(filter(None, (f"播放{accent}（{source}）", note))))
             button.setAccessibleName(f"播放{accent}（{source}）")
             button.show()
-        self.phonetic.setVisible(not regional and bool(self.phonetic.text()))
-        extra = any(r[2] not in self.accent_buttons for r in recordings) or len(recordings) > len(self.accent_indices)
-        self.recordings.setVisible(extra)
-        self.play_button.setVisible(extra)
-        self.playback_row.setVisible(extra)
-        self.play_button.setEnabled(bool(recordings))
-        self.credit.setEnabled(bool(recordings))
-        self.credit.setVisible(bool(recordings))
-        self.recordings.setEnabled(bool(recordings))
+        self.phonetic.setVisible(bool(self.phonetic.text()) and not all(accent_ipas.values()))
+        self.more_pronunciations.setVisible(not self.pronunciation_menu.isEmpty())
+        if self.recordings:
+            self.selected_recording = 0
+            self.credit.setEnabled(True)
+            self.credit.show()
         if self.context.primary_library is not None and not entries:
             self._set_status(f"{self.context.primary_library.title}暂未收录「{word}」")
         else:
@@ -616,23 +617,21 @@ class WordDetail(QWidget):
             if index is None:
                 self._speak(accent)
             else:
-                self.recordings.setCurrentIndex(index)
-                self._start_recording(accent)
+                self._start_recording(index, accent)
 
     def _play_accent(self, accent):
         self.stop_playback()
         self.pending_accents = [accent]
         self._next_accent()
 
-    def _play(self):
+    def _play_extra_recording(self, index):
         self.stop_playback()
-        self._start_recording(None)
+        self._start_recording(index)
 
-    def _start_recording(self, accent):
-        recording = self.recordings.currentData()
-        if not recording:
-            return
-        display_accent = accent or self.recordings.currentData(Qt.ItemDataRole.UserRole + 1)
+    def _start_recording(self, index, accent=None):
+        self.selected_recording = index
+        url, _, recording_accent, _ = self.recordings[index]
+        display_accent = accent or recording_accent
         player = QMediaPlayer(self)
         self.player = player
         player.setAudioOutput(self.output)
@@ -667,7 +666,7 @@ class WordDetail(QWidget):
         player.mediaStatusChanged.connect(lambda status: finish() if status == QMediaPlayer.MediaStatus.EndOfMedia else None)
         player.errorOccurred.connect(lambda error, message: finish(True))
         self.play_requested.emit()
-        player.setSource(QUrl(recording[0]))
+        player.setSource(QUrl(url))
         if self.player is player:
             player.play()
 
@@ -706,9 +705,9 @@ class WordDetail(QWidget):
             process.kill()
 
     def _open_credit(self):
-        recording = self.recordings.currentData()
-        if recording:
-            QDesktopServices.openUrl(QUrl(pronunciation_credit(recording[1], recording[0])))
+        if self.selected_recording is not None:
+            url, filename, _, _ = self.recordings[self.selected_recording]
+            QDesktopServices.openUrl(QUrl(pronunciation_credit(filename, url)))
 
 
 class WordDetailDialog(QDialog):

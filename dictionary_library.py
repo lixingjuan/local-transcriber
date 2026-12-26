@@ -40,6 +40,15 @@ class DictionaryLibraryEntry:
     audio: str
 
 
+def exchange_items(exchange: str):
+    for item in exchange.split("/"):
+        code, separator, form = item.partition(":")
+        if not separator:
+            code, form = "", item
+        if form.strip():
+            yield code.strip(), form.strip()
+
+
 def _create_schema(db: sqlite3.Connection) -> None:
     db.executescript("""
         CREATE TABLE metadata (
