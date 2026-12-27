@@ -311,6 +311,37 @@ class VocabularyPaginationTests(unittest.TestCase):
         self.assertEqual(workspace.detail.current_word, "structure")
         workspace.detail._next_accent.assert_not_called()
 
+    def test_lemma_opens_separate_dialog_from_study_and_dictionary(self):
+        self.store.set_favorite("went", True)
+        workspace = VocabularyWorkspace(self.context)
+        lookup = DictionaryLookupWorkspace(self.context)
+        self.addCleanup(workspace.close)
+        self.addCleanup(lookup.close)
+        workspace.register_detail(lookup.detail)
+
+        with patch.object(WordDetail, "play_pronunciations", autospec=True) as play:
+            workspace._refresh_textbooks(FAVORITES_SOURCE)
+            lookup.ensure_loaded()
+            lookup.results.setCurrentRow(0)
+            play.reset_mock()
+
+            for detail, words in ((workspace.detail, workspace.words), (lookup.detail, lookup.results)):
+                with self.subTest(detail=detail):
+                    selected = words.currentItem()
+                    self.assertEqual(detail.current_word, "went")
+                    detail.body._receive_action(detail.body.token + '[1,"lemma","go"]')
+
+                    dialog = workspace.word_dialog
+                    self.addCleanup(dialog.close)
+                    self.assertTrue(dialog.isVisible())
+                    self.assertEqual(dialog.detail.current_word, "go")
+                    play.assert_called_once_with(dialog.detail)
+                    play.reset_mock()
+                    self.assertTrue(dialog.detail.back_button.isHidden())
+                    self.assertEqual(detail.current_word, "went")
+                    self.assertIs(words.currentItem(), selected)
+                    dialog.close()
+
     def test_extension_display_preferences_apply_to_both_views_and_persist(self):
         root = Path(self.temporary_directory.name)
         directory = root / "vocabulary.sqlite3.dictionaries"

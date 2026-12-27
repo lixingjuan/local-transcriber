@@ -217,20 +217,26 @@ class DictionaryLookupWorkspaceTests(unittest.TestCase):
 
         self.workspace.detail.show_request(WordDetailRequest(word="learnt"))
 
-        markup = definition_html(self.workspace.detail.definition_entries)
+        markup = definition_html(self.workspace.detail.definition_entries, word="learnt")
         self.assertIn("当前词形 过去分词、过去式", markup)
         self.assertIn("过去式 learnt", markup)
-        self.assertIn('<p class="word-forms">原形 learn', markup)
+        self.assertIn('data-value="learn" aria-label="查询原形 learn">learn</button>', markup)
+        self.assertEqual(markup.count('data-action="lemma"'), 1)
         self.assertIn("第三人称单数 learns", markup)
         self.assertIn("现在分词 learning", markup)
         self.assertEqual(markup.count("当前词形"), 1)
         self.assertNotIn("词形变化", markup)
         self.assertLess(markup.index("现在分词 learning"), markup.index("<p>释义</p>"))
 
+        self.workspace.detail.show_request(WordDetailRequest(word="learn"))
+        markup = definition_html(self.workspace.detail.definition_entries, word="learn")
+        self.assertNotIn('data-action="lemma"', markup)
+
         self.workspace.detail.show_request(WordDetailRequest(word="fresco"))
 
-        markup = definition_html(self.workspace.detail.definition_entries)
+        markup = definition_html(self.workspace.detail.definition_entries, word="fresco")
         self.assertIn("复数 frescos", markup)
+        self.assertNotIn('data-action="lemma"', markup)
         self.assertEqual(markup.count("复数 frescoes"), 1)
         self.assertLess(markup.index("复数 frescoes"), markup.index("<p>释义</p>"))
 

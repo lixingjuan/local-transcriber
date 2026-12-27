@@ -119,14 +119,33 @@ class DesktopAppTests(unittest.TestCase):
             window = MainWindow(settings=settings)
             self.addCleanup(window.close)
 
-            window._open_reader_word("reader", QPoint(100, 100))
-            dialog = window.reader_word_dialog
-            self.assertIsNotNone(dialog)
-            self.assertEqual(dialog.detail.current_word, "reader")
+            with patch("desktop_vocabulary.WordDetail.play_pronunciations", autospec=True) as play:
+                window._open_reader_word("went", QPoint(100, 100))
+                dialog = window.reader_word_dialog
+                self.assertIsNotNone(dialog)
+                self.assertEqual(dialog.detail.current_word, "went")
+                play.assert_called_once_with(dialog.detail)
+                play.reset_mock()
 
-            window._open_reader_word("book", QPoint(120, 120))
-            self.assertIs(window.reader_word_dialog, dialog)
-            self.assertEqual(dialog.detail.current_word, "book")
+                position = dialog.pos()
+                detail = dialog.detail
+                detail.body._receive_action(detail.body.token + '[1,"lemma","go"]')
+                self.assertIs(window.reader_word_dialog, dialog)
+                self.assertIsNone(window.vocabulary_workspace.word_dialog)
+                self.assertEqual(dialog.pos(), position)
+                self.assertEqual(detail.current_word, "go")
+                play.assert_called_once_with(detail)
+                play.reset_mock()
+                self.assertFalse(detail.back_button.isHidden())
+                detail.back_button.click()
+                self.assertEqual(detail.current_word, "went")
+                self.assertTrue(detail.back_button.isHidden())
+                play.assert_not_called()
+
+                window._open_reader_word("book", QPoint(120, 120))
+                self.assertIs(window.reader_word_dialog, dialog)
+                self.assertEqual(dialog.detail.current_word, "book")
+                play.assert_called_once_with(dialog.detail)
 
     def test_restores_maximized_window_state(self):
         with tempfile.TemporaryDirectory() as directory:

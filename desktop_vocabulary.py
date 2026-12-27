@@ -1,6 +1,7 @@
 """Desktop vocabulary browser and pronunciation player."""
 
 from base64 import b64encode
+from dataclasses import replace
 from html import escape
 from pathlib import Path
 import csv
@@ -242,6 +243,7 @@ class ExtensionDisplayDialog(QDialog):
 class WordDetail(QWidget):
     play_requested = Signal()
     favorite_changed = Signal(str, bool)
+    lemma_requested = Signal(str)
 
     def __init__(self, context: VocabularyContext):
         super().__init__()
@@ -307,6 +309,10 @@ class WordDetail(QWidget):
         self.phonetic.setWordWrap(True)
         accents.addWidget(self.phonetic)
         right.addLayout(accents)
+        self.back_button = QPushButton("‹ 返回上一词")
+        self.back_button.setObjectName("vocabSmallAction")
+        self.back_button.hide()
+        right.addWidget(self.back_button, 0, Qt.AlignmentFlag.AlignLeft)
         self.meaning = QLabel(self)
         self.meaning.setTextFormat(Qt.TextFormat.PlainText)
         self.meaning.setAccessibleName("单词释义")
@@ -339,7 +345,6 @@ class WordDetail(QWidget):
         self.current_word = ""
         self.definition_entries = []
         self.graph_title = "联想图谱"
-        self.graph_back_visible = False
         self.word_map = WordMapPane(show_heading=False)
         self.word_map.setParent(self)
         self.word_map.hide()
@@ -432,8 +437,6 @@ class WordDetail(QWidget):
         if not senses.count() and self.word_map.definition.text().startswith("欧路联想图谱暂未收录"):
             return ""
         controls = []
-        if self.graph_back_visible:
-            controls.append('<button type="button" data-action="back">‹ 返回上一词</button>')
         if senses.count() > 1:
             options = []
             for index in range(senses.count()):
@@ -460,7 +463,7 @@ class WordDetail(QWidget):
             if key in sections:
                 title, content, assets = sections[key]
                 ordered_sections.append((key, title, key not in self.collapsed_sections, content, assets))
-        self.body.show_content(self.definition_entries, ordered_sections)
+        self.body.show_content(self.definition_entries, ordered_sections, word=self.current_word)
 
     def _update_web_graph(self):
         if self.word_map.senses.count() and WORDMAP_EXTENSION not in self.hidden_extensions:
@@ -474,8 +477,9 @@ class WordDetail(QWidget):
             if 0 <= index < self.word_map.senses.count():
                 self.word_map.senses.setCurrentIndex(index)
                 self._update_web_graph()
-        elif action == "back":
-            self.word_map.back_requested.emit()
+        elif action == "lemma" and isinstance(value, str):
+            if word_key(value) and word_key(value) != word_key(self.current_word):
+                self.lemma_requested.emit(value)
         elif action == "toggle" and isinstance(value, list) and len(value) == 2:
             key, expanded = value
             if isinstance(key, str):
@@ -729,33 +733,46 @@ class WordDetailDialog(QDialog):
         layout.addWidget(grip, 0, Qt.AlignmentFlag.AlignRight)
         self.detail.word_map.related_word_requested.connect(self._follow)
         self.detail.word_map.back_requested.connect(self._go_back)
+        self.detail.lemma_requested.connect(self._follow_lemma)
+        self.detail.back_button.clicked.connect(self._go_back)
         self.finished.connect(self.detail.stop_playback)
         self.history = []
 
     def open_word(self, word: str, sense_id: str, source, chapter):
         self.history.clear()
-        self.source = source
-        self.chapter = chapter
-        self._show_word(word, sense_id)
+        self._show_request(WordDetailRequest(
+            word=word, source=source, chapter=chapter, sense_id=sense_id,
+            fallback_to_global=True, autoplay=True,
+        ))
         self.show()
         self.raise_()
         self.activateWindow()
 
-    def _show_word(self, word: str, sense_id: str):
-        self.detail.graph_back_visible = bool(self.history)
-        self.detail.show_request(WordDetailRequest(
-            word=word, source=self.source, chapter=self.chapter, sense_id=sense_id,
+    def _show_request(self, request: WordDetailRequest):
+        self.detail.back_button.setVisible(bool(self.history))
+        self.detail.show_request(request)
+
+    def _follow(self, word: str, sense_id: str):
+        current = self.detail.current_request
+        self._navigate(WordDetailRequest(
+            word=word, source=current.source, chapter=current.chapter, sense_id=sense_id,
             fallback_to_global=True,
         ))
 
-    def _follow(self, word: str, sense_id: str):
-        current = self.detail.word_map.senses.currentData()
-        self.history.append((self.detail.heading.text(), current[0] if current else None))
-        self._show_word(word, sense_id)
+    def _follow_lemma(self, word: str):
+        self._navigate(WordDetailRequest(word=word, autoplay=True))
+
+    def _navigate(self, request: WordDetailRequest):
+        current = self.detail.current_request
+        sense = self.detail.word_map.senses.currentData()
+        self.history.append(replace(
+            current, sense_id=sense[0] if sense else current.sense_id, autoplay=False,
+        ))
+        self._show_request(request)
 
     def _go_back(self):
         if self.history:
-            self._show_word(*self.history.pop())
+            self._show_request(self.history.pop())
 
 
 class VocabularyWorkspace(SidebarSplitter):
@@ -862,6 +879,7 @@ class VocabularyWorkspace(SidebarSplitter):
         self.detail.play_requested.connect(self.play_requested)
         self.detail.favorite_changed.connect(self._favorite_changed)
         self.detail.word_map.related_word_requested.connect(self._open_related_word)
+        self.detail.lemma_requested.connect(lambda word: self._open_lemma(word, self.detail))
         self.addWidget(self.detail)
         self.detail.setHidden(self.uses_external_lookup())
         self.setStretchFactor(1, 1)
@@ -924,6 +942,7 @@ class VocabularyWorkspace(SidebarSplitter):
             detail.word_map.related_word_requested.connect(
                 lambda word, sense: self._open_related_word(word, sense, detail.current_request)
             )
+            detail.lemma_requested.connect(lambda word: self._open_lemma(word, detail))
         detail.set_extension_display(self.extension_order, self.hidden_extensions)
         detail.play_requested.connect(self.detail.stop_playback)
         self.detail.play_requested.connect(detail.stop_playback)
@@ -1446,8 +1465,17 @@ class VocabularyWorkspace(SidebarSplitter):
 
     def _open_related_word(self, word: str, sense_id: str, request=None):
         self.detail.stop_playback()
+        source = request.source if request is not None else self._selected_book() or self.textbooks.currentData()
+        chapter = request.chapter if request is not None else self._selected_chapter()
+        self._open_word_dialog(word, sense_id, None if source == FAVORITES_SOURCE else source, chapter)
+
+    def _open_lemma(self, word: str, origin: WordDetail):
+        origin.stop_playback()
+        self._open_word_dialog(word, None, None, None)
+
+    def _open_word_dialog(self, word, sense_id, source, chapter):
         if self.word_dialog is None:
-            self.word_dialog = WordDetailDialog(self.context, self)
+            self.word_dialog = WordDetailDialog(self.context, self.window())
             self._attach_extension_menu(self.word_dialog.detail)
             for book, _ in self.detail.extensions.values():
                 self.word_dialog.detail.add_extension(book)
@@ -1458,9 +1486,7 @@ class VocabularyWorkspace(SidebarSplitter):
             self.word_dialog.detail.play_requested.connect(self.detail.stop_playback)
             self.detail.play_requested.connect(self.word_dialog.detail.stop_playback)
             self.word_dialog.detail.favorite_changed.connect(self._favorite_changed)
-        source = request.source if request is not None else self._selected_book() or self.textbooks.currentData()
-        chapter = request.chapter if request is not None else self._selected_chapter()
-        self.word_dialog.open_word(word, sense_id, None if source == FAVORITES_SOURCE else source, chapter)
+        self.word_dialog.open_word(word, sense_id, source, chapter)
 
     def stop_playback(self):
         for detail in self._details():

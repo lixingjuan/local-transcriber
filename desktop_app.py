@@ -2745,6 +2745,8 @@ class MainWindow(QMainWindow):
             self.dictionary_workspace.ensure_loaded()
         else:
             self.dictionary_workspace.stop_playback()
+        if self.vocabulary_workspace.word_dialog is not None:
+            self.vocabulary_workspace.word_dialog.close()
         if page is self._notes_workspace:
             self._notes_workspace.ensure_loaded()
         elif self.reader_word_dialog is not None:
@@ -4844,6 +4846,8 @@ class MainWindow(QMainWindow):
             self._notes_workspace.mac_translation.close()
         self._save_playback_position()
         self.media_player.stop()
+        if self.vocabulary_workspace.word_dialog is not None:
+            self.vocabulary_workspace.word_dialog.close()
         self._save_ui_state()
         event.accept()
 

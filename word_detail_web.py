@@ -13,6 +13,7 @@ from dictionary_article import (
     parse_article,
 )
 from dictionary_library import exchange_items
+from word_utils import word_key
 
 STYLE = """
 body {
@@ -27,6 +28,10 @@ main, .definition { display: flow-root; }
 .definition + .definition { border-top: 1px solid #e3e3e6; }
 .definition p { margin: 0 0 5px; }
 .definition .word-forms { font-size: 12px; color: #5f6068; }
+.word-forms .lemma {
+  border: 0; padding: 0; background: transparent; color: #175a9f;
+  font: inherit; text-decoration: underline; cursor: pointer;
+}
 .definition .word-forms + p:not(.word-forms) { margin-top: 8px; }
 .definition .english { font-size: 13px; color: #4b4c53; }
 .chip, .pos {
@@ -39,7 +44,6 @@ details.section > summary { cursor: pointer; font-size: 17px; font-weight: 600; 
 .dictionary-article { display: block; overflow-x: clip; }
 .graph-options { display: flex; flex-wrap: wrap; gap: 8px; margin-block: 3px 7px; }
 .graph-options select { font: inherit; min-width: 0; max-width: 100%; flex: 1; }
-.graph-options button { font: inherit; margin-left: auto; }
 .graph-definition { margin: 4px 0; white-space: pre-line; color: #666871; }
 .graph { position: relative; margin: 4px auto 8px; background: #f8f8f9;
   border-radius: 10px; box-shadow: 0 0 0 1px #ededf0; }
@@ -125,7 +129,7 @@ FORM_KEYS = {
 FORM_ALIASES = {"b": "r", "z": "t", "f": "s"}
 
 
-def _format_exchange(value):
+def _exchange_html(value, *, word=""):
     items = list(exchange_items(value))
     lemmas = dict.fromkeys(form for code, form in items if code == "0")
     kinds = dict.fromkeys(
@@ -133,19 +137,27 @@ def _format_exchange(value):
         for code, form in items if code == "1"
         for character in form
     )
-    forms = [f"原形 {lemma}" for lemma in lemmas]
+    forms = []
+    current_key = word_key(word)
+    for lemma in lemmas:
+        label = escape(lemma)
+        lemma_key = word_key(lemma)
+        if current_key and lemma_key and lemma_key != current_key:
+            label = (f'<button type="button" class="lemma" data-action="lemma"'
+                     f' data-value="{label}" aria-label="查询原形 {label}">{label}</button>')
+        forms.append(f"原形 {label}")
     if kinds:
-        forms.append(f"当前词形 {'、'.join(kinds)}")
+        forms.append(f"当前词形 {escape('、'.join(kinds))}")
     for code, form in items:
         if code in {"0", "1"}:
             continue
         kind = FORM_ALIASES.get(code, code)
         label = FORM_KEYS.get(kind, kind)
-        forms.append(f"{label} {form}" if label else form)
+        forms.append(escape(f"{label} {form}" if label else form))
     return "  ·  ".join(dict.fromkeys(forms))
 
 
-def definition_html(entries):
+def definition_html(entries, *, word=""):
     result = []
     for _, meaning in entries:
         result.append('<section class="definition">')
@@ -157,8 +169,8 @@ def definition_html(entries):
             for line in filter(None, map(str.strip, block.splitlines())):
                 key, _, value = line.partition("：")
                 if key in {"词形", "原形词形"}:
-                    if formatted := _format_exchange(value):
-                        forms.append(f'<p class="word-forms">{escape(formatted)}</p>')
+                    if formatted := _exchange_html(value, word=word if key == "词形" else ""):
+                        forms.append(f'<p class="word-forms">{formatted}</p>')
                     continue
                 if key in META_KEYS or line == "牛津核心词":
                     metadata.append((key, value))
@@ -196,9 +208,9 @@ def script_json(value):
     return json.dumps(value, ensure_ascii=False).replace("<", r"\u003c")
 
 
-def detail_document(entries, sections, token):
+def detail_document(entries, sections, token, *, word=""):
     articles = []
-    markup = [definition_html(entries)]
+    markup = [definition_html(entries, word=word)]
     for key, title, expanded, content, assets in sections:
         if assets is not None:
             article = parse_article(content, assets)
@@ -243,10 +255,10 @@ class WordDetailWeb(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(NativeWebViewHost(self.web, self, interactive=True))
 
-    def show_content(self, entries, sections):
+    def show_content(self, entries, sections, *, word=""):
         self.token = token_urlsafe(18)
         if self.web is not None:
-            self.web.loadHtml(detail_document(entries, sections, self.token))
+            self.web.loadHtml(detail_document(entries, sections, self.token, word=word))
 
     def update_graph(self, markup):
         if self.web is not None:
