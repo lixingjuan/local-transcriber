@@ -698,34 +698,27 @@ class NotesWorkspace(SidebarSplitter):
         self.title.setObjectName("workspaceHeading")
         self.title.setTextFormat(Qt.TextFormat.PlainText)
         self.title.setWordWrap(True)
-        self.open_file = QPushButton("用系统应用打开")
-        self.open_file.setObjectName("historyNewButton")
-        self.open_file.clicked.connect(self._open_selected)
-        self.contents = QPushButton("收起目录")
-        self.contents.setObjectName("historyNewButton")
-        self.contents.setCheckable(True)
-        self.contents.setChecked(True)
-        self.contents.toggled.connect(self._toggle_contents)
-        self.contents.setVisible(False)
-        self.highlight_favorites = QPushButton()
-        self.highlight_favorites.setObjectName("notesHighlightFavorites")
+        self.more_button = QPushButton("…", accessibleName="更多笔记操作", toolTip="更多笔记操作")
+        self.more_button.setObjectName("historyNewButton")
+        self.more_button.setMinimumWidth(28)
+        self.more_menu = QMenu(self.more_button)
+        self.more_button.clicked.connect(self._show_more_menu)
+        self._contents_expanded = True
+        self.contents = self.more_menu.addAction("收起目录", self._toggle_contents)
+        self.highlight_favorites = self.more_menu.addAction("高亮生词")
         self.highlight_favorites.setCheckable(True)
-        self.highlight_favorites.setAccessibleName("高亮生词")
         settings = vocabulary.settings if vocabulary is not None else None
         self.highlight_favorites.setChecked(
             settings.value(self.HIGHLIGHT_FAVORITES_SETTING, True, type=bool) if settings is not None else True
         )
-        self._update_favorite_highlight_button(self.highlight_favorites.isChecked())
         self.highlight_favorites.toggled.connect(self._toggle_favorite_highlights)
-        self.highlight_favorites.hide()
+        self.toggle_translations = self.more_menu.addAction("隐藏译文", self._toggle_translations)
+        self.more_menu.addSeparator()
+        self.open_file = self.more_menu.addAction("用系统应用打开", self._open_selected)
         self.translate_book = QPushButton("翻译本书")
         self.translate_book.setObjectName("historyNewButton")
         self.translate_book.clicked.connect(self._translate_book)
         self.translate_book.setVisible(False)
-        self.toggle_translations = QPushButton("隐藏译文")
-        self.toggle_translations.setObjectName("historyNewButton")
-        self.toggle_translations.clicked.connect(self._toggle_translations)
-        self.toggle_translations.setVisible(False)
         self.find_button = QPushButton("查找")
         self.find_button.setObjectName("historyNewButton")
         self.find_button.setEnabled(False)
@@ -735,15 +728,16 @@ class NotesWorkspace(SidebarSplitter):
         self.excerpts_button = QPushButton("本书收藏", checkable=True)
         self.excerpts_button.setObjectName("historyNewButton")
         self.excerpts_button.toggled.connect(self._toggle_excerpts)
+        actions = QWidget()
+        action_row = QHBoxLayout(actions)
+        action_row.setContentsMargins(0, 0, 0, 0)
+        action_row.addWidget(self.translate_book)
+        action_row.addWidget(self.find_button)
+        action_row.addWidget(self.excerpts_button)
+        action_row.addWidget(self.more_button)
         top = QHBoxLayout()
         top.addWidget(self.title, 1)
-        top.addWidget(self.contents, alignment=Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
-        top.addWidget(self.highlight_favorites, alignment=Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
-        top.addWidget(self.translate_book, alignment=Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
-        top.addWidget(self.toggle_translations, alignment=Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
-        top.addWidget(self.find_button, alignment=Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
-        top.addWidget(self.excerpts_button, alignment=Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
-        top.addWidget(self.open_file, alignment=Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
+        top.addWidget(actions, alignment=Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
         detail_layout.addLayout(top)
         self.translation_status = QLabel()
         self.translation_status.setObjectName("secondaryText")
@@ -878,6 +872,11 @@ class NotesWorkspace(SidebarSplitter):
             self._revealed_excerpt = None
             self.preview.clear_excerpt()
         self._refresh_excerpts()
+
+    def _show_more_menu(self) -> None:
+        width = self.more_menu.sizeHint().width()
+        button = self.more_button
+        self.more_menu.popup(button.mapToGlobal(QPoint(button.width() - width, button.height() + 4)))
 
     def _create_find_bar(self) -> QWidget:
         bar = QWidget()
@@ -1015,18 +1014,13 @@ class NotesWorkspace(SidebarSplitter):
         return ""
 
     def _toggle_favorite_highlights(self, enabled: bool) -> None:
-        self._update_favorite_highlight_button(enabled)
         if self.vocabulary is not None and self.vocabulary.settings is not None:
             self.vocabulary.settings.setValue(self.HIGHLIGHT_FAVORITES_SETTING, enabled)
         self.refresh_favorite_highlights()
 
-    def _update_favorite_highlight_button(self, enabled: bool) -> None:
-        self.highlight_favorites.setText("高亮生词 · 开" if enabled else "高亮生词 · 关")
-        self.highlight_favorites.setToolTip("关闭正文生词高亮" if enabled else "在正文中高亮生词本里的词")
-
     def refresh_favorite_highlights(self, word: str | None = None, favorite: bool = False) -> None:
         words = []
-        if (self.vocabulary is not None and not self.highlight_favorites.isHidden()
+        if (self.vocabulary is not None and self.highlight_favorites.isVisible()
                 and self.highlight_favorites.isChecked()):
             try:
                 words = self.vocabulary.store.favorite_words_by_recency()
@@ -1046,12 +1040,14 @@ class NotesWorkspace(SidebarSplitter):
             item.setData(0, Qt.ItemDataRole.UserRole, target)
             parents.append((depth, item))
         self.contents_tree.expandToDepth(0)
-        self.contents.setVisible(self.contents_tree.topLevelItemCount() > 0)
-        self._toggle_contents(self.contents.isChecked())
+        has_contents = self.contents_tree.topLevelItemCount() > 0
+        self.contents.setVisible(has_contents)
+        self.contents_tree.setVisible(has_contents and self._contents_expanded)
 
-    def _toggle_contents(self, expanded: bool) -> None:
-        self.contents.setText("收起目录" if expanded else "展开目录")
-        self.contents_tree.setVisible(expanded and self.contents_tree.topLevelItemCount() > 0)
+    def _toggle_contents(self) -> None:
+        self._contents_expanded = not self._contents_expanded
+        self.contents.setText("收起目录" if self._contents_expanded else "展开目录")
+        self.contents_tree.setVisible(self.contents.isVisible() and self._contents_expanded)
 
     def _jump_to_contents(self, item: QTreeWidgetItem, _column: int) -> None:
         target = item.data(0, Qt.ItemDataRole.UserRole)
@@ -1163,8 +1159,8 @@ class NotesWorkspace(SidebarSplitter):
         self.excerpts_button.hide()
         self.excerpts_panel.hide()
         self.excerpts_list.clear()
-        self.open_file.setVisible(path is not None)
-        self.highlight_favorites.hide()
+        self.more_button.setVisible(path is not None)
+        self.highlight_favorites.setVisible(False)
         self._set_contents(())
         self._book = None
         self._book_translation_path = None
@@ -1202,7 +1198,7 @@ class NotesWorkspace(SidebarSplitter):
 
     def _show_pdf(self, path: Path) -> None:
         if QApplication.platformName() != "cocoa":
-            self.preview.set_message("点击「用系统应用打开」阅读这份 PDF。")
+            self.preview.set_message("在「更多笔记操作」中选择「用系统应用打开」，即可阅读这份 PDF。")
             return
         if self._pdf_preview is None:
             try:

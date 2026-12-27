@@ -228,7 +228,7 @@ class DesktopEPUBTests(unittest.TestCase):
             scroll = workspace.preview.verticalScrollBar()
             self.assertTrue(workspace.highlight_favorites.isVisible())
             self.assertTrue(workspace.highlight_favorites.isChecked())
-            self.assertEqual(workspace.highlight_favorites.text(), "高亮生词 · 开")
+            self.assertEqual(workspace.highlight_favorites.text(), "高亮生词")
             self.assertEqual([item.cursor.selectedText() for item in workspace.preview.extraSelections()],
                              ["Turn the page"])
 
@@ -246,14 +246,14 @@ class DesktopEPUBTests(unittest.TestCase):
             self.assertEqual([item.cursor.selectedText() for item in workspace.preview.extraSelections()],
                              ["Reader", "reader", "READER", "Turn the page"])
             self.assertEqual(scroll.value(), position)
-            workspace.highlight_favorites.click()
+            workspace.highlight_favorites.trigger()
             self.assertEqual(workspace.preview.extraSelections(), [])
-            self.assertEqual(workspace.highlight_favorites.text(), "高亮生词 · 关")
+            self.assertFalse(workspace.highlight_favorites.isChecked())
             self.assertEqual(scroll.value(), position)
             self.assertFalse(settings.value(NotesWorkspace.HIGHLIGHT_FAVORITES_SETTING, type=bool))
-            workspace.highlight_favorites.click()
+            workspace.highlight_favorites.trigger()
             self.assertEqual(len(workspace.preview.extraSelections()), 4)
-            self.assertEqual(workspace.highlight_favorites.text(), "高亮生词 · 开")
+            self.assertTrue(workspace.highlight_favorites.isChecked())
             self.assertEqual(scroll.value(), position)
 
             lookup.detail.favorite_button.click()
@@ -464,7 +464,7 @@ Text with `inline code`.
                 [tree.topLevelItem(row).text(0) for row in range(tree.topLevelItemCount())],
                 ["Opening", "Second chapter", "Ending"],
             )
-            self.assertFalse(workspace.contents.isHidden())
+            self.assertTrue(workspace.contents.isVisible())
             scroll = workspace.preview.verticalScrollBar()
             for row in (1, 2):
                 with self.subTest(target=tree.topLevelItem(row).text(0)):
@@ -565,13 +565,23 @@ Text with `inline code`.
             self.assertGreater(scroll.value(), 0)
             self.assertLess(scroll.value(), scroll.maximum())
 
-            workspace.contents.click()
+            workspace.more_button.click()
+            self.assertTrue(workspace.more_menu.isVisible())
+            self.assertEqual(workspace.contents.text(), "收起目录")
+            QTest.mouseClick(workspace.more_menu, Qt.MouseButton.LeftButton,
+                             pos=workspace.more_menu.actionGeometry(workspace.contents).center())
             self.assertTrue(tree.isHidden())
-            workspace.contents.click()
+            self.assertEqual(workspace.contents.text(), "展开目录")
+            workspace.contents.trigger()
             self.assertTrue(tree.isVisible())
             workspace.list.setCurrentRow(1)
-            self.assertTrue(workspace.contents.isHidden())
+            self.assertFalse(workspace.contents.isVisible())
             self.assertTrue(tree.isHidden())
+            self.assertEqual([action.text() for action in workspace.more_menu.actions()
+                              if action.isVisible() and not action.isSeparator()], ["用系统应用打开"])
+            with patch("desktop_notes.QDesktopServices.openUrl", return_value=True) as open_url:
+                workspace.open_file.trigger()
+            self.assertEqual(Path(open_url.call_args.args[0].toLocalFile()), root / "plain.md")
 
     def test_book_translation_caches_batches_and_continues_missing_segments(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -606,9 +616,11 @@ Text with `inline code`.
                 workspace._select(None)
                 workspace._select(workspace.list.item(0))
                 self.assertIn("你好，读者。", workspace.preview.toPlainText())
-                workspace.toggle_translations.click()
+                self.assertTrue(workspace.toggle_translations.isVisible())
+                workspace.toggle_translations.trigger()
                 self.assertNotIn("你好，读者。", workspace.preview.toPlainText())
-                workspace.toggle_translations.click()
+                self.assertEqual(workspace.toggle_translations.text(), "显示译文")
+                workspace.toggle_translations.trigger()
 
                 with patch.object(workspace.mac_translation, "start") as resume:
                     workspace.translate_book.click()

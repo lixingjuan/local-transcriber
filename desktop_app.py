@@ -2558,21 +2558,15 @@ class MainWindow(QMainWindow):
                 color: #155d9c; background: #e3f1fc;
             }
             QLabel#historyHeading { color: #202831; font-size: 17px; font-weight: 600; padding: 0 3px 3px; }
-            QPushButton#historyNewButton, QPushButton#notesHighlightFavorites {
+            QPushButton#historyNewButton {
                 color: #526273; background: transparent; border: none;
                 border-radius: 6px; padding: 4px 7px; font-size: 12px;
             }
-            QPushButton#historyNewButton:hover, QPushButton#historyNewButton:focus,
-            QPushButton#notesHighlightFavorites:hover, QPushButton#notesHighlightFavorites:focus {
+            QPushButton#historyNewButton:hover, QPushButton#historyNewButton:focus {
                 background: #eaf0f5;
             }
-            QPushButton#historyNewButton:pressed, QPushButton#notesHighlightFavorites:pressed { background: #dceaf5; }
+            QPushButton#historyNewButton:pressed { background: #dceaf5; }
             QPushButton#historyNewButton:disabled { color: #8a949e; background: transparent; }
-            QPushButton#notesHighlightFavorites:checked { color: #6b531e; background: #f9edc5; }
-            QPushButton#notesHighlightFavorites:checked:hover, QPushButton#notesHighlightFavorites:checked:focus {
-                background: #f5e5ae;
-            }
-            QPushButton#notesHighlightFavorites:checked:pressed { background: #efdaa0; }
             QPushButton#historyDisclosure {
                 text-align: left; color: #303030; background: transparent;
                 border: none; padding: 0;
