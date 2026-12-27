@@ -30,6 +30,8 @@ struct SavedRecord: Codable, Identifiable, Hashable {
     var bbcEpisodeID: String? = nil
     var bbcProgrammeSlug: String? = nil
     var transcriptRevision: String? = nil
+    var explicitPublishedDate: Date? = nil
+    var distinguishCloudPath: Bool? = nil
 
     private var cloudFolderName: String? {
         cloudFolder?.split(separator: "/").last.map(String.init)
@@ -37,8 +39,9 @@ struct SavedRecord: Codable, Identifiable, Hashable {
 
     var recordingKey: String {
         guard let folder = cloudFolderName else { return id.uuidString }
-        // Keep the same identity when refreshing iCloud or moving a legacy folder.
-        return ["icloud", folder, jsonName, audioName].joined(separator: "\u{0}")
+        // A move between categories ordinarily keeps the same playback progress.
+        let package = distinguishCloudPath == true ? cloudFolder ?? folder : folder
+        return ["icloud", package, jsonName, audioName].joined(separator: "\u{0}")
     }
 
     var storageKey: String {
@@ -63,6 +66,7 @@ struct SavedRecord: Codable, Identifiable, Hashable {
     var isBBC: Bool { bbcProgramme != nil }
 
     var publishedDate: Date? {
+        if let explicitPublishedDate { return explicitPublishedDate }
         let folderID = folderProgramme.flatMap { programme in
             cloudFolderName.map { String($0.dropFirst(programme.folderPrefix.count)) }
         }
@@ -77,17 +81,116 @@ struct SavedRecord: Codable, Identifiable, Hashable {
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
         formatter.dateFormat = "yyyyMMdd"
-        return formatter.date(from: "20" + code)
+        let value = "20" + code
+        guard let date = formatter.date(from: value), formatter.string(from: date) == value else { return nil }
+        return date
     }
 
     static func newestEpisodesFirst(_ records: [Self]) -> [Self] {
-        records.map { record in
-            (record: record, date: record.publishedDate ?? record.addedAt, key: record.storageKey)
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = .gmt
+        var local = utc
+        local.timeZone = .current
+        return records.map { record in
+            let published = record.publishedDate.flatMap { local.date(from: utc.dateComponents([.year, .month, .day], from: $0)) }
+            return (record: record, date: published ?? record.addedAt, key: record.storageKey)
         }.sorted { lhs, rhs in
             if lhs.date != rhs.date { return lhs.date > rhs.date }
             if lhs.record.addedAt != rhs.record.addedAt { return lhs.record.addedAt > rhs.record.addedAt }
             return lhs.key < rhs.key
         }.map(\.record)
+    }
+}
+
+struct ListeningLibrary {
+    let folders: [[String]: [[String]]]
+    let recordings: [[String]: [SavedRecord]]
+
+    init(cloudFolders: [[String]], records: [SavedRecord]) {
+        let folders = Set(cloudFolders)
+        self.folders = Dictionary(grouping: folders, by: { Array($0.dropLast()) })
+            .mapValues { paths in
+                paths.sorted {
+                    let lhs = $0.last ?? "", rhs = $1.last ?? ""
+                    let order = lhs.localizedStandardCompare(rhs)
+                    return order == .orderedSame ? lhs < rhs : order == .orderedAscending
+                }
+            }
+        recordings = Dictionary(grouping: records) { record in
+            let components = record.cloudFolder?.split(separator: "/").map(String.init) ?? []
+            return components.first == CloudListeningFiles.directoryName
+                ? Array(components.dropFirst().dropLast()) : []
+        }.mapValues(SavedRecord.newestEpisodesFirst)
+    }
+
+    func contains(_ path: [String]) -> Bool {
+        path.isEmpty || folders[Array(path.dropLast()), default: []].contains(path)
+    }
+
+    func orderedRecordings(in path: [String] = []) -> [SavedRecord] {
+        folders[path, default: []].flatMap { orderedRecordings(in: $0) } + recordings[path, default: []]
+    }
+}
+
+enum CloudListeningFiles {
+    static let directoryName = "转写资料"
+    private static let audioExtensions: Set<String> = ["mp3", "m4a", "wav", "aac", "aiff", "aif", "flac", "caf", "mp4"]
+
+    struct Package {
+        let directory: URL
+        let path: [String]
+        let transcript: URL
+        let audio: [URL]
+    }
+
+    static func scan(in root: URL) throws -> (folders: [[String]], packages: [Package]) {
+        let files = FileManager.default
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+        func children(_ directory: URL) throws -> [URL] {
+            try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles])
+                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        }
+        func isDirectory(_ url: URL) -> Bool {
+            guard let values = try? url.resourceValues(forKeys: keys) else { return false }
+            return values.isDirectory == true && values.isSymbolicLink != true
+        }
+        func package(_ directory: URL, path: [String], children: [URL]) -> Package? {
+            let media = children.filter { audioExtensions.contains($0.pathExtension.lowercased()) && !isDirectory($0) }
+            guard !media.isEmpty else { return nil }
+            let json = children.filter {
+                $0.pathExtension.lowercased() == "json" && !$0.lastPathComponent.hasSuffix(".dialogue.json") && !isDirectory($0)
+            }
+            guard let transcript = json.first(where: { $0.lastPathComponent == "transcript.json" })
+                       ?? (json.count == 1 ? json.first : nil) else { return nil }
+            return Package(directory: directory, path: path, transcript: transcript, audio: media)
+        }
+
+        var folders: [[String]] = []
+        var packages: [Package] = []
+        let roots = try children(root).filter(isDirectory)
+        var pending: [(URL, [String])] = []
+        if let grouped = roots.first(where: { $0.lastPathComponent == directoryName }) {
+            pending = try children(grouped).filter(isDirectory).map { ($0, [directoryName, $0.lastPathComponent]) }
+        }
+        while let (directory, path) = pending.popLast() {
+            try Task.checkCancellation()
+            let entries = (try? children(directory)) ?? []
+            if let recording = package(directory, path: path, children: entries) {
+                packages.append(recording)
+            } else {
+                folders.append(Array(path.dropFirst()))
+                pending.append(contentsOf: entries.filter(isDirectory).map { ($0, path + [$0.lastPathComponent]) })
+            }
+        }
+        // The layout before 转写资料 used immediate children of the authorized folder.
+        for directory in roots where directory.lastPathComponent != directoryName {
+            try Task.checkCancellation()
+            if let entries = try? children(directory),
+               let recording = package(directory, path: [directory.lastPathComponent], children: entries) {
+                packages.append(recording)
+            }
+        }
+        return (folders, packages)
     }
 }
 

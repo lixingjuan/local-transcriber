@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QSettings, Qt, QUrl, QVariantAnimation
+from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QSettings, QThreadPool, Qt, QUrl, QVariantAnimation
 from PySide6.QtGui import QImage, QTextTable, QWheelEvent
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtTest import QTest
@@ -53,9 +53,21 @@ class DesktopAppTests(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
+        cloud_directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.cloud_root = Path(cloud_directory).resolve() / "iCloud" / "声迹"
+        self.cloud_recordings = self.cloud_root / "转写资料"
+        self.enterContext(patch("desktop_app.CLOUD_ROOT", self.cloud_root))
+        self.enterContext(patch("desktop_app.CLOUD_RECORDINGS_DIR", self.cloud_recordings))
         settings = QSettings("LocalTranscriber", "LocalTranscriber")
         settings.remove("selectedWorkspace")
         settings.remove("windowGeometry")
+
+    def close_cloud_reader(self, window):
+        window.close()
+        QThreadPool.globalInstance().waitForDone(5_000)
+        window.media_player.setSource(QUrl())
+        window.deleteLater()
+        QCoreApplication.sendPostedEvents(window, QEvent.Type.DeferredDelete)
 
     def test_dialog_buttons_keep_the_same_height_when_default_changes(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -232,7 +244,7 @@ class DesktopAppTests(unittest.TestCase):
             cloud = root / "cloud"
             output = root / "output"
             window = MainWindow()
-            self.addCleanup(window.close)
+            self.addCleanup(self.close_cloud_reader, window)
             window.history_store = HistoryStore(root / "history.json")
             window.output_edit.setText(str(output))
             window.set_source(url, bbc_episode=episode)
@@ -255,7 +267,21 @@ class DesktopAppTests(unittest.TestCase):
                 self.assertEqual(payload["metadata"]["source"], "audio.mp3")
                 self.assertEqual(payload["segments"][0]["translation"], "")
                 self.assertEqual((mobile / "audio.mp3").read_bytes(), source.read_bytes())
+                category = mobile.parent / "学习" / "BBC"
+                category.mkdir(parents=True)
+                moved = mobile.rename(category / mobile.name)
+                window._marks_foreground(Qt.ApplicationState.ApplicationActive)
+                record, = window.history_store.list_records()
+                self.assertEqual(window.library.cloud_folder(record.id), moved)
+                rows = window.library.record_list
+                self.assertEqual([rows.item(i).text().splitlines()[0] for i in range(rows.count())],
+                                 ["学习", "BBC", episode.title])
+                renamed = moved.rename(category / "英语学习软件")
+                window._marks_foreground(Qt.ApplicationState.ApplicationActive)
+                self.assertEqual(window.library.cloud_folder(record.id), renamed)
+                self.assertEqual(rows.count(), 3)
                 window._select_bbc_episode(url + "?from=share")
+                self.assertFalse(mobile.exists())
                 self.assertIs(window.page_stack.currentWidget(), window.reader_page)
                 self.assertEqual(window.reader_title.fullText(), episode.title)
                 self.assertEqual(window.bbc_resource_buttons["worksheet_url"].property("bbcUrl"), worksheet)
@@ -432,31 +458,30 @@ class DesktopAppTests(unittest.TestCase):
         self.assertFalse(dialog.refresh_button.autoDefault())
         self.assertTrue(dialog.open_button.isDefault())
 
-    def test_history_groups_bbc_programmes_without_selecting_headings(self):
+    def test_history_sorts_all_sources_together_using_episode_or_added_date(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             store = HistoryStore(root / "history.json")
             inserted = {}
-            for folder, title in (
-                ("BBC-6ME-261126", "Gen Z"), ("BBC-REE-261127", "Tea"),
-                ("BBC-REE-261120", "Embarrassment"), ("interview", "Interview"),
-            ):
-                inserted[title] = store.upsert(title=title, result_path=root / folder / "transcript.json",
-                                               media_path=root / folder / "audio.mp3")
+            with patch("history_store._now", return_value="2026-11-25T10:00:00+00:00"):
+                for folder, title in (
+                    ("BBC-6ME-261126", "Gen Z"), ("BBC-REE-261127", "Tea"),
+                    ("BBC-REE-261120", "Embarrassment"), ("interview", "Interview"),
+                ):
+                    inserted[title] = store.upsert(title=title, result_path=root / folder / "transcript.json",
+                                                   media_path=root / folder / "audio.mp3")
             dialog = HistoryLibrary(store.list_records())
             self.addCleanup(dialog.close)
             rows = [dialog.record_list.item(i) for i in range(dialog.record_list.count())]
             self.assertEqual([row.text().splitlines()[0] for row in rows], [
-                "BBC · 6 Minute English", "Gen Z", "BBC · Real Easy English", "Tea",
-                "Embarrassment", "其他转写", "Interview",
+                "Tea", "Gen Z", "Interview", "Embarrassment",
             ])
-            self.assertFalse(rows[0].flags() & Qt.ItemFlag.ItemIsSelectable)
-            self.assertTrue(rows[3].text().splitlines()[1].startswith("2026-11-27"))
-            self.assertTrue(rows[4].text().splitlines()[1].startswith("2026-11-20"))
-            self.assertEqual(dialog._current_record_id(), inserted["Gen Z"].id)
+            self.assertEqual(dialog._current_record_id(), inserted["Tea"].id)
+            self.assertTrue(rows[0].text().splitlines()[1].startswith("2026-11-27"))
+            self.assertTrue(rows[3].text().splitlines()[1].startswith("2026-11-20"))
             dialog.record_list.setCurrentItem(rows[3])
             dialog.set_records(store.list_records())
-            self.assertEqual(dialog._current_record_id(), inserted["Tea"].id)
+            self.assertEqual(dialog._current_record_id(), inserted["Embarrassment"].id)
 
     def test_local_history_order_and_dates_stay_stable_when_reopened(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -508,9 +533,14 @@ class DesktopAppTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             store = HistoryStore(root / "history.json")
+            folders = {}
             for folder, title in (("BBC-6ME-261126", "Long episode"), ("BBC-REE-261120", "Tea"), ("local", "Interview")):
-                store.upsert(title=title, result_path=root / folder / "transcript.json", media_path=root / "audio.mp3")
-            library = HistoryLibrary(store.list_records())
+                record = store.upsert(title=title, result_path=root / folder / "transcript.json", media_path=root / "audio.mp3")
+                if folder != "local":
+                    label = "BBC" if title == "Long episode" else "Other"
+                    folders[record.id] = self.cloud_recordings / label / folder
+            library = HistoryLibrary([])
+            library.set_records(store.list_records(), cloud_folders=folders)
             self.addCleanup(library.close)
             library.show()
             self.app.processEvents()
@@ -523,7 +553,8 @@ class DesktopAppTests(unittest.TestCase):
                 return next(library.record_list.item(i) for i in range(library.record_list.count())
                             if library.record_list.item(i).text().startswith(prefix))
 
-            heading = row("BBC · 6 Minute English")
+            heading = row("BBC")
+            self.assertFalse(heading.flags() & Qt.ItemFlag.ItemIsSelectable)
             button = library.record_list.itemWidget(heading)
             animation = button.findChild(QVariantAnimation)
             episode = row("Long episode")
@@ -541,16 +572,16 @@ class DesktopAppTests(unittest.TestCase):
             self.assertTrue(episode.isHidden())
             self.assertFalse(row("Tea").isHidden())
             self.assertFalse(row("Interview").isHidden())
-            self.assertEqual(saved, [["6-minute-english"]])
+            self.assertEqual(saved, [["folder/BBC"]])
             self.assertEqual(opened, [])
 
-            library.set_records(store.list_records())
+            library.set_records(store.list_records(), cloud_folders=folders)
             self.assertTrue(row("Long episode").isHidden())
             library.search.setText("Long")
             self.assertFalse(row("Long episode").isHidden())
             library.search.clear()
             self.assertTrue(row("Long episode").isHidden())
-            button = library.record_list.itemWidget(row("BBC · 6 Minute English"))
+            button = library.record_list.itemWidget(row("BBC"))
             animation = button.findChild(QVariantAnimation)
             button.click()
             animation.setCurrentTime(animation.duration() // 2)
@@ -564,8 +595,60 @@ class DesktopAppTests(unittest.TestCase):
             self.assertTrue(episode.isHidden())
             button.click()
             self.assertEqual(saved[-1], [])
-            library.set_records(store.list_records())
+            library.set_records(store.list_records(), cloud_folders=folders)
             self.assertFalse(row("Long episode").isHidden())
+
+    def test_history_follows_finder_moves_and_opens_nested_cloud_materials(self):
+        root = self.cloud_root.parent
+        category = self.cloud_recordings / "英语" / "采访"
+        category.mkdir(parents=True)
+
+        def make_package(folder, title, *, episode=None):
+            folder.mkdir()
+            media = folder / "audio.wav"
+            with wave.open(str(media), "wb") as track:
+                track.setparams((1, 2, 8_000, 0, "NONE", "not compressed"))
+                track.writeframes(b"\0" * 16_000)
+            metadata = {"source": str(media), "title": title}
+            if episode is not None:
+                metadata["bbc_episode"] = {"id": episode, "title": title}
+            result = folder / "transcript.json"
+            result.write_text(json.dumps({
+                "metadata": metadata, "segments": [{"start": 0, "end": 1, "text": "Test"}],
+            }), encoding="utf-8")
+            return result, media
+
+        package = self.cloud_recordings / "BBC-6ME-240101"
+        result, media = make_package(package, "旧节目", episode="240101")
+        history = HistoryStore(root / "history.json")
+        indexed = history.upsert(title="旧节目", result_path=result, media_path=media)
+        make_package(category / "访谈原始资料", "新访谈")
+        settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
+        window = MainWindow(history, settings)
+        self.addCleanup(self.close_cloud_reader, window)
+        rows = window.library.record_list
+
+        def entries():
+            return [rows.item(i).text().splitlines()[0] for i in range(rows.count())]
+
+        self.assertEqual(entries(), ["英语", "采访", "新访谈", "旧节目"])
+        self.assertEqual(window.library.cloud_folder(indexed.id), package)
+        moved = package.rename(category / package.name)
+        window._marks_foreground(Qt.ApplicationState.ApplicationActive)
+        self.assertEqual(entries(), ["英语", "采访", "新访谈", "旧节目"])
+        self.assertTrue(rows.item(3).text().splitlines()[1].startswith("2024-01-01"))
+        self.assertEqual(window.library.cloud_folder(indexed.id), moved)
+        self.assertEqual(window._bbc_result("240101"), moved / result.name)
+        self.assertEqual(rows.item(3).data(Qt.ItemDataRole.UserRole), indexed.id)
+        window._open_history_record(indexed.id)
+        self.assertEqual(window.media_player.source().toLocalFile(), str(moved / media.name))
+        self.assertEqual(window.reader_title.fullText(), "旧节目")
+        self.assertEqual(history.get(indexed.id).created_at, indexed.created_at)
+
+        with patch.object(window.media_player, "play"):
+            window._play_history_record(rows.item(2).data(Qt.ItemDataRole.UserRole))
+        self.assertEqual(window.media_player.source().toLocalFile(), str(category / "访谈原始资料" / media.name))
+        self.assertEqual(window.reader_title.fullText(), "新访谈")
 
     def test_bbc_batch_skips_imported_and_continues_after_episode_failure(self):
         base = "https://www.bbc.co.uk/learningenglish/english/features/6-minute-english_2026/ep-"
@@ -1867,7 +1950,7 @@ print(json.dumps({{"done": True}}), flush=True)
             root = Path(directory)
             cloud_root = root / "Cloud"
             grouped = cloud_root / "转写资料"
-            cloud_folder = grouped / "BBC-6ME-261126"
+            cloud_folder = grouped / "英语" / "BBC" / "BBC-6ME-261126"
             cloud_folder.mkdir(parents=True)
             result = root / "Local" / cloud_folder.name / "transcript.json"
             result.parent.mkdir(parents=True)
@@ -1878,13 +1961,14 @@ print(json.dumps({{"done": True}}), flush=True)
             cloud_json = cloud_folder / "transcript.json"
             data = json.dumps({"metadata": {"source": "audio.mp3"}, "segments": segments}).encode()
             cloud_json.write_bytes(data)
+            (cloud_folder / "audio.mp3").touch()
             shared = cloud_folder / "译文" / sha256(data).hexdigest()
             shared.mkdir(parents=True)
             (shared / "00000000-0000-4000-8000-000000000001.zh-Hans.json").write_text(
                 json.dumps({"0": "手机译文", "99": "无效段落"}), encoding="utf-8"
             )
             window = MainWindow(HistoryStore(root / "history.json"))
-            self.addCleanup(window.close)
+            self.addCleanup(self.close_cloud_reader, window)
             items, _ = window._parse_transcript_payload({"segments": segments})
             cache = window.translation_cache
             cache.write(cache.path_for(items), {"1": "Mac 译文"})

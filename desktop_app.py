@@ -16,14 +16,15 @@ import sys
 import threading
 import traceback
 from weakref import ref
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from hashlib import sha256
+from itertools import chain
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import TYPE_CHECKING, Callable
 from urllib.parse import parse_qs, urlparse
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 # Qt must choose the macOS system WebKit backend before any PySide module is
 # imported; otherwise Qt WebView may try the optional WebEngine backend.
@@ -114,6 +115,7 @@ from desktop_tree import (
 )
 from desktop_vocabulary import VocabularyWorkspace, WordDetailDialog
 from history_store import HistoryStore, TranscriptionRecord
+from listening_library import MEDIA_EXTENSIONS, cloud_package_dirs, cloud_tree
 from vocabulary_context import VocabularyContext
 from vocabulary_store import VocabularyStore
 import cloud_marks
@@ -147,15 +149,6 @@ MEDIA_FILTER = (
     "所有文件 (*)"
 )
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi"}
-MEDIA_EXTENSIONS = {
-    ".mp3",
-    ".m4a",
-    ".wav",
-    ".flac",
-    ".aac",
-    ".ogg",
-    *VIDEO_EXTENSIONS,
-}
 MODEL_LABELS = {
     "快速（base）": "base",
     "标准（small，推荐）": "small",
@@ -194,13 +187,72 @@ CLOUD_RECORDINGS_DIR = CLOUD_ROOT / "转写资料"
 SIDEBAR_ANIMATION_MS = TREE_ANIMATION_MS
 
 
+def is_cloud_record_file(path: Path) -> bool:
+    parent = path.parent.resolve()
+    return parent.is_relative_to(CLOUD_RECORDINGS_DIR.resolve()) or parent.parent == CLOUD_ROOT.resolve()
+
+
 def relocated_cloud_record_file(path: Path) -> Path:
-    """Resolve files from the old flat iCloud recording layout."""
-    if not path.is_file() and path.parent.parent == CLOUD_ROOT:
-        candidate = CLOUD_RECORDINGS_DIR / path.parent.name / path.name
-        if candidate.is_file():
-            return candidate
+    """Resolve an indexed file after its iCloud package moves in Finder."""
+    if not path.is_file() and is_cloud_record_file(path):
+        matches = [folder / path.name for folder in cloud_package_dirs(CLOUD_ROOT, CLOUD_RECORDINGS_DIR, path.parent.name)
+                   if (folder / path.name).is_file()]
+        if len(matches) == 1:
+            return matches[0]
     return path
+
+
+def programme_details(metadata: dict[str, object]) -> tuple[str, str]:
+    episode = metadata.get("bbc_episode")
+    if isinstance(episode, dict):
+        published = episode_date(str(episode.get("id", "")))
+        return str(episode.get("programme") or SIX_MINUTE_ENGLISH.slug), published.isoformat() if published else ""
+    for key in ("published_date", "published_at"):
+        value = metadata.get(key)
+        if isinstance(value, str):
+            try:
+                return "", datetime.fromisoformat(value).date().isoformat()
+            except ValueError:
+                continue
+    return "", ""
+
+
+@dataclass(frozen=True)
+class ListeningTranscript:
+    metadata: dict
+    segment_count: int
+    duration: float
+    segments_digest: bytes
+
+
+@lru_cache(maxsize=512)
+def listening_transcript(path: Path, modified_ns: int, size: int) -> ListeningTranscript | None:
+    # The file stat in the cache key invalidates the summary when iCloud updates a transcript.
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        return None
+    segments = payload.get("segments") if isinstance(payload, dict) else payload
+    if not isinstance(segments, list) or not segments:
+        return None
+    metadata = payload.get("metadata") if isinstance(payload, dict) else None
+    duration = max((item["end"] for item in segments
+                    if isinstance(item, dict) and isinstance(item.get("end"), (int, float))), default=0.0)
+    digest = sha256(json.dumps(segments, sort_keys=True).encode()).digest()
+    return ListeningTranscript(metadata if isinstance(metadata, dict) else {}, len(segments), duration, digest)
+
+
+def listening_identity(result: Path) -> tuple[bytes, str] | None:
+    if result.name.endswith(".dialogue.json"):
+        result = result.with_name(result.name.removesuffix(".dialogue.json") + ".json")
+    try:
+        info = result.stat()
+        transcript = listening_transcript(result, info.st_mtime_ns, info.st_size)
+    except OSError:
+        return None
+    if transcript is None:
+        return None
+    return transcript.segments_digest, str(transcript.metadata.get("transcript_revision") or "")
 
 
 class SoftBackground(QWidget):
@@ -1317,6 +1369,7 @@ class HistoryRowDelegate(QStyledItemDelegate):
     group_role = Qt.ItemDataRole.UserRole + 2
     expansion_role = Qt.ItemDataRole.UserRole + 3
     opacity_role = Qt.ItemDataRole.UserRole + 4
+    depth_role = Qt.ItemDataRole.UserRole + 5
 
     @staticmethod
     def _font(option, role: str) -> QFont:
@@ -1348,9 +1401,8 @@ class HistoryRowDelegate(QStyledItemDelegate):
             row = QRect(option.rect)
             row.setHeight(self._row_height(option, index))
             row.adjust(3, 1, -5, -1)
-            # Keep leaf titles aligned beneath the disclosure label while the
-            # highlight still spans the complete clickable row.
-            body = row.adjusted(26, 0, -10, 0)
+            depth = index.data(self.depth_role) or 0
+            body = row.adjusted(10 + 16 * depth, 0, -10, 0)
             display = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
             if not index.data(Qt.ItemDataRole.UserRole):
                 centered = index.data(Qt.ItemDataRole.TextAlignmentRole) == Qt.AlignmentFlag.AlignCenter
@@ -1454,6 +1506,8 @@ class HistoryLibrary(QWidget):
         heading.addWidget(self.new_transcription_button)
         layout.addLayout(heading)
         self._records: list[TranscriptionRecord] = []
+        self._cloud_folders: dict[str, Path] = {}
+        self._folders: set[tuple[str, ...]] = set()
         self.search = QLineEdit()
         self.search.setObjectName("historySearch")
         self.search.setClearButtonEnabled(True)
@@ -1508,9 +1562,44 @@ class HistoryLibrary(QWidget):
             added = float("-inf")
         return added, record.id
 
-    def set_records(self, records: list[TranscriptionRecord]) -> None:
+    def set_records(
+        self, records: list[TranscriptionRecord], *,
+        cloud_folders: dict[str, Path] | None = None,
+        folders: set[tuple[str, ...]] | None = None,
+    ) -> None:
         self._records = records
+        self._cloud_folders = cloud_folders or {}
+        self._folders = folders or set()
         self._filter_records()
+
+    def cloud_folder(self, record_id: str) -> Path | None:
+        return self._cloud_folders.get(record_id)
+
+    def _category(self, record: TranscriptionRecord) -> tuple[str, ...]:
+        folder = self.cloud_folder(record.id)
+        if folder is not None and folder.is_relative_to(CLOUD_RECORDINGS_DIR):
+            return folder.parent.relative_to(CLOUD_RECORDINGS_DIR).parts
+        return ()
+
+    @staticmethod
+    def _record_date(record: TranscriptionRecord) -> tuple[str, date | None]:
+        if record.published_on:
+            try:
+                return record.programme or "other", date.fromisoformat(record.published_on)
+            except ValueError:
+                pass
+        folder = Path(record.result_path).parent.name
+        for programme in BBC_PROGRAMMES:
+            prefix = programme.folder_prefix + "-"
+            if folder.startswith(prefix):
+                return programme.slug, episode_date(folder.removeprefix(prefix))
+        return record.programme or "other", None
+
+    def _record_order(self, entry: tuple[TranscriptionRecord, date | None]) -> tuple:
+        record, published = entry
+        added, identity = self._added_order(record)
+        effective = datetime.combine(published, datetime.min.time()).timestamp() if published else added
+        return effective, added, identity
 
     @Slot()
     def _search_changed(self) -> None:
@@ -1521,57 +1610,76 @@ class HistoryLibrary(QWidget):
     @Slot()
     def _filter_records(self) -> None:
         query = self.search.text().strip().casefold()
-        records = [record for record in self._records if query in record.title.casefold()]
         collapsed = self._search_collapsed_groups if query else self._collapsed_groups
         source = self.source_filter.currentData()
         current_id = self._current_record_id()
         offset = self.record_list.verticalScrollBar().value()
         for animation in self._group_animations:
             animation.stop()
+            animation.valueChanged.disconnect()
+            animation.finished.disconnect()
+            animation.parent().toggled.disconnect()
         self._group_animations.clear()
         self.record_list.clear()
-        grouped: dict[str, list[tuple[TranscriptionRecord, date | None]]] = {
-            programme.slug: [] for programme in BBC_PROGRAMMES
+        grouped: dict[tuple[str, ...], list[tuple[TranscriptionRecord, date | None]]] = {}
+        visible_folders = {
+            folder for folder in self._folders
+            if source is None and (not query or query in "/".join(folder).casefold())
         }
-        other = []
-        for record in records:
-            folder = Path(record.result_path).parent.name
-            for programme in BBC_PROGRAMMES:
-                prefix = programme.folder_prefix + "-"
-                code = folder.removeprefix(prefix)
-                if folder != code and len(code) == 6 and code.isascii() and code.isdecimal():
-                    grouped[programme.slug].append((record, episode_date(code)))
-                    break
-            else:
-                other.append(record)
+        for record in self._records:
+            programme, published = self._record_date(record)
+            category = self._category(record)
+            if source is not None and source != programme:
+                continue
+            if query not in record.title.casefold() and query not in "/".join(category).casefold():
+                continue
+            grouped.setdefault(category, []).append((record, published))
+            if category:
+                visible_folders.add(category)
+        folders_by_parent: dict[tuple[str, ...], set[tuple[str, ...]]] = {}
+        for folder in visible_folders:
+            for depth in range(1, len(folder) + 1):
+                folders_by_parent.setdefault(folder[:depth - 1], set()).add(folder[:depth])
 
         first_item = selected_item = None
 
-        def add_records(group: str, title: str, section: list[tuple[TranscriptionRecord, date | None]]) -> None:
+        def add_rows(category: tuple[str, ...], ancestors: tuple[str, ...]) -> list[tuple[QListWidgetItem, tuple[str, ...]]]:
             nonlocal first_item, selected_item
-            if not section:
-                return
+            entries = []
+            for folder in sorted(folders_by_parent.get(category, ()), key=lambda path: (path[-1].casefold(), path[-1])):
+                entries.extend(add_folder(folder, ancestors))
+            hidden = any(group in collapsed for group in ancestors)
+            for record, published in sorted(grouped.get(category, ()), key=self._record_order, reverse=True):
+                item = self._record_item(record, published)
+                item.setData(HistoryRowDelegate.depth_role, len(category))
+                self.record_list.addItem(item)
+                item.setHidden(hidden)
+                entries.append((item, ancestors))
+                if not hidden:
+                    first_item = first_item or item
+                    if record.id == current_id:
+                        selected_item = item
+            return entries
+
+        def add_folder(
+            category: tuple[str, ...], ancestors: tuple[str, ...],
+        ) -> list[tuple[QListWidgetItem, tuple[str, ...]]]:
+            group = "folder/" + "/".join(category)
+            title = category[-1]
             heading = QListWidgetItem(title)
             heading.setFlags(Qt.ItemFlag.ItemIsEnabled)
             heading.setData(HistoryRowDelegate.group_role, group)
             self.record_list.addItem(heading)
-            toggle = TreeDisclosureButton(title)
+            heading.setHidden(any(folder in collapsed for folder in ancestors))
+            toggle = TreeDisclosureButton(title, depth=len(category) - 1)
             toggle.setObjectName("historyDisclosure")
             toggle.setAccessibleName(title)
-            toggle.setCheckable(True)
             self.record_list.setItemWidget(heading, toggle)
-            entries: list[QListWidgetItem] = []
-            for record, published in section:
-                item = self._record_item(record, published)
-                self.record_list.addItem(item)
-                entries.append(item)
-                if first_item is None and group not in collapsed:
-                    first_item = item
-                if record.id == current_id and group not in collapsed:
-                    selected_item = item
+            entries = add_rows(category, (*ancestors, group))
+            animated_rows: list[QListWidgetItem] = []
 
             def update_heading(expanded: bool) -> None:
-                toggle.setToolTip("收起栏目" if expanded else "展开栏目")
+                toggle.setToolTip("收起文件夹" if expanded else "展开文件夹")
 
             animation = QVariantAnimation(toggle)
             animation.setDuration(SIDEBAR_ANIMATION_MS)
@@ -1581,28 +1689,35 @@ class HistoryLibrary(QWidget):
             self._group_animations.append(animation)
 
             def resize_rows(fraction: float) -> None:
-                for item in entries:
+                for item in animated_rows:
                     item.setData(HistoryRowDelegate.expansion_role, fraction)
                     item.setData(HistoryRowDelegate.opacity_role, fraction)
                 self.record_list.doItemsLayout()
 
             def finish_expansion() -> None:
                 if not toggle.isChecked():
-                    for item in entries:
+                    for item in animated_rows:
                         item.setHidden(True)
 
             animation.valueChanged.connect(resize_rows)
             animation.finished.connect(finish_expansion)
 
             def toggle_group(expanded: bool) -> None:
+                for other in self._group_animations:
+                    if other is not animation and other.state() == QVariantAnimation.State.Running:
+                        end = other.duration() if other.direction() == QVariantAnimation.Direction.Forward else 0
+                        other.setCurrentTime(end)
                 if expanded:
                     collapsed.discard(group)
                 else:
                     collapsed.add(group)
                 update_heading(expanded)
                 was_running = animation.state() == QVariantAnimation.State.Running
+                if not was_running:
+                    animated_rows[:] = [item for item, parents in entries
+                                        if all(parent == group or parent not in collapsed for parent in parents)]
                 if expanded and not was_running:
-                    for item in entries:
+                    for item in animated_rows:
                         item.setData(HistoryRowDelegate.expansion_role, 0.0)
                         item.setData(HistoryRowDelegate.opacity_role, 0.0)
                         item.setHidden(False)
@@ -1617,21 +1732,12 @@ class HistoryLibrary(QWidget):
             expanded = group not in collapsed
             toggle.setChecked(expanded)
             update_heading(expanded)
-            for item in entries:
-                item.setHidden(not expanded)
             toggle.toggled.connect(toggle_group)
+            return [(heading, ancestors), *entries]
 
-        for programme in BBC_PROGRAMMES:
-            if source is None or source == programme.slug:
-                episodes = sorted(
-                    grouped[programme.slug],
-                    key=lambda entry: (entry[1] or date.min, self._added_order(entry[0])),
-                    reverse=True,
-                )
-                add_records(programme.slug, f"BBC · {programme.title}", episodes)
-        if source is None or source == "other":
-            added = sorted(other, key=self._added_order, reverse=True)
-            add_records("other", "其他转写", [(record, None) for record in added])
+        add_rows((), ())
+        # Release the recursive closures before Qt destroys rows on the next refresh.
+        del add_rows, add_folder
         if item := selected_item or first_item:
             self.record_list.setCurrentItem(item)
         elif self.record_list.count() == 0:
@@ -1679,14 +1785,18 @@ class HistoryLibrary(QWidget):
         retranscribe = menu.addAction("重新转写…")
         rename = menu.addAction("修改标题…")
         menu.addSeparator()
-        remove = menu.addAction("移除记录…")
+        folder = self.cloud_folder(record_id)
+        location = menu.addAction("在 Finder 中显示" if folder is not None else "移除记录…")
         action = menu.exec(self.record_list.viewport().mapToGlobal(position))
         if action == retranscribe:
             self.retranscribe_requested.emit(str(record_id))
         elif action == rename:
             self.rename_requested.emit(str(record_id))
-        elif action == remove:
-            self.remove_requested.emit(str(record_id))
+        elif action == location:
+            if folder is not None:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+            else:
+                self.remove_requested.emit(str(record_id))
 
 
 @dataclass
@@ -1849,6 +1959,7 @@ class MainWindow(QMainWindow):
         self.media_player.seekableChanged.connect(self._apply_pending_seek)
         self.media_player.errorOccurred.connect(self._on_player_error)
         self._restore_settings()
+        self._refresh_library()
 
     def _build_ui(self) -> None:
         file_menu = self.menuBar().addMenu("文件")
@@ -1873,7 +1984,7 @@ class MainWindow(QMainWindow):
         self.library_splitter = SidebarSplitter(Qt.Orientation.Horizontal)
         self.library_splitter.setChildrenCollapsible(False)
         self.library = HistoryLibrary(
-            self.history_store.list_records(),
+            [],
             collapsed_groups=self.settings.value("historyCollapsedGroups", [], type=list),
         )
         self.library.collapsed_groups_changed.connect(
@@ -2779,6 +2890,8 @@ class MainWindow(QMainWindow):
         self._workspace_buttons.button(index).setChecked(True)
         page = self._workspace_stack.currentWidget()
         listening = page is self.library_splitter
+        if listening:
+            self._refresh_library()
         self.library_toggle.setVisible(listening)
         self.header_title.setVisible(listening)
         self.task_button.setVisible(listening)
@@ -3189,14 +3302,24 @@ class MainWindow(QMainWindow):
 
     def _bbc_result(self, identity: str, programme: BBCProgramme = SIX_MINUTE_ENGLISH) -> Path | None:
         folder = programme.episode_folder(identity)
+        published = episode_date(identity)
         candidates = [
+            Path(record.result_path) for record in self._history_catalog.values()
+            if HistoryLibrary._record_date(record) == (programme.slug, published)
+        ]
+        candidates.extend(
             Path(record.result_path) for record in self.history_store.list_records()
             if Path(record.result_path).parent.name == folder
-        ]
+        )
         candidates.extend(root / folder / "transcript.json" for root in (
             Path(self.output_edit.text()).expanduser(), RECORDINGS_DIR, CLOUD_RECORDINGS_DIR
         ))
-        for path in dict.fromkeys(candidates):
+        nested = (directory / "transcript.json" for directory in cloud_package_dirs(CLOUD_ROOT, CLOUD_RECORDINGS_DIR, folder))
+        visited: set[Path] = set()
+        for path in chain(candidates, nested):
+            if path in visited:
+                continue
+            visited.add(path)
             try:
                 payload = json.loads(path.read_text(encoding="utf-8"))
                 metadata = payload.get("metadata") if isinstance(payload, dict) else None
@@ -3206,7 +3329,7 @@ class MainWindow(QMainWindow):
                 if episode.get("programme", SIX_MINUTE_ENGLISH.slug) != programme.slug:
                     continue
                 _, source = self._parse_transcript_payload(payload)
-                if self._find_recorded_media(source, path):
+                if self._resolve_record_media(source, path, None):
                     return path
             except (OSError, ValueError):
                 continue
@@ -3217,10 +3340,14 @@ class MainWindow(QMainWindow):
         if key and (result := self._bbc_result(key[1], key[0])):
             try:
                 if self._open_existing_result_path(result):
-                    mobile_result = CLOUD_RECORDINGS_DIR / result.parent.name / "transcript.json"
-                    if not mobile_result.is_file():
+                    indexed = next((record for record in self.history_store.list_records()
+                                    if Path(record.result_path) == result.resolve()), None)
+                    if not is_cloud_record_file(result) and (
+                        indexed is None or self.library.cloud_folder(indexed.id) is None
+                    ):
                         media = Path(self.media_player.source().toLocalFile())
                         self._sync_bbc_record_in_reader(result, media)
+                        self._refresh_library()
                     return
             except (OSError, ValueError) as exc:
                 QMessageBox.warning(self, "无法打开 BBC 听读", str(exc))
@@ -3242,6 +3369,9 @@ class MainWindow(QMainWindow):
     def show_history(self) -> None:
         self.page_stack.setCurrentWidget(self.reader_page)
 
+    def _history_record(self, record_id: str) -> TranscriptionRecord | None:
+        return self._history_catalog.get(record_id) or self.history_store.get(record_id)
+
     @Slot(str)
     def _play_history_record(self, record_id: str) -> None:
         self._open_history_record(record_id, autoplay=True)
@@ -3249,7 +3379,7 @@ class MainWindow(QMainWindow):
     @Slot(str)
     def _open_history_record(self, record_id: str, *, autoplay: bool = False) -> None:
         previously_loaded = self._playing_key
-        record = self.history_store.get(record_id)
+        record = self._history_record(record_id)
         if record is None:
             self._refresh_library()
             return
@@ -3283,7 +3413,7 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def _prepare_retranscription(self, record_id: str) -> None:
-        if self.thread is not None or (record := self.history_store.get(record_id)) is None:
+        if self.thread is not None or (record := self._history_record(record_id)) is None:
             return
         previous = relocated_cloud_record_file(Path(record.result_path)).resolve()
         result = previous.with_name(self._result_title(previous) + ".json")
@@ -3293,7 +3423,7 @@ class MainWindow(QMainWindow):
             metadata = metadata if isinstance(metadata, dict) else {}
             media = self._resolve_record_media(metadata.get("source"), result, Path(record.media_path))
             cloud_result = None
-            if payload is not None and result.parent.parent not in (CLOUD_ROOT, CLOUD_RECORDINGS_DIR):
+            if payload is not None and not is_cloud_record_file(result):
                 items, _ = self._parse_transcript_payload(payload)
                 cache_path = self.translation_cache.path_for(items, metadata.get("transcript_revision"))
                 match = CloudTranslationSync.match_record(
@@ -3345,7 +3475,7 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def _rename_history_record(self, record_id: str) -> None:
-        record = self.history_store.get(record_id)
+        record = self._history_record(record_id)
         if record is None:
             self._refresh_library()
             return
@@ -3376,6 +3506,12 @@ class MainWindow(QMainWindow):
             return
 
         try:
+            if self.history_store.get(record_id) is None:
+                self.history_store.upsert(
+                    title=record.title, result_path=Path(record.result_path), media_path=Path(record.media_path),
+                    record_id=record.id, created_at=record.created_at, duration_seconds=record.duration_seconds,
+                    segment_count=record.segment_count, programme=record.programme, published_on=record.published_on,
+                )
             updated = self.history_store.rename_title(record_id, title)
         except OSError as exc:
             QMessageBox.critical(self, "无法修改标题", str(exc))
@@ -3413,7 +3549,97 @@ class MainWindow(QMainWindow):
         self._refresh_library()
 
     def _refresh_library(self) -> None:
-        self.library.set_records(self.history_store.list_records())
+        indexed = self.history_store.list_records()
+        folders: set[tuple[str, ...]] = set()
+        packages: dict[Path, tuple[Path, list[Path]]] = {}
+        packages_by_name: dict[str, list[Path]] = {}
+        packages_by_content: dict[tuple[tuple[bytes, str], str], list[Path]] = {}
+        for directory, package in cloud_tree(CLOUD_ROOT, CLOUD_RECORDINGS_DIR):
+            if package is not None:
+                packages[directory] = package
+                packages_by_name.setdefault(directory.name, []).append(directory)
+                result, media = package
+                if identity := listening_identity(result):
+                    for audio in media:
+                        packages_by_content.setdefault((identity, audio.name), []).append(directory)
+            elif directory != CLOUD_RECORDINGS_DIR:
+                folders.add(directory.relative_to(CLOUD_RECORDINGS_DIR).parts)
+
+        catalog: dict[str, TranscriptionRecord] = {}
+        locations: dict[str, Path] = {}
+        claimed: set[Path] = set()
+        # A record already indexed at the package's current path takes precedence.
+        indexed.sort(key=lambda record: Path(record.result_path).parent not in packages)
+        for record in indexed:
+            result = Path(record.result_path)
+            media = Path(record.media_path)
+            folder = result.parent
+            package = packages.get(folder)
+            if package is None:
+                matches = packages_by_name.get(folder.name, ())
+                if len(matches) == 1:
+                    candidate = matches[0]
+                    if is_cloud_record_file(result) or (
+                        is_cloud_record_file(media) and media.parent.name == candidate.name
+                    ):
+                        folder, package = candidate, packages[candidate]
+                if package is None and packages_by_content and (identity := listening_identity(result)):
+                    copies = packages_by_content.get((identity, media.name), ())
+                    if len(copies) == 1:
+                        folder = copies[0]
+                        package = packages[folder]
+            if package is None:
+                if not is_cloud_record_file(result) or result.is_file():
+                    catalog[record.id] = record
+                continue
+            if folder in claimed:
+                continue
+            claimed.add(folder)
+            locations[record.id] = folder
+            cloud_result, cloud_media = package
+            if not result.is_file() or folder.name != result.parent.name:
+                relocated = folder / result.name
+                result = relocated if is_cloud_record_file(result) and relocated.is_file() else cloud_result
+            if not media.is_file():
+                media = next((path for path in cloud_media if path.name == media.name), cloud_media[0])
+            discovered = self._cloud_history_record(cloud_result, cloud_media)
+            catalog[record.id] = replace(
+                record, result_path=str(result), media_path=str(media),
+                programme=record.programme or (discovered.programme if discovered else ""),
+                published_on=record.published_on or (discovered.published_on if discovered else ""),
+            )
+
+        for folder, (result, media) in packages.items():
+            if folder not in claimed and (record := self._cloud_history_record(result, media)) is not None:
+                catalog[record.id] = record
+                locations[record.id] = folder
+        self._history_catalog = catalog
+        self.library.set_records(list(catalog.values()), cloud_folders=locations, folders=folders)
+
+    @staticmethod
+    def _cloud_history_record(result: Path, media: list[Path]) -> TranscriptionRecord | None:
+        try:
+            info = result.stat()
+            summary = listening_transcript(result, info.st_mtime_ns, info.st_size)
+        except OSError:
+            return None
+        if summary is None:
+            return None
+        metadata = summary.metadata
+        programme, published_on = programme_details(metadata)
+        episode = metadata.get("bbc_episode")
+        title = episode.get("title") if isinstance(episode, dict) else metadata.get("title")
+        source = metadata.get("source")
+        source_name = Path(source).name if isinstance(source, str) else ""
+        audio = next((path for path in media if path.name == source_name), media[0])
+        added = datetime.fromtimestamp(getattr(info, "st_birthtime", info.st_mtime)).astimezone().isoformat()
+        return TranscriptionRecord(
+            id=uuid5(NAMESPACE_URL, result.as_uri()).hex,
+            title=title.strip() if isinstance(title, str) and title.strip() else result.parent.name,
+            result_path=str(result), media_path=str(audio), created_at=added, last_opened_at=added,
+            duration_seconds=summary.duration, segment_count=summary.segment_count,
+            programme=programme, published_on=published_on,
+        )
 
     def _register_history_record(
         self,
@@ -3439,6 +3665,13 @@ class MainWindow(QMainWindow):
         if not isinstance(title, str) or not title.strip():
             title = self._result_title(result_path)
         try:
+            programme, published_on = programme_details(metadata)
+            previous = self._history_catalog.get(record_id) if record_id is not None else None
+            if previous is None and record_id is None and is_cloud_record_file(result_path):
+                previous = next((record for record in self._history_catalog.values()
+                                 if Path(record.result_path).resolve() == result_path), None)
+                if previous is not None:
+                    record_id = previous.id
             record = self.history_store.upsert(
                 title=title,
                 result_path=result_path,
@@ -3448,6 +3681,9 @@ class MainWindow(QMainWindow):
                 language=str(metadata.get("language", "")),
                 model=str(metadata.get("model", "")),
                 record_id=record_id,
+                created_at=previous.created_at if previous else None,
+                programme=programme,
+                published_on=published_on,
             )
             self._refresh_library()
             return record
@@ -3528,12 +3764,15 @@ class MainWindow(QMainWindow):
         if not isinstance(recorded_source, str) or not recorded_source or is_url(recorded_source):
             return None
         source_path = Path(recorded_source).expanduser()
-        candidates = [result_path.parent / source_path.name, relocated_cloud_record_file(source_path)]
+        candidates = [result_path.parent / source_path.name]
         if not source_path.is_absolute():
             candidates.insert(0, result_path.parent / source_path)
         for candidate in candidates:
             if candidate.is_file():
                 return candidate.resolve()
+        candidate = relocated_cloud_record_file(source_path)
+        if candidate.is_file():
+            return candidate.resolve()
         return None
 
     def _resolve_record_media(
@@ -3544,7 +3783,7 @@ class MainWindow(QMainWindow):
             candidate = relocated_cloud_record_file(fallback_media)
             if candidate.is_file():
                 media_path = candidate.resolve()
-        if media_path is None and result_path.parent.parent in (CLOUD_ROOT, CLOUD_RECORDINGS_DIR):
+        if media_path is None and is_cloud_record_file(result_path):
             candidates = [file for file in result_path.parent.iterdir()
                           if file.is_file() and file.suffix.lower() in MEDIA_EXTENSIONS]
             if len(candidates) == 1:
@@ -4074,6 +4313,7 @@ class MainWindow(QMainWindow):
 
     def _marks_foreground(self, state):
         if state == Qt.ApplicationState.ApplicationActive:
+            self._refresh_library()
             self._sync_marks()
 
     def _sync_marks(self):
@@ -4642,7 +4882,7 @@ class MainWindow(QMainWindow):
             self.settings.remove(mark_key + "-v2")
             self.settings.setValue(mark_key + "-migrated", True)
         self._deferred_preview_translations.clear()
-        old_record = self.history_store.get(task.record_id)
+        old_record = self._history_record(task.record_id)
         title = old_record.title if old_record else None
         self._register_history_record(
             task.result, media, items, metadata, title=title, record_id=task.record_id,

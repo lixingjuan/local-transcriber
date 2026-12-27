@@ -61,6 +61,21 @@ struct Transcript: Decodable {
         let duration_seconds: Double?
         let bbc_episode: BBCEpisode?
         let transcript_revision: String?
+        let title: String?
+        let source: String?
+        let published_date: String?
+        let published_at: String?
+
+        var publishedDate: Date? {
+            for value in [published_date, published_at].compactMap({ $0 }) {
+                let day = String(value.prefix(10))
+                if day.count == 10,
+                   let date = try? Date.ISO8601FormatStyle(timeZone: .gmt).year().month().day().parse(day) {
+                    return date
+                }
+            }
+            return nil
+        }
     }
     let metadata: Metadata?
     let chapters: [Chapter]?
@@ -236,16 +251,17 @@ struct SentenceRepeatProgress {
     @Published private(set) var recordLoadError: String?
     @Published private(set) var records: [SavedRecord] = [] {
         didSet {
-            cachedRecordSections = nil
+            cachedListeningLibrary = nil
             updateNextTrackCommand()
         }
     }
     @Published private(set) var cloudRecords: [SavedRecord] = [] {
         didSet {
-            cachedRecordSections = nil
+            cachedListeningLibrary = nil
             updateNextTrackCommand()
         }
     }
+    private var cloudFolders: [[String]] = []
     @Published var cloudConnected = false
     @Published private(set) var refreshingCloudRecords = false
     @Published private var finishedInitialCloudScan = false
@@ -267,29 +283,13 @@ struct SentenceRepeatProgress {
     private var sentenceRepeat: SentenceRepeatProgress?
     private var cloudRefreshTask: Task<Void, Never>?
     private var cloudTranslationMigration: Task<Void, Never>?
-    private var cachedRecordSections: RecordListSections?
+    private var cachedListeningLibrary: ListeningLibrary?
 
-    fileprivate var recordSections: RecordListSections {
-        if let cachedRecordSections { return cachedRecordSections }
-
-        let bbcRecords = Dictionary(grouping: (cloudRecords + records).filter(\.isBBC), by: \.bbcProgramme)
-        let bbc = BBCProgramme.allCases.compactMap { programme -> RecordListSection? in
-            guard let episodes = bbcRecords[programme] else { return nil }
-            return RecordListSection(id: programme.rawValue, title: programme.title,
-                                     records: SavedRecord.newestEpisodesFirst(episodes))
-        }
-        var other: [RecordListSection] = []
-        let otherCloudRecords = cloudRecords.filter { !$0.isBBC }
-        if !otherCloudRecords.isEmpty {
-            other.append(RecordListSection(id: "icloud", title: "iCloud 记录", records: otherCloudRecords))
-        }
-        let otherLocalRecords = records.filter { !$0.isBBC }
-        if !otherLocalRecords.isEmpty {
-            other.append(RecordListSection(id: "local", title: "本机已导入", records: otherLocalRecords))
-        }
-        let sections = RecordListSections(bbc: bbc, other: other)
-        cachedRecordSections = sections
-        return sections
+    fileprivate var listeningLibrary: ListeningLibrary {
+        if let cachedListeningLibrary { return cachedListeningLibrary }
+        let library = ListeningLibrary(cloudFolders: cloudFolders, records: cloudRecords + records)
+        cachedListeningLibrary = library
+        return library
     }
 
     var audioDuration: TimeInterval? {
@@ -298,8 +298,7 @@ struct SentenceRepeatProgress {
     }
 
     private func nextRecord(after record: SavedRecord) -> SavedRecord? {
-        let sections = recordSections
-        let ordered = (sections.bbc + sections.other).flatMap(\.records)
+        let ordered = listeningLibrary.orderedRecordings()
         guard let index = ordered.firstIndex(where: { $0.isSameRecording(as: record) }) else { return nil }
         return ordered.dropFirst(index + 1).first { !$0.isSameRecording(as: record) }
     }
@@ -381,11 +380,24 @@ struct SentenceRepeatProgress {
                 }
                 await self?.synchronizeListeningProgress()
                 try Task.checkCancellation()
+                self?.cloudFolders = result.folders
                 self?.cloudRecords = result.records
                 if let reader = self, let selected = reader.selectedRecord,
-                   let replacement = result.records.first(where: { $0.recordingKey == selected.recordingKey }),
-                   let revision = replacement.transcriptRevision, revision != selected.transcriptRevision {
-                    reader.selectRecording(replacement)
+                   let replacement = result.records.first(where: { $0.recordingKey == selected.recordingKey }) {
+                    if let revision = replacement.transcriptRevision, revision != selected.transcriptRevision {
+                        reader.selectRecording(replacement)
+                    } else if replacement.cloudFolder != selected.cloudFolder {
+                        if reader.loadingRecord || reader.recordLoadError != nil {
+                            reader.selectRecording(replacement)
+                        } else {
+                            var relocated = selected
+                            relocated.cloudFolder = replacement.cloudFolder
+                            reader.selectedRecord = relocated
+                            if reader.openRecord?.isSameRecording(as: selected) == true {
+                                reader.openRecord = relocated
+                            }
+                        }
+                    }
                 }
                 self?.cloudConnected = true
                 self?.refreshingCloudRecords = false
@@ -439,35 +451,52 @@ struct SentenceRepeatProgress {
     private nonisolated static func cloudRecordFolder(_ path: String, in root: URL) -> URL {
         let listedFolder = root.appendingPathComponent(path, isDirectory: true)
         if !path.contains("/") && !FileManager.default.fileExists(atPath: listedFolder.path) {
-            return root.appendingPathComponent("转写资料", isDirectory: true).appendingPathComponent(path, isDirectory: true)
+            return root.appendingPathComponent(CloudListeningFiles.directoryName, isDirectory: true)
+                .appendingPathComponent(path, isDirectory: true)
         }
         return listedFolder
     }
 
     private nonisolated static func readCloudRecords(bookmark: Data) throws
-        -> (records: [SavedRecord], renewedBookmark: Data?, translationMigrations: [TranslationSyncCandidate]) {
+        -> (records: [SavedRecord], folders: [[String]], renewedBookmark: Data?,
+            translationMigrations: [TranslationSyncCandidate]) {
         var stale = false
         let root = try URL(resolvingBookmarkData: bookmark, options: .withoutUI, relativeTo: nil, bookmarkDataIsStale: &stale)
         guard root.startAccessingSecurityScopedResource() else { throw CocoaError(.fileReadNoPermission) }
         defer { root.stopAccessingSecurityScopedResource() }
         let files = FileManager.default
-        let grouped = root.appendingPathComponent("转写资料", isDirectory: true)
-        let legacy = try files.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])
-            .filter { $0.lastPathComponent != "转写资料" }
-        let organized = (try? files.contentsOfDirectory(at: grouped, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])) ?? []
+        let scan = try CloudListeningFiles.scan(in: root)
         var found: [SavedRecord] = []
-        var foundNames = Set<String>()
+        var organizedKeys = Set<String>()
         var migrations: [TranslationSyncCandidate] = []
-        for folder in organized + legacy where (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+        for package in scan.packages {
             try Task.checkCancellation()
-            let contents = (try? files.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
-            guard let json = contents.first(where: { $0.lastPathComponent == "transcript.json" }) ?? contents.first(where: { $0.pathExtension.lowercased() == "json" && !$0.lastPathComponent.hasSuffix(".dialogue.json") }),
-                  let audio = contents.first(where: { ["mp3", "m4a", "wav", "aac", "aiff"].contains($0.pathExtension.lowercased()) }) else { continue }
-            guard foundNames.insert(folder.lastPathComponent).inserted else { continue }
-            let relativeFolder = folder.deletingLastPathComponent() == grouped
-                ? "转写资料/\(folder.lastPathComponent)" : folder.lastPathComponent
+            let folder = package.directory
+            let json = package.transcript
+            let relativeFolder = package.path.joined(separator: "/")
             let data = try? Data(contentsOf: json)
             let transcript = data.flatMap { try? JSONDecoder().decode(Transcript.self, from: $0) }
+            let metadata = transcript?.metadata
+            let sourceName = metadata?.source.map { URL(fileURLWithPath: $0).lastPathComponent }
+            guard let audio = package.audio.first(where: { $0.lastPathComponent == sourceName }) ?? package.audio.first else { continue }
+            let episode = metadata?.bbc_episode
+            let title = [episode?.title, metadata?.title].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty } ?? folder.lastPathComponent
+            let keys: Set<URLResourceKey> = [.creationDateKey, .contentModificationDateKey]
+            let transcriptDates = try? json.resourceValues(forKeys: keys)
+            let folderDates = try? folder.resourceValues(forKeys: keys)
+            var record = SavedRecord(
+                id: UUID(), title: title, jsonName: json.lastPathComponent, audioName: audio.lastPathComponent,
+                addedAt: transcriptDates?.creationDate ?? folderDates?.creationDate ?? transcriptDates?.contentModificationDate ?? .distantPast,
+                cloudFolder: relativeFolder, bbcEpisodeID: episode.map { $0.id ?? "" },
+                bbcProgrammeSlug: episode?.programme, transcriptRevision: metadata?.transcript_revision,
+                explicitPublishedDate: metadata?.publishedDate
+            )
+            if package.path.count > 1 {
+                organizedKeys.insert(record.recordingKey)
+            } else if organizedKeys.contains(record.recordingKey) {
+                continue
+            }
             var hasTranslation = transcript?.hasTranslation == true
             if let data, let transcript {
                 let fingerprint = CloudTranslations.fingerprint(data)
@@ -481,12 +510,14 @@ struct SentenceRepeatProgress {
                 let shared = CloudTranslations.directory(in: folder, fingerprint: fingerprint)
                 hasTranslation = hasTranslation || !local.isEmpty || files.fileExists(atPath: shared.path)
             }
-            let episode = transcript?.metadata?.bbc_episode
-            let episodeTitle = episode?.title
-            let title = episodeTitle.flatMap { $0.isEmpty ? nil : $0 } ?? folder.lastPathComponent
-            found.append(SavedRecord(id: UUID(uuidString: folder.lastPathComponent) ?? UUID(), title: title, jsonName: json.lastPathComponent, audioName: audio.lastPathComponent, addedAt: (try? folder.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date(), cloudFolder: relativeFolder, hasTranslation: hasTranslation, bbcEpisodeID: episode.map { $0.id ?? "" }, bbcProgrammeSlug: episode?.programme, transcriptRevision: transcript?.metadata?.transcript_revision))
+            record.hasTranslation = hasTranslation
+            found.append(record)
         }
-        return (found.sorted { $0.addedAt > $1.addedAt }, stale ? try root.bookmarkData() : nil, migrations)
+        let duplicates = Dictionary(grouping: found.indices, by: { found[$0].recordingKey }).values
+        for indices in duplicates where indices.count > 1 {
+            for index in indices { found[index].distinguishCloudPath = true }
+        }
+        return (found, scan.folders, stale ? try root.bookmarkData() : nil, migrations)
     }
 
     private nonisolated static func migrateCloudTranslations(
@@ -908,7 +939,13 @@ struct SentenceRepeatProgress {
             try jsonData.write(to: jsonURL, options: .atomic)
             let transcript = try JSONDecoder().decode(Transcript.self, from: jsonData)
             let episode = transcript.metadata?.bbc_episode
-            let record = SavedRecord(id: id, title: episode?.title ?? URL(fileURLWithPath: jsonSourceName).deletingPathExtension().lastPathComponent, jsonName: jsonName, audioName: audioName, addedAt: Date(), hasTranslation: transcript.hasTranslation, bbcEpisodeID: episode.map { $0.id ?? "" }, bbcProgrammeSlug: episode?.programme)
+            let record = SavedRecord(
+                id: id, title: episode?.title ?? transcript.metadata?.title
+                    ?? URL(fileURLWithPath: jsonSourceName).deletingPathExtension().lastPathComponent,
+                jsonName: jsonName, audioName: audioName, addedAt: Date(), hasTranslation: transcript.hasTranslation,
+                bbcEpisodeID: episode.map { $0.id ?? "" }, bbcProgrammeSlug: episode?.programme,
+                explicitPublishedDate: transcript.metadata?.publishedDate
+            )
             records.insert(record, at: 0)
             try JSONEncoder().encode(records).write(to: Self.recordsDirectory().appendingPathComponent("records.json"), options: .atomic)
             importedJSON = nil
@@ -1192,12 +1229,12 @@ struct ReaderView: View {
             }
             .coordinateSpace(name: "readerDrawer")
         }
-        .task { model.refreshCloudRecords() }
         .task(id: shouldLoadNotes) {
             if shouldLoadNotes { await notes.reload() }
         }
         .task(id: scenePhase) {
             guard scenePhase == .active else { return }
+            if !model.refreshingCloudRecords { model.refreshCloudRecords() }
             while !Task.isCancelled {
                 if !model.waitingForCloudContinuation {
                     await model.synchronizeListeningProgress()
@@ -1408,47 +1445,59 @@ private struct BookSelection {
     let rowID: String
 }
 
-private struct RecordListSection: Identifiable {
-    let id: String
-    let title: String
-    let records: [SavedRecord]
-}
-
-private struct RecordListSections {
-    let bbc: [RecordListSection]
-    let other: [RecordListSection]
-}
-
 private struct RecordPicker: View {
     @ObservedObject var model: ReaderModel
     let selectedRecord: SavedRecord?
     let select: (SavedRecord) -> Void
     @State private var showImporter = false
     @State private var showFolderImporter = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @AppStorage("recordPicker.collapsedSections") private var collapsedSections = ""
+    @State private var folder: [String] = []
 
     var body: some View {
-        let sections = model.recordSections
+        let library = model.listeningLibrary
+        let currentFolder = (0...folder.count).reversed().lazy.map { Array(folder.prefix($0)) }
+            .first(where: library.contains) ?? []
+        let folders = library.folders[currentFolder, default: []]
+        let records = library.recordings[currentFolder, default: []]
         VStack(spacing: 0) {
+            if let title = currentFolder.last {
+                Button {
+                    folder = Array(currentFolder.dropLast())
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "chevron.backward")
+                            .font(.subheadline.weight(.semibold))
+                            .accessibilityHidden(true)
+                        Text(title)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 18)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("返回\(currentFolder.dropLast().last ?? "转写记录")")
+                .accessibilityHint("当前文件夹：\(title)")
+                Divider()
+            }
             List {
                 if let error = model.error { Text(error).foregroundStyle(.red).font(.footnote) }
-                ForEach(sections.bbc) { section in
-                    recordSection(section)
-                }
-                if model.cloudRecords.isEmpty {
-                    Section {
-                        if model.refreshingCloudRecords {
-                            ProgressView("正在读取 iCloud 记录…")
-                        } else {
-                            ContentUnavailableView("尚无 iCloud 记录", systemImage: "icloud", description: Text("连接 iCloud Drive/声迹 文件夹，或先在电脑端完成一条新转写。"))
-                        }
+                if folders.isEmpty && records.isEmpty {
+                    if model.refreshingCloudRecords {
+                        ProgressView("正在读取 iCloud 记录…")
+                    } else if !currentFolder.isEmpty {
+                        ContentUnavailableView("此文件夹为空", systemImage: "folder")
+                    } else {
+                        ContentUnavailableView("暂无转写记录", systemImage: "icloud",
+                                               description: Text("连接 iCloud Drive/声迹 文件夹，或导入转写。"))
                     }
                 }
-                ForEach(sections.other) { section in
-                    recordSection(section)
-                }
+                ForEach(folders, id: \.self) { path in folderRow(path) }
+                ForEach(records, id: \.storageKey) { record in recordRow(record) }
             }
+            .id(currentFolder)
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
 
@@ -1476,6 +1525,9 @@ private struct RecordPicker: View {
             .padding(.top, 10)
             .padding(.bottom, 4)
         }
+        .onChange(of: currentFolder) { _, resolved in
+            if folder != resolved { folder = resolved }
+        }
         .fileImporter(isPresented: $showImporter, allowedContentTypes: [.json, .audio, .mp3], allowsMultipleSelection: true) { result in
             switch result { case .success(let urls): model.importFiles(urls); case .failure(let e): model.error = e.localizedDescription }
         }
@@ -1484,45 +1536,31 @@ private struct RecordPicker: View {
         }
     }
 
-    private func recordSection(_ section: RecordListSection) -> some View {
-        let collapsedKeys = Set(collapsedSections.split(separator: ",").map(String.init))
-        let isCollapsed = collapsedKeys.contains(section.id)
-        return Section {
-            Button {
-                var updatedKeys = collapsedKeys
-                if isCollapsed {
-                    updatedKeys.remove(section.id)
-                } else {
-                    updatedKeys.insert(section.id)
-                }
-                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
-                    collapsedSections = updatedKeys.sorted().joined(separator: ",")
-                }
-            } label: {
-                HStack(spacing: 8) {
-                    Text(section.title)
-                        .font(.footnote.weight(.semibold))
-                    Spacer(minLength: 8)
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .rotationEffect(.degrees(isCollapsed ? 0 : 90))
-                        .accessibilityHidden(true)
-                }
-                .foregroundStyle(.secondary)
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
+    private func folderRow(_ path: [String]) -> some View {
+        Button {
+            folder = path
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "folder")
+                    .foregroundStyle(.teal)
+                    .accessibilityHidden(true)
+                Text(path.last ?? "")
+                    .font(.body.weight(.medium))
+                    .multilineTextAlignment(.leading)
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.forward")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
             }
-            .buttonStyle(.plain)
-            .listRowInsets(EdgeInsets(top: 0, leading: 18, bottom: 0, trailing: 18))
-            .listRowBackground(Color.clear)
-            .listRowSeparator(.hidden)
-            .accessibilityAddTraits(.isHeader)
-            .accessibilityValue(isCollapsed ? "已收起" : "已展开")
-
-            if !isCollapsed {
-                ForEach(section.records, id: \.storageKey) { record in recordRow(record) }
-            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .listRowInsets(EdgeInsets(top: 0, leading: 18, bottom: 0, trailing: 18))
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
+        .accessibilityHint("打开文件夹")
     }
 
     private func recordRow(_ record: SavedRecord) -> some View {

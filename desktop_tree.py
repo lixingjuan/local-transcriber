@@ -316,9 +316,10 @@ class SidebarTree(QTreeWidget):
 class TreeDisclosureButton(QPushButton):
     """A full-width Codex folder row used by the listening tree."""
 
-    def __init__(self, title: str = "", parent=None) -> None:
+    def __init__(self, title: str = "", parent=None, *, depth: int = 0) -> None:
         super().__init__(parent)
         self._title = title
+        self._indent = depth * 16
         self._show_focus_ring = False
         self.setCheckable(True)
         self.setFlat(True)
@@ -363,18 +364,19 @@ class TreeDisclosureButton(QPushButton):
                 focused=self._show_focus_ring,
             )
             rtl = self.layoutDirection() == Qt.LayoutDirection.RightToLeft
-            icon_x = row.right() - 23 if rtl else row.left() + 8
+            icon_x = row.right() - 23 - self._indent if rtl else row.left() + 8 + self._indent
             draw_folder_icon(
                 painter, QRectF(icon_x, row.center().y() - 8, 16, 16), expanded=self.isChecked(),
             )
-            label = row.adjusted(32 if not rtl else 8, 0, -8 if not rtl else -32, 0)
+            label = row.adjusted(32 + self._indent if not rtl else 8, 0,
+                                 -8 if not rtl else -32 - self._indent, 0)
             font = QFont(self.font())
             font.setPixelSize(13)
             font.setWeight(QFont.Weight.Normal)
             painter.setFont(font)
             painter.setPen(TEXT_PRIMARY)
             visible = painter.fontMetrics().elidedText(
-                self._title, Qt.TextElideMode.ElideRight, label.width()
+                self._title, Qt.TextElideMode.ElideRight, max(0, label.width())
             )
             alignment = Qt.AlignmentFlag.AlignRight if rtl else Qt.AlignmentFlag.AlignLeft
             painter.drawText(label, alignment | Qt.AlignmentFlag.AlignVCenter, visible)

@@ -7,6 +7,7 @@ import logging
 import os
 import platform
 from hashlib import sha256
+from itertools import chain
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Lock
@@ -14,6 +15,8 @@ from typing import Callable
 from uuid import UUID, uuid4
 
 from PySide6.QtCore import QObject, QProcess, QThreadPool, Signal
+
+from listening_library import cloud_package_dirs
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -174,10 +177,14 @@ class CloudTranslationSync(QObject):
     ) -> tuple[Path, str, int] | None:
         # The iCloud copy rewrites metadata.source. Compare all segments first, then
         # hash the cloud copy's bytes so iOS can reuse its original local cache key.
-        folders = (grouped / record.parent.name, root / record.parent.name)
-        if record.parent in folders:
-            folders = (record.parent, *(folder for folder in folders if folder != record.parent))
+        parent = record.parent
+        nearby = (parent,) if parent.is_relative_to(grouped) or parent.parent == root else ()
+        folders = chain(nearby, cloud_package_dirs(root, grouped, parent.name))
+        visited: set[Path] = set()
         for folder in folders:
+            if folder in visited:
+                continue
+            visited.add(folder)
             for name in dict.fromkeys(("transcript.json", record.name)):
                 candidate = folder / name
                 if not candidate.is_file():

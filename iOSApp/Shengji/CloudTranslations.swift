@@ -27,6 +27,7 @@ enum CloudTranslations {
         let local = validated(local, segmentCount: segmentCount)
         if !manager.fileExists(atPath: directory.path) {
             guard !local.isEmpty else { return [:] }
+            guard manager.fileExists(atPath: folder.path) else { throw CocoaError(.fileNoSuchFile) }
             try manager.createDirectory(at: directory, withIntermediateDirectories: true)
         }
         let ownFile = directory.appendingPathComponent(deviceID.uuidString.lowercased() + suffix)

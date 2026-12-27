@@ -26,6 +26,8 @@ class TranscriptionRecord:
     language: str = ""
     model: str = ""
     title_is_custom: bool = False
+    programme: str = ""
+    published_on: str = ""
 
     @classmethod
     def from_dict(cls, value: object) -> TranscriptionRecord | None:
@@ -44,6 +46,8 @@ class TranscriptionRecord:
                 language=str(value.get("language", "")),
                 model=str(value.get("model", "")),
                 title_is_custom=value.get("title_is_custom") is True,
+                programme=str(value.get("programme") or ""),
+                published_on=str(value.get("published_on") or ""),
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -73,6 +77,9 @@ class HistoryStore:
         language: str = "",
         model: str = "",
         record_id: str | None = None,
+        created_at: str | None = None,
+        programme: str = "",
+        published_on: str = "",
     ) -> TranscriptionRecord:
         records = self._load()
         resolved_result = str(result_path.expanduser().resolve())
@@ -85,17 +92,19 @@ class HistoryStore:
         if existing is not None and title_is_custom:
             title = existing.title
         record = TranscriptionRecord(
-            id=existing.id if existing else uuid4().hex,
+            id=existing.id if existing else (record_id or uuid4().hex),
             title=title.strip() or result_path.stem,
             result_path=resolved_result,
             media_path=resolved_media,
-            created_at=existing.created_at if existing else now,
+            created_at=existing.created_at if existing else (created_at or now),
             last_opened_at=now,
             duration_seconds=max(0.0, float(duration_seconds)),
             segment_count=max(0, int(segment_count)),
             language=language,
             model=model,
             title_is_custom=title_is_custom,
+            programme=programme or (existing.programme if existing else ""),
+            published_on=published_on or (existing.published_on if existing else ""),
         )
         records = [item for item in records if item.id != record.id and item.result_path != resolved_result]
         records.append(record)
