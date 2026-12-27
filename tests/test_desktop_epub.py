@@ -216,6 +216,7 @@ class DesktopEPUBTests(unittest.TestCase):
             self.addCleanup(workspace.close)
             self.addCleanup(study.close)
             self.addCleanup(lookup.close)
+            self.enterContext(patch.object(lookup.detail, "play_pronunciations"))
             study.register_detail(lookup.detail)
             study.favorite_changed.connect(workspace.refresh_favorite_highlights)
             workspace.word_lookup_requested.connect(lambda word, _point: lookup.open_word(word, None, None, None))
@@ -236,11 +237,10 @@ class DesktopEPUBTests(unittest.TestCase):
             QTest.mouseDClick(workspace.preview.viewport(), Qt.MouseButton.LeftButton,
                              pos=workspace.preview.cursorRect(cursor).center())
             self.assertEqual(lookup.detail.current_word, "Reader")
-            self.assertEqual(workspace.preview.textCursor().selectedText(), "Reader")
+            self.assertTrue(context.store.is_favorite("Reader"))
             scroll.setValue(scroll.maximum() // 2)
             position = scroll.value()
             self.assertGreater(position, 0)
-            lookup.detail.favorite_button.click()
 
             self.assertFalse(workspace.preview.textCursor().hasSelection())
             self.assertEqual([item.cursor.selectedText() for item in workspace.preview.extraSelections()],
@@ -269,11 +269,10 @@ class DesktopEPUBTests(unittest.TestCase):
             QTest.mouseDClick(workspace.preview.viewport(), Qt.MouseButton.LeftButton,
                              pos=workspace.preview.cursorRect(cursor).center())
             self.assertEqual(lookup.detail.current_word, "reader")
-            self.assertEqual(workspace.preview.textCursor().selectedText(), "reader")
+            self.assertTrue(context.store.is_favorite("reader"))
             scroll.setValue(scroll.maximum() // 2)
             epub_position = scroll.value()
             self.assertGreater(epub_position, 0)
-            lookup.detail.favorite_button.click()
             self.assertFalse(workspace.preview.textCursor().hasSelection())
             self.assertEqual([item.cursor.selectedText() for item in workspace.preview.extraSelections()], ["reader"])
             self.assertEqual(scroll.value(), epub_position)

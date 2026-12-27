@@ -327,7 +327,6 @@ class VocabularyPaginationTests(unittest.TestCase):
 
             for detail, words in ((workspace.detail, workspace.words), (lookup.detail, lookup.results)):
                 with self.subTest(detail=detail):
-                    selected = words.currentItem()
                     self.assertEqual(detail.current_word, "went")
                     detail.body._receive_action(detail.body.token + '[1,"lemma","go"]')
 
@@ -335,11 +334,14 @@ class VocabularyPaginationTests(unittest.TestCase):
                     self.addCleanup(dialog.close)
                     self.assertTrue(dialog.isVisible())
                     self.assertEqual(dialog.detail.current_word, "go")
+                    self.assertEqual(dialog.detail.favorite_button.text(), "★ 已加入")
+                    self.assertEqual(self.store.favorite_count(), 2)
+                    self.assertEqual(workspace.textbooks.currentText(), "生词本（2 词）")
                     play.assert_called_once_with(dialog.detail)
                     play.reset_mock()
                     self.assertTrue(dialog.detail.back_button.isHidden())
                     self.assertEqual(detail.current_word, "went")
-                    self.assertIs(words.currentItem(), selected)
+                    self.assertEqual(words.currentItem().text(), "went")
                     dialog.close()
 
     def test_extension_display_preferences_apply_to_both_views_and_persist(self):

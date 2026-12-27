@@ -377,17 +377,22 @@ class WordDetail(QWidget):
         open_eudic(self.current_word, self, self._set_status)
 
     def _toggle_favorite(self):
-        if not self.current_word:
+        self._update_favorite(toggle=True)
+
+    def _update_favorite(self, *, toggle: bool) -> None:
+        word = self.current_word
+        if not word_key(word):
             return
         try:
-            favorite = self.store.set_favorite(
-                self.current_word, not self.store.is_favorite(self.current_word),
-            )
+            favorite = self.store.is_favorite(word)
+            if favorite and not toggle:
+                return
+            favorite = self.store.set_favorite(word, not favorite)
         except (OSError, sqlite3.Error) as error:
             self._set_status(f"无法更新生词本：{error}")
             return
-        self.set_favorite_state(self.current_word, favorite)
-        self.favorite_changed.emit(self.current_word, favorite)
+        self.set_favorite_state(word, favorite)
+        self.favorite_changed.emit(word, favorite)
 
     def set_favorite_state(self, word: str, favorite: bool) -> None:
         if word_key(word) != word_key(self.current_word):
@@ -743,14 +748,16 @@ class WordDetailDialog(QDialog):
         self._show_request(WordDetailRequest(
             word=word, source=source, chapter=chapter, sense_id=sense_id,
             fallback_to_global=True, autoplay=True,
-        ))
+        ), save_to_favorites=True)
         self.show()
         self.raise_()
         self.activateWindow()
 
-    def _show_request(self, request: WordDetailRequest):
+    def _show_request(self, request: WordDetailRequest, *, save_to_favorites: bool = False):
         self.detail.back_button.setVisible(bool(self.history))
         self.detail.show_request(request)
+        if save_to_favorites:
+            self.detail._update_favorite(toggle=False)
 
     def _follow(self, word: str, sense_id: str):
         current = self.detail.current_request
@@ -768,7 +775,7 @@ class WordDetailDialog(QDialog):
         self.history.append(replace(
             current, sense_id=sense[0] if sense else current.sense_id, autoplay=False,
         ))
-        self._show_request(request)
+        self._show_request(request, save_to_favorites=word_key(request.word) != word_key(current.word))
 
     def _go_back(self):
         if self.history:

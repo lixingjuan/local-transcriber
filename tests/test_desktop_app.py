@@ -115,15 +115,20 @@ class DesktopAppTests(unittest.TestCase):
 
     def test_reader_lookup_reuses_the_floating_word_detail(self):
         with tempfile.TemporaryDirectory() as directory:
-            settings = QSettings(str(Path(directory) / "settings.ini"), QSettings.Format.IniFormat)
-            window = MainWindow(settings=settings)
+            root = Path(directory)
+            settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
+            window = MainWindow(HistoryStore(root / "history.json"), settings=settings)
             self.addCleanup(window.close)
+            store = window.vocabulary_context.store
 
             with patch("desktop_vocabulary.WordDetail.play_pronunciations", autospec=True) as play:
                 window._open_reader_word("went", QPoint(100, 100))
                 dialog = window.reader_word_dialog
                 self.assertIsNotNone(dialog)
                 self.assertEqual(dialog.detail.current_word, "went")
+                self.assertTrue(store.is_favorite("went"))
+                dialog.detail.favorite_button.click()
+                self.assertFalse(store.is_favorite("went"))
                 play.assert_called_once_with(dialog.detail)
                 play.reset_mock()
 
@@ -134,11 +139,13 @@ class DesktopAppTests(unittest.TestCase):
                 self.assertIsNone(window.vocabulary_workspace.word_dialog)
                 self.assertEqual(dialog.pos(), position)
                 self.assertEqual(detail.current_word, "go")
+                self.assertTrue(store.is_favorite("go"))
                 play.assert_called_once_with(detail)
                 play.reset_mock()
                 self.assertFalse(detail.back_button.isHidden())
                 detail.back_button.click()
                 self.assertEqual(detail.current_word, "went")
+                self.assertFalse(store.is_favorite("went"))
                 self.assertTrue(detail.back_button.isHidden())
                 play.assert_not_called()
 
