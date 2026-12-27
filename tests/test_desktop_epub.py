@@ -8,8 +8,8 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QEvent, QPoint, QSettings, Qt
-from PySide6.QtGui import QContextMenuEvent, QTextCharFormat, QTextDocument
+from PySide6.QtCore import QBuffer, QEvent, QIODevice, QPoint, QSettings, Qt
+from PySide6.QtGui import QContextMenuEvent, QImage, QTextCharFormat, QTextDocument
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMenu
 
@@ -27,7 +27,7 @@ PNG = base64.b64decode(
 )
 
 
-def write_epub(path: Path, *, repeated_excerpt: bool = False) -> None:
+def write_epub(path: Path, *, repeated_excerpt: bool = False, cover: bytes = PNG) -> None:
     entries = {
         "mimetype": "application/epub+zip",
         "META-INF/container.xml": """
@@ -61,7 +61,7 @@ def write_epub(path: Path, *, repeated_excerpt: bool = False) -> None:
         "OPS/text/one.xhtml": """
             <html xmlns="http://www.w3.org/1999/xhtml"><body>
               <h1 id="opening">Chapter One</h1><p>Hello <em>reader</em>.</p>
-              <img src="../images/cover.png" alt="Cover"/><script>do not render</script>
+              <p><img src="../images/cover.png" alt="Cover"/></p><script>do not render</script>
             </body></html>
         """,
         "OPS/text/two.xhtml": """
@@ -69,7 +69,7 @@ def write_epub(path: Path, *, repeated_excerpt: bool = False) -> None:
               <div id="second-chapter"><h1 id="second-title">Chapter Two</h1><p id="closing">The end.</p></div>
             </body></html>
         """,
-        "OPS/images/cover.png": PNG,
+        "OPS/images/cover.png": cover,
     }
     if repeated_excerpt:
         entries["OPS/text/two.xhtml"] = entries["OPS/text/two.xhtml"].replace(
@@ -379,6 +379,41 @@ Text with `inline code`.
             preview.set_epub(read_epub(root / "book.epub"))
             self.app.processEvents()
             self.assertGreater(preview.viewport().width(), 1000)
+
+    def test_epub_cover_fits_initial_viewport_and_refits_on_resize(self):
+        image = QImage(900, 1200, QImage.Format.Format_RGB32)
+        image.fill(Qt.GlobalColor.white)
+        buffer = QBuffer()
+        self.assertTrue(buffer.open(QIODevice.OpenModeFlag.WriteOnly))
+        self.assertTrue(image.save(buffer, "PNG"))
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "book.epub"
+            write_epub(path, cover=bytes(buffer.data()))
+            preview = NotesPreview(root)
+            self.addCleanup(preview.close)
+            preview.resize(600, 500)
+            preview.set_epub(read_epub(path))
+            preview.show()
+
+            def cover_width():
+                self.app.processEvents()
+                self.assertEqual(preview.horizontalScrollBar().maximum(), 0)
+                block = preview.document().begin()
+                while block.isValid():
+                    if block.text().strip() == "\ufffc":
+                        self.assertTrue(block.blockFormat().alignment() & Qt.AlignmentFlag.AlignHCenter)
+                        return block.layout().lineAt(0).naturalTextWidth()
+                    block = block.next()
+                self.fail("Cover image was not rendered")
+
+            initial_width = cover_width()
+            self.assertGreater(initial_width, 200)
+            preview.resize(430, 500)
+            self.assertLess(cover_width(), initial_width)
+            preview.resize(1300, 500)
+            self.assertAlmostEqual(cover_width(), image.width(), delta=5)
 
     def test_workspace_hides_front_matter_and_duplicate_markdown_title(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -181,7 +181,7 @@ class NotesPreview(QTextBrowser):
         self.root = root.resolve()
         self._epub_resources: dict[str, QImage] = {}
         self._markdown_layout = False
-        self._markdown_image_width = None
+        self._image_fit_width = None
         self._lookup_enabled = True
         self._favorite_selections: list[QTextEdit.ExtraSelection] = []
         self._find_selection: QTextEdit.ExtraSelection | None = None
@@ -199,7 +199,7 @@ class NotesPreview(QTextBrowser):
         self.document().setBaseUrl(QUrl.fromLocalFile(str(path)))
         contents: list[ContentsEntry] = []
         self.setHtml(_render_markdown(source, contents))
-        self._markdown_image_width = None
+        self._image_fit_width = None
         for frame in _quote_frames(self.document().rootFrame()):
             frame_format = frame.frameFormat()
             frame_format.setPadding(QUOTE_FRAME_PADDING)
@@ -208,7 +208,7 @@ class NotesPreview(QTextBrowser):
             frame.setFrameFormat(frame_format)
         self._markdown_layout = True
         self._update_reader_width()
-        self._fit_markdown_images()
+        self._fit_reader_images()
         self.moveCursor(QTextCursor.MoveOperation.Start)
         return contents
 
@@ -227,6 +227,7 @@ class NotesPreview(QTextBrowser):
         self._markdown_layout = False
         self._lookup_enabled = True
         self._epub = book
+        self._image_fit_width = None
         self._epub_blocks = None
         self._excerpt_marks = []
         self._excerpt_selections = []
@@ -237,6 +238,7 @@ class NotesPreview(QTextBrowser):
         }
         self.document().setBaseUrl(QUrl())
         self.setHtml(book.render(translations or {}, show_translations=show_translations))
+        self._fit_reader_images()
         self.moveCursor(QTextCursor.MoveOperation.Start)
 
     def clear_epub(self) -> None:
@@ -452,7 +454,12 @@ class NotesPreview(QTextBrowser):
     def resizeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         super().resizeEvent(event)
         self._update_reader_width()
-        self._fit_markdown_images()
+        self._fit_reader_images()
+
+    def showEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        super().showEvent(event)
+        if self._epub is not None:
+            self._fit_reader_images()
 
     def paintEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         if self._markdown_layout:
@@ -492,14 +499,14 @@ class NotesPreview(QTextBrowser):
         margin = max(0, (self.width() - MARKDOWN_READER_WIDTH + 1) // 2)
         self.setViewportMargins(margin, 0, margin, 0)
 
-    def _fit_markdown_images(self) -> None:
-        if not self._markdown_layout:
+    def _fit_reader_images(self) -> None:
+        if not self._markdown_layout and (not self._epub_resources or not self.isVisible()):
             return
         # Reserve space for the scrollbar even when the images are still being laid out.
         width = max(1, self.maximumViewportSize().width() - self.verticalScrollBar().sizeHint().width())
-        if width == self._markdown_image_width:
+        if width == self._image_fit_width:
             return
-        self._markdown_image_width = width
+        self._image_fit_width = width
 
         document = self.document()
         images = []
@@ -534,6 +541,8 @@ class NotesPreview(QTextBrowser):
             block_format = block.blockFormat()
             # Proportional text leading otherwise adds a fraction of the image height.
             block_format.setLineHeight(100, QTextBlockFormat.LineHeightTypes.ProportionalHeight.value)
+            if self._epub is not None and block.text().strip() == "\ufffc":
+                block_format.setAlignment(Qt.AlignmentFlag.AlignHCenter)
             QTextCursor(block).setBlockFormat(block_format)
 
         # Measure each text block without the image forcing the document wider.
