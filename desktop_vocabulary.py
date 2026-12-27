@@ -161,17 +161,26 @@ class WordTitle(QLabel):
     def __init__(self):
         super().__init__()
         self.setTextFormat(Qt.TextFormat.PlainText)
-        self.setWordWrap(True)
-        policy = self.sizePolicy()
-        policy.setHorizontalPolicy(QSizePolicy.Policy.Ignored)
-        self.setSizePolicy(policy)
+        # Let long titles wrap in a narrow detail pane.
+        self.setMinimumWidth(1)
         self.set_word("")
 
     def set_word(self, word: str):
         self.word = word
+        self.setWordWrap(bool(word))
         self.setText(word or "背单词")
         self.setToolTip("双击复制" if word else "")
         self.setCursor(Qt.CursorShape.PointingHandCursor if word else Qt.CursorShape.ArrowCursor)
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        if self.wordWrap():
+            # Prefer the full title before the layout assigns space to the stretch.
+            text_width = self.fontMetrics().size(Qt.TextFlag.TextExpandTabs.value, self.text()).width()
+            margins = self.contentsMargins()
+            hint.setWidth(text_width + margins.left() + margins.right())
+            hint.setHeight(self.heightForWidth(hint.width()))
+        return hint
 
     def mouseDoubleClickEvent(self, event):
         if self.word and event.button() == Qt.MouseButton.LeftButton:
@@ -266,14 +275,15 @@ class WordDetail(QWidget):
         font.setBold(True)
         self.heading.setFont(font)
         heading_row = QHBoxLayout()
-        heading_row.addWidget(self.heading, 1)
+        heading_row.addWidget(self.heading)
         self.favorite_button = QPushButton("☆ 加入生词本")
         self.favorite_button.setObjectName("vocabSmallAction")
         self.favorite_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.favorite_button.setAccessibleName("加入生词本")
         self.favorite_button.clicked.connect(self._toggle_favorite)
         self.favorite_button.hide()
-        heading_row.addWidget(self.favorite_button, 0, Qt.AlignmentFlag.AlignTop)
+        heading_row.addWidget(self.favorite_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        heading_row.addStretch()
         self.dictionary_button = QPushButton("查词")
         self.dictionary_button.setObjectName("vocabSmallAction")
         self.dictionary_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)

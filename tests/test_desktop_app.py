@@ -40,9 +40,11 @@ from desktop_notes import NotesPreview, NotesWorkspace, _quote_frames
 from desktop_tree import (
     SIDEBAR_HANDLE_WIDTH, SIDEBAR_LAYOUT_MARGINS, TREE_ANIMATION_MS, SidebarSplitter,
 )
+from desktop_word_notes import WordNoteDialog
 from history_store import HistoryStore
 from mac_translation import TranslationCache
 from transcribe import SpeakerSpan, TranscriptSegment, TranscriptWord
+from vocabulary_context import WordDetailRequest
 
 
 class DesktopAppTests(unittest.TestCase):
@@ -54,6 +56,33 @@ class DesktopAppTests(unittest.TestCase):
         settings = QSettings("LocalTranscriber", "LocalTranscriber")
         settings.remove("selectedWorkspace")
         settings.remove("windowGeometry")
+
+    def test_dialog_buttons_keep_the_same_height_when_default_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
+            window = MainWindow(HistoryStore(root / "history.json"), settings=settings)
+            note = WordNoteDialog(window.vocabulary_context, WordDetailRequest("perception"), None, window)
+            message = QMessageBox(window)
+            message.setText("是否继续？")
+            message.setStandardButtons(QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
+            try:
+                for dialog in (note, message):
+                    with self.subTest(dialog=type(dialog).__name__):
+                        dialog.show()
+                        buttons = dialog.findChild(QDialogButtonBox).buttons()
+                        self.assertGreater(len(buttons), 1)
+                        for default in buttons:
+                            default.setDefault(True)
+                            self.app.processEvents()
+                            self.assertTrue(default.isDefault())
+                            self.assertEqual(len({button.height() for button in buttons}), 1)
+                            self.assertEqual(len({button.sizeHint().height() for button in buttons}), 1)
+                            self.assertEqual(len({button.geometry().top() for button in buttons}), 1)
+            finally:
+                note.close()
+                message.close()
+                window.close()
 
     def test_sidebar_layout_uses_inset_content_and_centered_divider(self):
         self.assertEqual(SIDEBAR_LAYOUT_MARGINS, (12, 12, 12, 8))

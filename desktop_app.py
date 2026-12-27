@@ -2166,6 +2166,7 @@ class MainWindow(QMainWindow):
         control_layout.addStretch()
 
         self.start_button = PointerButton("开始转写")
+        self.start_button.setObjectName("startButton")
         self.start_button.setDefault(True)
         self.start_button.setAutoDefault(True)
         self.start_button.setMinimumWidth(104)
@@ -2310,7 +2311,7 @@ class MainWindow(QMainWindow):
         reader_layout.addWidget(self.reader_description)
 
         self.reader_play_button = PointerButton("播放此记录")
-        self.reader_play_button.setObjectName("dialogPrimaryButton")
+        self.reader_play_button.setObjectName("readerPlayButton")
         self.reader_play_button.clicked.connect(self._play_preview)
         reader_actions = WrappingActions()
         reader_actions.addWidget(self.reader_play_button)
@@ -2662,28 +2663,39 @@ class MainWindow(QMainWindow):
                 color: #2787e3; background: transparent; border: none; padding: 5px 8px;
             }
             QPushButton#linkButton:hover { color: #176fbd; }
-            QPushButton#dialogPrimaryButton {
+            QPushButton#startButton, QPushButton#readerPlayButton {
                 color: white; background: #2787e3; border: none;
                 border-radius: 9px; padding: 8px 17px; font-weight: 600;
             }
-            QPushButton#dialogPrimaryButton:hover { background: #1779d2; }
-            QPushButton#dialogPrimaryButton:disabled {
+            QPushButton#startButton:hover, QPushButton#readerPlayButton:hover { background: #1779d2; }
+            QPushButton#startButton:disabled, QPushButton#readerPlayButton:disabled {
                 background: #b5cde2; color: #f5f8fa;
             }
+            QDialogButtonBox QPushButton,
+            QPushButton#dialogPrimaryButton,
             QPushButton#dialogSecondaryButton {
                 color: #34363a; background: #ffffff; border: 1px solid #d8dde2;
-                border-radius: 9px; padding: 8px 17px; font-weight: 500;
+                border-radius: 9px; padding: 8px 17px; min-height: 18px; font-weight: 500;
             }
+            QDialogButtonBox QPushButton:hover,
             QPushButton#dialogSecondaryButton:hover { background: #f4f6f8; }
+            QDialogButtonBox QPushButton:focus { border-color: #2787e3; }
+            QDialogButtonBox QPushButton:disabled,
             QPushButton#dialogSecondaryButton:disabled {
                 color: #757b82; background: #f3f5f7; border-color: #e2e6ea;
             }
-            QPushButton:default {
-                color: white; background: #2787e3; border: none;
-                border-radius: 9px; padding: 8px 17px; font-weight: 600;
+            QDialogButtonBox QPushButton:default,
+            QPushButton#dialogPrimaryButton {
+                color: white; background: #2787e3; border-color: #2787e3;
             }
-            QPushButton:default:hover { background: #1779d2; }
-            QPushButton:default:disabled { background: #b5cde2; color: #f5f8fa; }
+            QDialogButtonBox QPushButton:default:hover,
+            QPushButton#dialogPrimaryButton:hover {
+                background: #1779d2; border-color: #1779d2;
+            }
+            QDialogButtonBox QPushButton:default:disabled,
+            QPushButton#dialogPrimaryButton:disabled {
+                background: #b5cde2; border-color: #b5cde2; color: #f5f8fa;
+            }
             QPushButton:flat { color: #2787e3; }
             QProgressBar { border: none; background: #dfe7ee; border-radius: 3px; height: 6px; }
             QProgressBar::chunk { background: #2787e3; border-radius: 3px; }

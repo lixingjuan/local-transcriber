@@ -577,9 +577,12 @@ class VocabularyPaginationTests(unittest.TestCase):
 
         detail._body_action("sense", "1")
         graph.relations.assert_called_with("alternate")
-        detail.body._receive_action(detail.body.token + '[1,"related","target"]')
+        with patch.object(WordDetail, "play_pronunciations", autospec=True) as play:
+            detail.body._receive_action(detail.body.token + '[1,"related","target"]')
+        self.addCleanup(workspace.word_dialog.close)
         self.assertTrue(workspace.word_dialog.isVisible())
         self.assertEqual(workspace.word_dialog.detail.current_word, "related")
+        play.assert_called_once_with(workspace.word_dialog.detail)
         detail._body_action("toggle", ["wordmap", False])
         self.assertIn("wordmap", detail.collapsed_sections)
 
@@ -620,16 +623,38 @@ class VocabularyPaginationTests(unittest.TestCase):
         QTest.mouseDClick(popup.detail.heading, Qt.MouseButton.LeftButton)
         self.assertEqual(clipboard.text(), "carbon dioxide")
 
-    def test_right_detail_can_shrink_with_a_long_word_title(self):
+    def test_empty_detail_title_stays_on_one_line_after_clearing_selection(self):
+        detail = WordDetail(self.context)
+        self.addCleanup(detail.close)
+        detail.resize(480, 360)
+        detail.show()
+
+        for word in ("", "monsoon", ""):
+            detail.show_request(WordDetailRequest(word=word))
+            QApplication.processEvents()
+            self.assertEqual(detail.favorite_button.isVisible(), bool(word))
+            if word:
+                title_gap = detail.favorite_button.x() - detail.heading.geometry().right() - 1
+                self.assertEqual(title_gap, detail.detail_layout.itemAt(0).layout().spacing())
+            else:
+                self.assertEqual(detail.heading.text(), "背单词")
+                self.assertGreaterEqual(
+                    detail.heading.width(), detail.heading.fontMetrics().horizontalAdvance(detail.heading.text())
+                )
+
+    def test_word_title_uses_available_width_before_wrapping(self):
         workspace = VocabularyWorkspace(self.context)
         self.addCleanup(workspace.close)
-        workspace.resize(900, 620)
+        workspace.resize(1100, 620)
         workspace.show()
         with patch("desktop_vocabulary.platform", "darwin"):
             workspace.detail.show_request(WordDetailRequest(word="electromagnetic radiation"))
+        detail = workspace.detail
+        QApplication.processEvents()
+        self.assertEqual(detail.heading.height(), detail.heading.heightForWidth(detail.width()))
+
         workspace.moveSplitter(workspace.width() - workspace.handleWidth() - 280, 1)
         QApplication.processEvents()
-        detail = workspace.detail
         self.assertEqual(detail.width(), 280)
         self.assertGreater(detail.heading.height(), detail.heading.fontMetrics().height())
         right = detail.dictionary_button.mapTo(
