@@ -9,13 +9,14 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QEvent, QPoint, QSettings, Qt
-from PySide6.QtGui import QTextDocument
+from PySide6.QtGui import QContextMenuEvent, QTextCharFormat, QTextDocument
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMenu
 
 from desktop_epub import EPUBError, read_epub
 from desktop_notes import NotesPreview, NotesWorkspace, _render_markdown
 from desktop_vocabulary import VocabularyWorkspace, WordDetailDialog
+from epub_excerpt_store import EPUBExcerptStore
 from mac_translation import TranslationCache
 from vocabulary_context import VocabularyContext
 from vocabulary_store import VocabularyStore
@@ -26,7 +27,7 @@ PNG = base64.b64decode(
 )
 
 
-def write_epub(path: Path) -> None:
+def write_epub(path: Path, *, repeated_excerpt: bool = False) -> None:
     entries = {
         "mimetype": "application/epub+zip",
         "META-INF/container.xml": """
@@ -70,6 +71,10 @@ def write_epub(path: Path) -> None:
         """,
         "OPS/images/cover.png": PNG,
     }
+    if repeated_excerpt:
+        entries["OPS/text/two.xhtml"] = entries["OPS/text/two.xhtml"].replace(
+            '<p id="closing">', "<p>Read on.</p>" * 80 + "<p>Hello reader.</p>" + '<p id="closing">'
+        )
     with zipfile.ZipFile(path, "w") as archive:
         for name, value in entries.items():
             archive.writestr(name, value.encode() if isinstance(value, str) else value)
@@ -79,6 +84,97 @@ class DesktopEPUBTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+
+    def test_book_excerpt_returns_to_the_saved_occurrence_after_reopening(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_epub(root / "a.epub", repeated_excerpt=True)
+            write_epub(root / "b.epub")
+            store_path = root / "state" / "excerpts.sqlite3"
+            workspace = NotesWorkspace(root, excerpt_store=EPUBExcerptStore(store_path))
+            self.addCleanup(workspace.close)
+            workspace.resize(960, 520)
+            workspace.show()
+            workspace.refresh()
+            workspace.list.setCurrentRow(0)
+            workspace._book_translations = {"1": "Hello reader.（译文）"}
+            workspace._render_current_book()
+            matches = workspace.preview.find_matches("Hello reader.")
+            self.assertEqual(len(matches), 3)
+            workspace.preview.setTextCursor(matches[1])
+            self.assertIsNone(workspace.preview.selected_excerpt())
+            workspace.preview.setTextCursor(matches[2])
+
+            event = QContextMenuEvent(QContextMenuEvent.Reason.Keyboard, QPoint(), QPoint())
+            for _ in range(2):
+                workspace.preview.setTextCursor(matches[2])
+                workspace.preview.contextMenuEvent(event)
+                menu = QApplication.activePopupWidget()
+                self.assertIsInstance(menu, QMenu)
+                save = next(action for action in menu.actions() if action.text() == "收藏所选文字")
+                QTest.mouseClick(menu, Qt.MouseButton.LeftButton, pos=menu.actionGeometry(save).center())
+            self.assertFalse(workspace.excerpts_button.isChecked())
+            self.assertTrue(workspace.excerpts_panel.isHidden())
+            workspace.excerpts_button.click()
+            self.assertEqual(workspace.excerpts_list.count(), 1)
+            item = workspace.excerpts_list.item(0)
+            self.assertEqual(item.text(), "Hello reader.")
+            self.assertIn("Chapter Two", item.toolTip())
+            mark, = workspace.preview.extraSelections()
+            self.assertEqual(mark.format.underlineStyle(), QTextCharFormat.UnderlineStyle.DashUnderline)
+            self.assertEqual(mark.cursor.selectionStart(), matches[2].selectionStart())
+            workspace.preview.setTextCursor(matches[0])
+            workspace.preview.excerpt_requested.emit(workspace.preview.selected_excerpt())
+            self.assertTrue(workspace.excerpts_panel.isVisible())
+            self.assertEqual(workspace.excerpts_list.count(), 2)
+            self.app.processEvents()
+            first = workspace.excerpts_list.visualItemRect(workspace.excerpts_list.item(0))
+            second = workspace.excerpts_list.visualItemRect(workspace.excerpts_list.item(1))
+            self.assertGreaterEqual(second.top() - first.bottom(), 8)
+            workspace.excerpts_list.setCurrentRow(0)
+            workspace.remove_excerpt.click()
+            workspace.list.setCurrentRow(1)
+            workspace.excerpts_button.click()
+            self.assertEqual(workspace.excerpts_list.count(), 0)
+            self.assertEqual(workspace.preview.extraSelections(), [])
+            workspace.close()
+
+            reopened = NotesWorkspace(root, excerpt_store=EPUBExcerptStore(store_path))
+            self.addCleanup(reopened.close)
+            reopened.resize(960, 520)
+            reopened.show()
+            reopened.refresh()
+            reopened.list.setCurrentRow(0)
+            matches = reopened.preview.find_matches("Hello reader.")
+            mark, = reopened.preview.extraSelections()
+            self.assertEqual(mark.cursor.selectionStart(), matches[1].selectionStart())
+            self.assertEqual(mark.format.underlineStyle(), QTextCharFormat.UnderlineStyle.DashUnderline)
+            reopened._book_translations = {"1": "Hello reader.（译文）"}
+            reopened._render_current_book()
+            matches = reopened.preview.find_matches("Hello reader.")
+            mark, = reopened.preview.extraSelections()
+            self.assertEqual(mark.cursor.selectionStart(), matches[2].selectionStart())
+            reopened.excerpts_button.click()
+            item = reopened.excerpts_list.item(0)
+            self.assertIsNotNone(item)
+            self.app.processEvents()
+            QTest.mouseClick(
+                reopened.excerpts_list.viewport(), Qt.MouseButton.LeftButton,
+                pos=reopened.excerpts_list.visualItemRect(item).center(),
+            )
+            mark, highlight = reopened.preview.extraSelections()
+            self.assertEqual(mark.format.underlineStyle(), QTextCharFormat.UnderlineStyle.DashUnderline)
+            self.assertEqual(highlight.cursor.selectionStart(), matches[2].selectionStart())
+            self.assertNotEqual(highlight.format.background(), mark.format.background())
+            self.assertGreater(reopened.preview.verticalScrollBar().value(), 0)
+
+            reopened.remove_excerpt.click()
+            self.assertEqual(reopened.excerpts_list.count(), 0)
+            self.assertEqual(reopened.preview.extraSelections(), [])
+            reopened.list.setCurrentRow(1)
+            reopened.list.setCurrentRow(0)
+            reopened.excerpts_button.click()
+            self.assertEqual(reopened.excerpts_list.count(), 0)
 
     def test_reads_spine_toc_body_and_images_as_one_document(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -1,5 +1,6 @@
 """Read the shared Shengji notes library from the desktop app."""
 
+import html
 import re
 import sqlite3
 import sys
@@ -11,16 +12,17 @@ from markdown_it.token import Token
 from PySide6.QtCore import QPoint, QProcess, QRectF, QSize, QStandardPaths, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QColor, QDesktopServices, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut,
-    QTextBlockFormat, QTextCharFormat, QTextCursor, QTextFrame, QTextLength, QTextTable,
+    QTextBlock, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextFrame, QTextLength, QTextTable,
 )
 from PySide6.QtWidgets import (
-    QApplication, QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton, QStackedWidget,
-    QTextBrowser, QTextEdit, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QApplication, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QPushButton, QStackedWidget,
+    QTextBrowser, QTextEdit, QToolButton, QToolTip, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from desktop_epub import EPUBBook, EPUBError, read_epub
 from desktop_pdf import PDFPreview
 from desktop_tree import SIDEBAR_LAYOUT_MARGINS, SIDEBAR_LAYOUT_SPACING, SidebarSplitter, SidebarTree
+from epub_excerpt_store import EPUBExcerpt, EPUBExcerptStore
 from mac_translation import MacTranslation, TranslationCache, supported as mac_translation_supported
 from transcript_marks import utf16_length
 from vocabulary_context import VocabularyContext
@@ -171,6 +173,7 @@ def _find_icon(*strokes: tuple[tuple[int, int], ...]) -> QIcon:
 
 class NotesPreview(QTextBrowser):
     word_lookup_requested = Signal(str, QPoint)
+    excerpt_requested = Signal(object)
     LOOKUP_WORD = re.compile(r"[A-Za-z]+(?:['\N{RIGHT SINGLE QUOTATION MARK}-][A-Za-z]+)*")
 
     def __init__(self, root: Path) -> None:
@@ -182,11 +185,15 @@ class NotesPreview(QTextBrowser):
         self._lookup_enabled = True
         self._favorite_selections: list[QTextEdit.ExtraSelection] = []
         self._find_selection: QTextEdit.ExtraSelection | None = None
+        self._excerpt_marks: list[QTextEdit.ExtraSelection] = []
+        self._excerpt_selections: list[QTextEdit.ExtraSelection] = []
+        self._epub: EPUBBook | None = None
+        self._epub_blocks: list[tuple[QTextBlock, str]] | None = None
         self.setOpenLinks(False)
         self.anchorClicked.connect(self._open_anchor)
 
     def set_markdown(self, source: str, path: Path) -> list[ContentsEntry]:
-        self._epub_resources.clear()
+        self.clear_epub()
         self._markdown_layout = False
         self._lookup_enabled = True
         self.document().setBaseUrl(QUrl.fromLocalFile(str(path)))
@@ -206,6 +213,7 @@ class NotesPreview(QTextBrowser):
         return contents
 
     def set_message(self, message: str) -> None:
+        self.clear_epub()
         self._markdown_layout = False
         self._lookup_enabled = False
         self.setViewportMargins(0, 0, 0, 0)
@@ -218,6 +226,10 @@ class NotesPreview(QTextBrowser):
     ) -> None:
         self._markdown_layout = False
         self._lookup_enabled = True
+        self._epub = book
+        self._epub_blocks = None
+        self._excerpt_marks = []
+        self._excerpt_selections = []
         self.setViewportMargins(0, 0, 0, 0)
         self._epub_resources = {
             name: image for name, data in book.resources.items()
@@ -229,6 +241,122 @@ class NotesPreview(QTextBrowser):
 
     def clear_epub(self) -> None:
         self._epub_resources.clear()
+        self._epub = None
+        self._epub_blocks = None
+        self._excerpt_marks = []
+        self._excerpt_selections = []
+        self._update_text_highlights()
+
+    def contextMenuEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        book = self._epub
+        excerpt = self.selected_excerpt()
+        if excerpt is None:
+            super().contextMenuEvent(event)
+            return
+        menu = self.createStandardContextMenu(event.pos())
+        first = menu.actions()[0] if menu.actions() else None
+        action = menu.addAction("收藏所选文字")
+        if first is not None:
+            menu.insertAction(first, action)
+            menu.insertSeparator(first)
+
+        def save_excerpt() -> None:
+            if self._epub is book:
+                self.excerpt_requested.emit(excerpt)
+
+        action.triggered.connect(save_excerpt)
+        menu.aboutToHide.connect(menu.deleteLater)
+        menu.popup(event.globalPos())
+
+    def _source_blocks(self) -> list[tuple[QTextBlock, str]]:
+        if self._epub_blocks is not None:
+            return self._epub_blocks
+        chapters = {entry.anchor: entry.title for entry in self._epub.chapters} if self._epub else {}
+        blocks = []
+        chapter = ""
+        block = self.document().begin()
+        while block.isValid():
+            anchors = [name for item in block for name in item.fragment().charFormat().anchorNames()]
+            chapter = next((chapters[name] for name in anchors if name in chapters), chapter)
+            # Translation blocks appear and disappear as the translation view changes.
+            if not any(name.startswith("epub-translation-") for name in anchors):
+                blocks.append((block, chapter))
+            block = block.next()
+        self._epub_blocks = blocks
+        return blocks
+
+    def selected_excerpt(self) -> EPUBExcerpt | None:
+        selection = self.textCursor()
+        if self._epub is None or not selection.hasSelection():
+            return None
+        ranges = []
+        for index, (block, chapter) in enumerate(self._source_blocks()):
+            position = block.position()
+            if position >= selection.selectionEnd():
+                break
+            start = max(0, selection.selectionStart() - position)
+            end = min(block.length() - 1, selection.selectionEnd() - position)
+            if start < end:
+                ranges.append((index, start, end, chapter, self._block_range(block, start, end).selectedText()))
+        if not ranges:
+            return None
+        text = "\n".join(part[4] for part in ranges).replace("\u2028", "\n").strip()
+        if not text.strip("\ufffc \n\t"):
+            return None
+        first, last = ranges[0], ranges[-1]
+        return EPUBExcerpt(first[0], first[1], last[0], last[2], text, first[3])
+
+    def _block_range(self, block: QTextBlock, start: int, end: int) -> QTextCursor:
+        cursor = QTextCursor(block)
+        cursor.setPosition(block.position() + start)
+        cursor.setPosition(block.position() + end, QTextCursor.MoveMode.KeepAnchor)
+        return cursor
+
+    def _excerpt_ranges(self, excerpt: EPUBExcerpt) -> list[QTextCursor]:
+        blocks = self._source_blocks()
+        if not 0 <= excerpt.start_block <= excerpt.end_block < len(blocks):
+            return []
+        matches = []
+        for index in range(excerpt.start_block, excerpt.end_block + 1):
+            block, _ = blocks[index]
+            start = excerpt.start_offset if index == excerpt.start_block else 0
+            end = excerpt.end_offset if index == excerpt.end_block else block.length() - 1
+            if not 0 <= start <= end < block.length():
+                return []
+            if start < end:
+                matches.append(self._block_range(block, start, end))
+        text = "\n".join(match.selectedText() for match in matches).replace("\u2028", "\n").strip()
+        return matches if text == excerpt.text else []
+
+    def set_excerpt_marks(self, excerpts: Iterable[EPUBExcerpt]) -> None:
+        underline = QTextCharFormat()
+        underline.setUnderlineStyle(QTextCharFormat.UnderlineStyle.DashUnderline)
+        underline.setUnderlineColor(QColor("#66829b"))
+        marks = []
+        for excerpt in excerpts:
+            for match in self._excerpt_ranges(excerpt):
+                mark = QTextEdit.ExtraSelection()
+                mark.cursor = match
+                mark.format = underline
+                marks.append(mark)
+        self._excerpt_marks = marks
+        self._update_text_highlights()
+
+    def show_excerpt(self, excerpt: EPUBExcerpt, *, reveal: bool = True) -> bool:
+        matches = self._excerpt_ranges(excerpt)
+        if not matches:
+            return False
+        self._excerpt_selections = [self._highlight_range(match) for match in matches]
+        if reveal:
+            cursor = QTextCursor(matches[0])
+            cursor.setPosition(cursor.selectionStart())
+            self._reveal_range(cursor)
+        self._update_text_highlights()
+        return True
+
+    def clear_excerpt(self) -> None:
+        self._excerpt_selections = []
+        self._update_text_highlights()
 
     def find_matches(self, query: str) -> list[QTextCursor]:
         document = self.document()
@@ -240,22 +368,27 @@ class NotesPreview(QTextBrowser):
         return matches
 
     def show_find_match(self, match: QTextCursor | None, *, reveal: bool = True) -> None:
-        self._find_selection = None
-        if match is not None:
-            selection = QTextEdit.ExtraSelection()
-            selection.cursor = match
-            selection.format.setBackground(QColor("#ffb85c"))
-            selection.format.setForeground(QColor("#292929"))
-            self._find_selection = selection
-            if reveal:
-                cursor = QTextCursor(match)
-                cursor.clearSelection()
-                self.setTextCursor(cursor)
-                self.ensureCursorVisible()
+        self._find_selection = self._highlight_range(match) if match is not None else None
+        if match is not None and reveal:
+            self._reveal_range(match)
         self._update_text_highlights()
 
+    @staticmethod
+    def _highlight_range(match: QTextCursor) -> QTextEdit.ExtraSelection:
+        selection = QTextEdit.ExtraSelection()
+        selection.cursor = match
+        selection.format.setBackground(QColor("#ffb85c"))
+        selection.format.setForeground(QColor("#292929"))
+        return selection
+
+    def _reveal_range(self, match: QTextCursor) -> None:
+        cursor = QTextCursor(match)
+        cursor.clearSelection()
+        self.setTextCursor(cursor)
+        self.ensureCursorVisible()
+
     def _update_text_highlights(self) -> None:
-        selections = self._favorite_selections.copy()
+        selections = self._favorite_selections + self._excerpt_marks + self._excerpt_selections
         if self._find_selection is not None:
             selections.append(self._find_selection)
         self.setExtraSelections(selections)
@@ -474,7 +607,10 @@ class NotesWorkspace(SidebarSplitter):
     DIRECTORY_ROLE = Qt.ItemDataRole.UserRole + 1
     HIGHLIGHT_FAVORITES_SETTING = "notes/highlightFavorites"
 
-    def __init__(self, root: Path, *, vocabulary: VocabularyContext | None = None) -> None:
+    def __init__(
+        self, root: Path, *, vocabulary: VocabularyContext | None = None,
+        excerpt_store: EPUBExcerptStore | None = None,
+    ) -> None:
         super().__init__(Qt.Orientation.Horizontal)
         self.root = root.resolve()
         self.vocabulary = vocabulary
@@ -482,6 +618,9 @@ class NotesWorkspace(SidebarSplitter):
         self._selected: Path | None = None
         data_root = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation))
         self.translation_cache = TranslationCache(data_root / "Translations" / "EPUB")
+        self.excerpt_store = excerpt_store or EPUBExcerptStore(data_root / "epub-excerpts.sqlite3")
+        self._book_excerpts: list[EPUBExcerpt] = []
+        self._revealed_excerpt: EPUBExcerpt | None = None
         self.mac_translation = MacTranslation(self)
         self.mac_translation.status_changed.connect(self._set_translation_status)
         self.mac_translation.batch_ready.connect(self._receive_translation_batch)
@@ -568,6 +707,9 @@ class NotesWorkspace(SidebarSplitter):
         find_key = QKeySequence(QKeySequence.StandardKey.Find)
         self.find_button.setToolTip(f"在当前文档中查找（{find_key.toString(QKeySequence.SequenceFormat.NativeText)}）")
         self.find_button.clicked.connect(self._open_find)
+        self.excerpts_button = QPushButton("本书收藏", checkable=True)
+        self.excerpts_button.setObjectName("historyNewButton")
+        self.excerpts_button.toggled.connect(self._toggle_excerpts)
         top = QHBoxLayout()
         top.addWidget(self.title, 1)
         top.addWidget(self.contents, alignment=Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
@@ -575,6 +717,7 @@ class NotesWorkspace(SidebarSplitter):
         top.addWidget(self.translate_book, alignment=Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
         top.addWidget(self.toggle_translations, alignment=Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
         top.addWidget(self.find_button, alignment=Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
+        top.addWidget(self.excerpts_button, alignment=Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
         top.addWidget(self.open_file, alignment=Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
         detail_layout.addLayout(top)
         self.translation_status = QLabel()
@@ -585,6 +728,7 @@ class NotesWorkspace(SidebarSplitter):
         self.preview = NotesPreview(self.root)
         self.preview.setObjectName("notesPreview")
         self.preview.word_lookup_requested.connect(self.word_lookup_requested)
+        self.preview.excerpt_requested.connect(self._save_excerpt)
         self._pdf_preview: PDFPreview | None = None
         self._readers = QStackedWidget()
         self._readers.addWidget(self.preview)
@@ -604,6 +748,8 @@ class NotesWorkspace(SidebarSplitter):
         reading_splitter.setChildrenCollapsible(False)
         reading_splitter.addWidget(self.contents_tree)
         reading_splitter.addWidget(self._readers)
+        self.excerpts_panel = self._create_excerpts_panel()
+        reading_splitter.addWidget(self.excerpts_panel)
         reading_splitter.setStretchFactor(1, 1)
         reading_splitter.setSizes([190, 560])
         detail_layout.addWidget(reading_splitter, 1)
@@ -611,6 +757,102 @@ class NotesWorkspace(SidebarSplitter):
         self.setStretchFactor(1, 1)
         self.setSizes([250, 750])
         self._select(None)
+
+    def _create_excerpts_panel(self) -> QWidget:
+        panel = QWidget()
+        panel.setMinimumWidth(210)
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(8, 0, 0, 0)
+        self.excerpts_status = QLabel()
+        self.excerpts_status.setObjectName("secondaryText")
+        self.excerpts_status.setWordWrap(True)
+        layout.addWidget(self.excerpts_status)
+        self.excerpts_list = QListWidget()
+        self.excerpts_list.setAccessibleName("本书收藏")
+        self.excerpts_list.setWordWrap(True)
+        self.excerpts_list.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self.excerpts_list.setTextElideMode(Qt.TextElideMode.ElideNone)
+        self.excerpts_list.setSpacing(4)
+        self.excerpts_list.itemClicked.connect(self._jump_to_excerpt)
+        self.excerpts_list.itemActivated.connect(self._jump_to_excerpt)
+        layout.addWidget(self.excerpts_list, 1)
+        self.remove_excerpt = QPushButton("取消收藏")
+        self.remove_excerpt.setEnabled(False)
+        self.remove_excerpt.clicked.connect(self._remove_excerpt)
+        self.excerpts_list.currentItemChanged.connect(
+            lambda item, _previous: self.remove_excerpt.setEnabled(item is not None)
+        )
+        layout.addWidget(self.remove_excerpt, alignment=Qt.AlignmentFlag.AlignRight)
+        return panel
+
+    def _toggle_excerpts(self, visible: bool) -> None:
+        self.excerpts_panel.setVisible(visible)
+        if visible:
+            self._refresh_excerpts()
+
+    def _refresh_excerpts(self) -> None:
+        self.excerpts_list.clear()
+        try:
+            excerpts = self.excerpt_store.list(self._book.source_id) if self._book is not None else []
+        except (OSError, sqlite3.Error):
+            self.excerpts_status.setText("暂时无法读取本书收藏。")
+            self.excerpts_status.show()
+            return
+        self._book_excerpts = excerpts
+        self.preview.set_excerpt_marks(excerpts)
+        for excerpt in excerpts:
+            item = QListWidgetItem(excerpt.text)
+            item.setData(Qt.ItemDataRole.UserRole, excerpt)
+            if excerpt.chapter:
+                item.setToolTip("<p>" + html.escape(excerpt.chapter) + "</p>")
+            self.excerpts_list.addItem(item)
+        self.excerpts_status.setText("" if excerpts else "还没有收藏。选中正文中的文字，右键选择「收藏所选文字」。")
+        self.excerpts_status.setVisible(bool(self.excerpts_status.text()))
+
+    def _save_excerpt(self, excerpt: EPUBExcerpt) -> None:
+        if self._book is None:
+            return
+        try:
+            self.excerpt_store.save(self._book.source_id, excerpt)
+        except (OSError, sqlite3.Error):
+            message = "收藏未能保存，请重试。"
+            if self.excerpts_button.isChecked():
+                self.excerpts_status.setText(message)
+                self.excerpts_status.show()
+            else:
+                QToolTip.showText(
+                    self.excerpts_button.mapToGlobal(self.excerpts_button.rect().bottomLeft()),
+                    message, self.excerpts_button,
+                )
+            return
+        self._refresh_excerpts()
+
+    def _jump_to_excerpt(self, item: QListWidgetItem) -> None:
+        excerpt = item.data(Qt.ItemDataRole.UserRole)
+        if self.preview.show_excerpt(excerpt):
+            self._revealed_excerpt = excerpt
+            self.excerpts_status.hide()
+        else:
+            self._revealed_excerpt = None
+            self.preview.clear_excerpt()
+            self.excerpts_status.setText("暂时无法定位这条收藏的原文。")
+            self.excerpts_status.show()
+
+    def _remove_excerpt(self) -> None:
+        item = self.excerpts_list.currentItem()
+        if item is None or self._book is None:
+            return
+        excerpt = item.data(Qt.ItemDataRole.UserRole)
+        try:
+            self.excerpt_store.remove(self._book.source_id, excerpt)
+        except (OSError, sqlite3.Error):
+            self.excerpts_status.setText("未能取消收藏，请重试。")
+            self.excerpts_status.show()
+            return
+        if excerpt == self._revealed_excerpt:
+            self._revealed_excerpt = None
+            self.preview.clear_excerpt()
+        self._refresh_excerpts()
 
     def _create_find_bar(self) -> QWidget:
         bar = QWidget()
@@ -885,6 +1127,12 @@ class NotesWorkspace(SidebarSplitter):
         if path != self._selected and self._translation_path is not None:
             self.mac_translation.cancel()
         self._selected = path
+        self._book_excerpts = []
+        self._revealed_excerpt = None
+        self.excerpts_button.setChecked(False)
+        self.excerpts_button.hide()
+        self.excerpts_panel.hide()
+        self.excerpts_list.clear()
         self.open_file.setVisible(path is not None)
         self.highlight_favorites.hide()
         self._set_contents(())
@@ -954,6 +1202,7 @@ class NotesWorkspace(SidebarSplitter):
             return
         self.title.setText(book.title)
         self._book = book
+        self.excerpts_button.show()
         items = [{"start": segment.index, "end": segment.index, "text": segment.text}
                  for segment in book.segments]
         self._book_translation_path = self.translation_cache.path_for(items)
@@ -963,6 +1212,7 @@ class NotesWorkspace(SidebarSplitter):
             if key in valid_keys
         }
         self.preview.set_epub(book, self._book_translations)
+        self._refresh_excerpts()
         self.find_button.setEnabled(True)
         self.highlight_favorites.setVisible(self.vocabulary is not None)
         self.refresh_favorite_highlights()
@@ -1049,7 +1299,10 @@ class NotesWorkspace(SidebarSplitter):
         bar = self.preview.verticalScrollBar()
         ratio = bar.value() / bar.maximum() if bar.maximum() else 0
         self.preview.set_epub(self._book, self._book_translations, show_translations=self._show_translations)
+        self.preview.set_excerpt_marks(self._book_excerpts)
         self.refresh_favorite_highlights()
+        if self._revealed_excerpt is not None:
+            self.preview.show_excerpt(self._revealed_excerpt, reveal=False)
         bar.setValue(round(ratio * bar.maximum()))
         if not self.find_bar.isHidden():
             self._run_find(reveal=False)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
 import posixpath
 import zipfile
@@ -37,10 +38,12 @@ class EPUBSegment:
 class EPUBBook:
     title: str
     language: str | None
+    source_id: str
     html_template: str
     toc: tuple[EPUBTOCEntry, ...]
     resources: dict[str, bytes]
     segments: tuple[EPUBSegment, ...]
+    chapters: tuple[EPUBTOCEntry, ...]
 
     @property
     def html(self) -> str:
@@ -51,7 +54,7 @@ class EPUBBook:
         for segment in self.segments:
             translation = translations.get(str(segment.index), "").strip() if show_translations else ""
             rendered = (
-                f'<div class="translation">{html.escape(translation)}</div>'
+                f'<div class="translation" id="epub-translation-{segment.index}">{html.escape(translation)}</div>'
                 if translation else ""
             )
             result = result.replace(_translation_marker(segment.index), rendered)
@@ -173,12 +176,15 @@ def read_epub(path: Path) -> EPUBBook:
         segments: list[EPUBSegment] = []
         fallback_toc: list[EPUBTOCEntry] = []
         chapter_html: list[str] = []
+        source_digest = hashlib.sha256(title.encode("utf-8"))
 
         for index, chapter_path in enumerate(chapter_paths):
             document = archive.xml(chapter_path)
             body = next((element for element in document.iter() if _local_name(element.tag) == "body"), None)
             if body is None:
                 continue
+            source_digest.update(b"\0")
+            source_digest.update(ElementTree.tostring(body, encoding="utf-8"))
             heading = next((_clean_text(element) for element in body.iter()
                             if _local_name(element.tag) in {"h1", "h2", "h3", "h4", "h5", "h6"}
                             and _clean_text(element)), "")
@@ -216,8 +222,9 @@ def read_epub(path: Path) -> EPUBBook:
             "<!doctype html><html><head><meta charset=\"utf-8\"><style>" + stylesheet
             + "</style></head><body>" + "".join(chapter_html) + "</body></html>"
         )
-        return EPUBBook(title=title, language=language, html_template=document_html, toc=toc,
-                        resources=resources, segments=tuple(segments))
+        return EPUBBook(title=title, language=language, source_id=source_digest.hexdigest(),
+                        html_template=document_html, toc=toc,
+                        resources=resources, segments=tuple(segments), chapters=tuple(fallback_toc))
     finally:
         archive.close()
 
