@@ -76,6 +76,15 @@ python desktop_app.py
 英语词根词缀记忆词典与词源词典作为详情扩充独立展示。应用不再使用 WordNet，
 也不再提供搭配与例句、牛津搭配、个人搭配或词头查询功能。
 
+查词和生词本共用词条详情中的「用法笔记」。可以输入或粘贴 Markdown，并用「归入词条」
+把 `stands for` 这类词形关联到 `stand for` 的笔记。若从 Markdown 或 EPUB 正文点词，
+笔记编辑器会带入识别到的原句，也可以手动输入或修改。
+
+需要自动起草时，先安装并打开 [Ollama](https://ollama.com/download)，再运行
+`ollama pull qwen2.5:3b` 下载模型。打开笔记编辑器并点击「生成双语例句」，
+就可以让本地模型起草三条例句，每条英文下方附简体中文翻译。填写原句时，原句会排在第一条。
+确认内容后点击「保存」。
+
 ### BBC Learning English
 
 在 Mac 首页打开「BBC · 6 Minute English」或「BBC · Real Easy English」，选择节目并点击「加入听读」。

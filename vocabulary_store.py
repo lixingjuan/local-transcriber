@@ -162,6 +162,15 @@ class VocabularyStore:
                     word TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 ) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS word_notes (
+                    word_key TEXT PRIMARY KEY,
+                    headword TEXT NOT NULL,
+                    markdown TEXT NOT NULL
+                ) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS word_note_aliases (
+                    alias_key TEXT PRIMARY KEY,
+                    note_key TEXT NOT NULL
+                ) WITHOUT ROWID;
             """)
             chapter_column = "SELECT 1 FROM pragma_table_info('entries') WHERE name = 'chapter'"
             if not db.execute(chapter_column).fetchone():
@@ -213,6 +222,48 @@ class VocabularyStore:
     def favorite_count(self) -> int:
         with closing(self.connect()) as db:
             return int(db.execute("SELECT COUNT(*) FROM favorite_words").fetchone()[0])
+
+    @staticmethod
+    def _word_note(db, word: str) -> tuple[str, str] | None:
+        key = word_key(word)
+        return db.execute("""
+            SELECT headword, markdown FROM word_notes
+            WHERE word_key = COALESCE(
+                (SELECT note_key FROM word_note_aliases WHERE alias_key = ?), ?
+            )
+        """, (key, key)).fetchone()
+
+    def word_note(self, word: str) -> tuple[str, str] | None:
+        with closing(self.connect()) as db:
+            return self._word_note(db, word)
+
+    def save_word_note(
+        self, word: str, headword: str, markdown: str,
+        previous: tuple[str, str] | None, target: tuple[str, str] | None,
+    ) -> None:
+        lookup_key, key = word_key(word), word_key(headword)
+        if not lookup_key or not key:
+            raise ValueError("请输入笔记所属的单词或短语。")
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if self._word_note(db, word) != previous or self._word_note(db, headword) != target:
+                raise ValueError("这篇笔记已在别处更新。请重新打开后编辑。")
+            if previous is not None and word_key(previous[0]) != key:
+                raise ValueError("已有笔记的所属词条不能更改。")
+            if target is not None and word_key(target[0]) != key:
+                raise ValueError(f"请输入笔记所属的原形「{target[0]}」。")
+            if markdown:
+                db.execute("""
+                    INSERT INTO word_notes VALUES (?, ?, ?)
+                    ON CONFLICT(word_key) DO UPDATE SET headword = excluded.headword,
+                        markdown = excluded.markdown
+                """, (key, headword, markdown))
+                if lookup_key != key:
+                    db.execute("INSERT INTO word_note_aliases VALUES (?, ?) ON CONFLICT DO NOTHING",
+                               (lookup_key, key))
+            elif previous is not None:
+                db.execute("DELETE FROM word_note_aliases WHERE note_key = ?", (key,))
+                db.execute("DELETE FROM word_notes WHERE word_key = ?", (key,))
 
     def is_favorite(self, word: str) -> bool:
         key = word_key(word)

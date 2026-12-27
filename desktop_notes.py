@@ -582,6 +582,22 @@ class NotesPreview(QTextBrowser):
             position = self.viewport().mapToGlobal(event.position().toPoint())
             self.word_lookup_requested.emit(word, position)
 
+    def lookup_sentence(self, word: str) -> str:
+        cursor = self.textCursor()
+        if cursor.selectedText() != word:
+            return ""
+        # Use Qt cursors for offsets so supplementary Unicode characters count correctly.
+        left, right = QTextCursor(cursor), QTextCursor(cursor)
+        left.setPosition(cursor.selectionStart())
+        right.setPosition(cursor.selectionEnd())
+        left.movePosition(QTextCursor.MoveOperation.StartOfBlock, QTextCursor.MoveMode.KeepAnchor)
+        right.movePosition(QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor)
+        boundary = r"(?<=[.!?])\s+(?=[A-Z“‘\"'])|(?<=[。！？])\s*"
+        before = re.split(boundary, left.selectedText() + word)[-1]
+        after = re.split(boundary, word + right.selectedText(), maxsplit=1)[0]
+        sentence = before[:-len(word)] + after
+        return sentence.strip() if len(sentence) <= 1200 else ""
+
 
 class NotesTree(SidebarTree):
     """Expose the notes list's file rows independently of its folders."""
@@ -992,6 +1008,11 @@ class NotesWorkspace(SidebarSplitter):
     def _request_pdf_word_lookup(self, word: str, position: QPoint) -> None:
         if self._readers.currentWidget() is self._pdf_preview and self.preview.LOOKUP_WORD.fullmatch(word):
             self.word_lookup_requested.emit(word, position)
+
+    def lookup_sentence(self, word: str) -> str:
+        if self._readers.currentWidget() is self.preview:
+            return self.preview.lookup_sentence(word)
+        return ""
 
     def _toggle_favorite_highlights(self, enabled: bool) -> None:
         self._update_favorite_highlight_button(enabled)

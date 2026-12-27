@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 
 from desktop_tree import SIDEBAR_LAYOUT_MARGINS, SIDEBAR_LAYOUT_SPACING, SidebarSplitter, SidebarTree
 from desktop_wordmap import VocabularyComboBox, WordMapPane
+from desktop_word_notes import WordNoteDialog
 from eudic_etymology import EtymologyDictionary
 from eudic_wordmap import EudicWordMap
 from vocabulary_context import VocabularyContext, WordDetailRequest
@@ -343,6 +344,8 @@ class WordDetail(QWidget):
         self.hidden_extensions = set()
         self.collapsed_sections = set()
         self.current_word = ""
+        self.current_note = None
+        self.context.note_events.changed.connect(self._refresh_word_note)
         self.definition_entries = []
         self.graph_title = "联想图谱"
         self.word_map = WordMapPane(show_heading=False)
@@ -468,7 +471,34 @@ class WordDetail(QWidget):
             if key in sections:
                 title, content, assets = sections[key]
                 ordered_sections.append((key, title, key not in self.collapsed_sections, content, assets))
-        self.body.show_content(self.definition_entries, ordered_sections, word=self.current_word)
+        self.body.show_content(
+            self.definition_entries, ordered_sections, word=self.current_word, note=self.current_note,
+        )
+
+    def _read_word_note(self):
+        return self.store.word_note(self.current_word) if self.current_word else None
+
+    def _refresh_word_note(self):
+        try:
+            note = self._read_word_note()
+        except (OSError, sqlite3.Error) as error:
+            self._set_status(f"无法读取用法笔记：{error}")
+            return
+        if note != self.current_note:
+            self.current_note = note
+            self._render_body()
+
+    def _edit_word_note(self):
+        if not self.current_word:
+            return
+        try:
+            note = self._read_word_note()
+        except (OSError, sqlite3.Error) as error:
+            self._set_status(f"无法读取用法笔记：{error}")
+            return
+        dialog = WordNoteDialog(self.context, self.current_request, note, self.window())
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.open()
 
     def _update_web_graph(self):
         if self.word_map.senses.count() and WORDMAP_EXTENSION not in self.hidden_extensions:
@@ -492,6 +522,8 @@ class WordDetail(QWidget):
                     self.collapsed_sections.discard(key)
                 else:
                     self.collapsed_sections.add(key)
+        elif action == "edit-note":
+            self._edit_word_note()
 
     def show_request(self, request: WordDetailRequest):
         self.current_request = request
@@ -503,6 +535,7 @@ class WordDetail(QWidget):
         self.pronunciation_menu.clear()
         self.more_pronunciations.hide()
         self.current_word = word
+        self.current_note = None
         self.definition_entries = []
         self.graph_resize_timer.stop()
         self.word_map.set_word(word, request.sense_id)
@@ -527,6 +560,11 @@ class WordDetail(QWidget):
             self._render_body()
             return
         regional, entries, recordings, display_entries = {}, [], [], []
+        note_error = ""
+        try:
+            self.current_note = self._read_word_note()
+        except (OSError, sqlite3.Error) as error:
+            note_error = f"无法读取用法笔记：{error}"
         try:
             if isinstance(source, Textbook):
                 book = source
@@ -592,7 +630,9 @@ class WordDetail(QWidget):
             self.selected_recording = 0
             self.credit.setEnabled(True)
             self.credit.show()
-        if self.context.primary_library is not None and not entries:
+        if note_error:
+            self._set_status(note_error)
+        elif self.context.primary_library is not None and not entries:
             self._set_status(f"{self.context.primary_library.title}暂未收录「{word}」")
         else:
             self._set_status("")
@@ -743,11 +783,11 @@ class WordDetailDialog(QDialog):
         self.finished.connect(self.detail.stop_playback)
         self.history = []
 
-    def open_word(self, word: str, sense_id: str, source, chapter):
+    def open_word(self, word: str, sense_id: str, source, chapter, *, sentence=""):
         self.history.clear()
         self._show_request(WordDetailRequest(
             word=word, source=source, chapter=chapter, sense_id=sense_id,
-            fallback_to_global=True, autoplay=True,
+            fallback_to_global=True, autoplay=True, sentence=sentence,
         ), save_to_favorites=True)
         self.show()
         self.raise_()

@@ -5,6 +5,7 @@ import json
 import re
 from secrets import token_urlsafe
 
+from markdown_it import MarkdownIt
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 
@@ -13,6 +14,7 @@ from dictionary_article import (
     parse_article,
 )
 from dictionary_library import exchange_items
+from word_note_examples import HAN_CHARACTER, display_note
 from word_utils import word_key
 
 STYLE = """
@@ -34,6 +36,24 @@ main, .definition { display: flow-root; }
 }
 .definition .word-forms + p:not(.word-forms) { margin-top: 8px; }
 .definition .english { font-size: 13px; color: #4b4c53; }
+.word-note { border-top: 1px solid #ececef; padding: 10px 0 12px; }
+.word-note header { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.word-note header h2 { margin: 0; font-size: 17px; }
+.word-note header button {
+  font: inherit; color: #3c3d44; background: white; border: 1px solid #e5e5e8;
+  border-radius: 8px; padding: 4px 9px; cursor: pointer;
+}
+.word-note header button:hover { background: #f2f2f4; }
+.word-note .headword { color: #666871; margin: 4px 0; }
+.word-note-content :is(h1, h2, h3, h4, h5, h6) { font-size: 15px; margin: 12px 0 4px; }
+.word-note-content { padding-top: 6px; }
+.word-note-content p { margin: 0 0 11px; }
+.word-note-content p:last-child { margin-bottom: 0; }
+.word-note-content .example-term { color: #175a9f; font-weight: 650; }
+.word-note-content blockquote {
+  margin: 6px 0; padding: 1px 10px; border-left: 3px solid #dedee4; color: #494a52;
+}
+.word-note-content pre { white-space: pre-wrap; }
 .chip, .pos {
   display: inline-block; background: #ececef; color: #55565d; border-radius: 6px;
   font-size: 11px; padding: 2px 6px; margin-right: 6px;
@@ -127,6 +147,56 @@ FORM_KEYS = {
     "r": "比较级", "t": "最高级", "s": "复数",
 }
 FORM_ALIASES = {"b": "r", "z": "t", "f": "s"}
+NOTE_MARKDOWN = MarkdownIt("commonmark", {"html": False}).disable(["link", "image", "autolink"])
+
+
+def _highlight_example(inline, pattern):
+    children = inline.children or []
+    breaks = [index for index, token in enumerate(children) if token.type in {"hardbreak", "softbreak"}]
+    if len(breaks) != 1:
+        return
+    split, = breaks
+    english = children[:split]
+    translation = "".join(token.content for token in children[split + 1:])
+    text = "".join(token.content for token in english)
+    if not HAN_CHARACTER.search(translation) or HAN_CHARACTER.search(text):
+        return
+    matches = [match.span() for match in pattern.finditer(text)]
+    offset = 0
+    for token in english:
+        end = offset + len(token.content)
+        if token.type == "text" and token.content:
+            pieces = []
+            cursor = 0
+            for start, stop in matches:
+                left = max(offset, start) - offset
+                right = min(end, stop) - offset
+                if left < right:
+                    pieces.extend((
+                        escape(token.content[cursor:left]),
+                        f'<span class="example-term">{escape(token.content[left:right])}</span>',
+                    ))
+                    cursor = right
+            if pieces:
+                pieces.append(escape(token.content[cursor:]))
+                token.type = "html_inline"
+                token.content = "".join(pieces)
+        offset = end
+
+
+def _word_note_html(markdown, word, headword):
+    tokens = NOTE_MARKDOWN.parse(display_note(markdown))
+    terms = {key for term in (word, headword) if (key := word_key(term))}
+    if terms:
+        alternatives = [
+            r"\s+".join(re.escape(part) for part in term.split())
+            for term in sorted(terms, key=lambda term: (-len(term), term))
+        ]
+        pattern = re.compile(r"(?<!\w)(?:" + "|".join(alternatives) + r")(?!\w)", re.IGNORECASE)
+        for previous, token in zip(tokens, tokens[1:]):
+            if previous.type == "paragraph_open" and token.type == "inline":
+                _highlight_example(token, pattern)
+    return NOTE_MARKDOWN.renderer.render(tokens, NOTE_MARKDOWN.options, {})
 
 
 def _exchange_html(value, *, word=""):
@@ -208,9 +278,21 @@ def script_json(value):
     return json.dumps(value, ensure_ascii=False).replace("<", r"\u003c")
 
 
-def detail_document(entries, sections, token, *, word=""):
+def detail_document(entries, sections, token, *, word="", note=None):
     articles = []
     markup = [definition_html(entries, word=word)]
+    if word:
+        action = "编辑笔记" if note else "添加笔记"
+        markup.append(
+            '<section class="word-note"><header><h2>用法笔记</h2>'
+            f'<button type="button" data-action="edit-note">{action}</button></header>'
+        )
+        if note:
+            headword, markdown = note
+            if headword.casefold() != word.casefold():
+                markup.append(f'<p class="headword">归入 {escape(headword)}</p>')
+            markup.append(f'<div class="word-note-content">{_word_note_html(markdown, word, headword)}</div>')
+        markup.append("</section>")
     for key, title, expanded, content, assets in sections:
         if assets is not None:
             article = parse_article(content, assets)
@@ -255,10 +337,10 @@ class WordDetailWeb(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(NativeWebViewHost(self.web, self, interactive=True))
 
-    def show_content(self, entries, sections, *, word=""):
+    def show_content(self, entries, sections, *, word="", note=None):
         self.token = token_urlsafe(18)
         if self.web is not None:
-            self.web.loadHtml(detail_document(entries, sections, self.token, word=word))
+            self.web.loadHtml(detail_document(entries, sections, self.token, word=word, note=note))
 
     def update_graph(self, markup):
         if self.web is not None:

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from math import ceil
 
-from PySide6.QtCore import QPointF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QPoint, QPointF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAbstractTextDocumentLayout, QColor, QFont, QPalette, QTextCharFormat,
     QTextCursor, QTextDocument,
@@ -85,6 +85,7 @@ class SubtitleDelegate(QStyledItemDelegate):
 
 class SelectableSubtitles(QListWidget):
     mark_requested = Signal(list)
+    word_lookup_requested = Signal(str, QPoint, str)
     selection_finished = Signal()
     manual_scroll = Signal()
 
@@ -97,6 +98,7 @@ class SelectableSubtitles(QListWidget):
         self._dragged = False
         self._menu = QMenu(self)
         self._menu.addAction("标记", self._save_selection)
+        self._menu.addAction("查词", self._lookup_selection)
         self._menu.aboutToHide.connect(self._selection_menu_closed)
         self.setItemDelegate(SubtitleDelegate(self))
         self.setResizeMode(QListWidget.ResizeMode.Adjust)
@@ -177,6 +179,27 @@ class SelectableSubtitles(QListWidget):
         if parts:
             self.mark_requested.emit(parts)
         self.cancel_selection()
+
+    def _lookup_selection(self) -> None:
+        excerpts = [
+            subtitle_excerpt(self.item(row).text(), start, end)
+            for row, (start, end) in self.selection.items()
+        ]
+        word = " ".join(" ".join(excerpts).split())
+        sentence = ""
+        if len(excerpts) == 1 and "\n" not in excerpts[0]:
+            row, (start, end) = next(iter(self.selection.items()))
+            item = self.item(row)
+            text = item.text()
+            before = subtitle_excerpt(text, self._text_start(item), start).rsplit("\n", 1)[-1]
+            after = subtitle_excerpt(text, end, utf16_length(text)).split("\n", 1)[0]
+            context = (before + excerpts[0] + after).strip()
+            if len(context) <= 1200:
+                sentence = context
+        position = self._menu.pos()
+        self.cancel_selection()
+        if word:
+            self.word_lookup_requested.emit(word, position, sentence)
 
     def _text_position(self, point, *, exact: bool = False):
         item = self.itemAt(point)

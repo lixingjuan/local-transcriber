@@ -122,7 +122,8 @@ class DesktopAppTests(unittest.TestCase):
             store = window.vocabulary_context.store
 
             with patch("desktop_vocabulary.WordDetail.play_pronunciations", autospec=True) as play:
-                window._open_reader_word("went", QPoint(100, 100))
+                sentence = "She went home."
+                window._open_reader_word("went", QPoint(100, 100), sentence)
                 dialog = window.reader_word_dialog
                 self.assertIsNotNone(dialog)
                 self.assertEqual(dialog.detail.current_word, "went")
@@ -142,10 +143,12 @@ class DesktopAppTests(unittest.TestCase):
                 self.assertTrue(store.is_favorite("go"))
                 play.assert_called_once_with(detail)
                 play.reset_mock()
+                self.assertEqual(detail.current_request.sentence, "")
                 self.assertFalse(detail.back_button.isHidden())
                 detail.back_button.click()
                 self.assertEqual(detail.current_word, "went")
                 self.assertFalse(store.is_favorite("went"))
+                self.assertEqual(detail.current_request.sentence, sentence)
                 self.assertTrue(detail.back_button.isHidden())
                 play.assert_not_called()
 
@@ -153,6 +156,9 @@ class DesktopAppTests(unittest.TestCase):
                 self.assertIs(window.reader_word_dialog, dialog)
                 self.assertEqual(dialog.detail.current_word, "book")
                 play.assert_called_once_with(dialog.detail)
+
+            window.close()
+            self.assertFalse(dialog.isVisible())
 
     def test_restores_maximized_window_state(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2142,6 +2148,24 @@ print(json.dumps({{"done": True}}), flush=True)
             self.app.processEvents()
             self.assertFalse(view.holding_selection)
             self.assertEqual(window.marks_list.count(), 1)
+
+            QTest.mousePress(view.viewport(), Qt.MouseButton.LeftButton, pos=at_offset(start))
+            QTest.mouseMove(view.viewport(), at_offset(end))
+            QTest.mouseRelease(view.viewport(), Qt.MouseButton.LeftButton, pos=at_offset(end))
+            lookup = next(action for action in view._menu.actions() if action.text() == "查词")
+            with patch("desktop_vocabulary.WordDetail.play_pronunciations", autospec=True):
+                QTest.mouseClick(
+                    view._menu, Qt.MouseButton.LeftButton, pos=view._menu.actionGeometry(lookup).center(),
+                )
+            dialog = window.reader_word_dialog
+            self.assertIsNotNone(dialog)
+            self.assertTrue(dialog.isVisible())
+            self.assertEqual(dialog.detail.current_request.word, "this phrase")
+            self.assertEqual(dialog.detail.current_request.sentence, "Mark this phrase.")
+            self.assertFalse(view.holding_selection)
+            self.assertEqual(window.marks_list.count(), 1)
+            window._workspace_stack.setCurrentWidget(window.vocabulary_workspace)
+            self.assertFalse(dialog.isVisible())
 
     def test_contained_transcript_marks_are_kept_as_one_mark(self):
         class MarkOwner:

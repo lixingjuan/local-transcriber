@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 from dataclasses import dataclass, field
 
-from PySide6.QtCore import QSettings
+from PySide6.QtCore import QObject, QSettings, Signal
 
 from dictionary_library import DictionaryLibrary
 from dictionary_search import DictionarySearchService
@@ -23,10 +23,15 @@ class WordDetailRequest:
     sense_id: str | None = None
     fallback_to_global: bool = False
     autoplay: bool = False
+    sentence: str = ""
 
     @property
     def is_lookup(self) -> bool:
         return bool(self.word) and (self.source is None or self.fallback_to_global)
+
+
+class WordNoteEvents(QObject):
+    changed = Signal()
 
 
 @dataclass
@@ -38,6 +43,7 @@ class VocabularyContext:
     search: DictionarySearchService = field(init=False)
     primary_library: DictionaryLibrary | None = None
     libraries: tuple[DictionaryLibrary, ...] = field(init=False, default=())
+    note_events: WordNoteEvents = field(init=False, default_factory=WordNoteEvents)
 
     def __post_init__(self):
         directory = self.store.path.parent / (self.store.path.name + ".dictionaries")

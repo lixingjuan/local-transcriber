@@ -2351,6 +2351,7 @@ class MainWindow(QMainWindow):
         )
         self.transcript_list.itemClicked.connect(self._on_transcript_item_clicked)
         self.transcript_list.mark_requested.connect(self._mark_selection)
+        self.transcript_list.word_lookup_requested.connect(self._open_reader_word)
         self.transcript_list.selection_finished.connect(self._on_transcript_selection_finished)
         self.transcript_list.manual_scroll.connect(self._pause_transcript_follow)
         self._transcript_marks: list[list[dict[str, object]]] = []
@@ -2785,21 +2786,23 @@ class MainWindow(QMainWindow):
             self.dictionary_workspace.stop_playback()
         if self.vocabulary_workspace.word_dialog is not None:
             self.vocabulary_workspace.word_dialog.close()
+        if self.reader_word_dialog is not None:
+            self.reader_word_dialog.close()
         if page is self._notes_workspace:
             self._notes_workspace.ensure_loaded()
-        elif self.reader_word_dialog is not None:
-            self.reader_word_dialog.close()
         self._sync_workspace_width()
         if self._integrated_mac_title_bar:
             self._align_mac_title()
 
-    def _open_reader_word(self, word: str, position: QPoint) -> None:
+    def _open_reader_word(self, word: str, position: QPoint, sentence: str | None = None) -> None:
         if self.reader_word_dialog is None:
             self.reader_word_dialog = WordDetailDialog(self.vocabulary_context, self)
             self.vocabulary_workspace.register_detail(self.reader_word_dialog.detail)
             self.reader_word_dialog.detail.play_requested.connect(self.media_player.pause)
         dialog = self.reader_word_dialog
-        dialog.open_word(word, None, None, None)
+        if sentence is None:
+            sentence = self._notes_workspace.lookup_sentence(word) if self._notes_workspace is not None else ""
+        dialog.open_word(word, None, None, None, sentence=sentence)
         screen = QApplication.screenAt(position) or QApplication.primaryScreen()
         if screen is None:
             dialog.move(position + QPoint(12, 12))
@@ -4006,7 +4009,7 @@ class MainWindow(QMainWindow):
         self._sync_marks()
 
         self.reader_description.setText(
-            f"共 {len(transcript_items)} 个段落 · 单击字幕播放／暂停 · 拖选文字可标记"
+            f"共 {len(transcript_items)} 个段落 · 单击字幕播放／暂停 · 拖选文字可标记或查词"
         )
         self.reader_stack.setCurrentWidget(self.reader_content)
         self._update_translation_controls()
@@ -4891,6 +4894,8 @@ class MainWindow(QMainWindow):
         self.media_player.stop()
         if self.vocabulary_workspace.word_dialog is not None:
             self.vocabulary_workspace.word_dialog.close()
+        if self.reader_word_dialog is not None:
+            self.reader_word_dialog.close()
         self._save_ui_state()
         event.accept()
 
