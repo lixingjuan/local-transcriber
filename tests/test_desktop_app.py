@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QSettings, Qt, QVariantAnimation
+from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QSettings, Qt, QUrl, QVariantAnimation
 from PySide6.QtGui import QImage, QTextTable, QWheelEvent
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtTest import QTest
@@ -1481,6 +1481,99 @@ class DesktopAppTests(unittest.TestCase):
         window.output_name_edit.setText("meeting-notes")
         self.assertFalse(window.output_name_error.isVisibleTo(window))
         self.assertTrue(window.start_button.isEnabled())
+
+    def test_import_video_with_audio_only_saves_playable_audio_and_transcript(self):
+        import av
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / "lesson.mp4"
+            with av.open(str(source), "w") as container:
+                video = container.add_stream("mpeg4", rate=1)
+                video.width = video.height = 32
+                audio = container.add_stream("aac", rate=44_100)
+                audio.layout = "mono"
+                for _ in range(2):
+                    picture = av.VideoFrame.from_ndarray(np.zeros((32, 32, 3), dtype=np.uint8), format="rgb24")
+                    for packet in video.encode(picture):
+                        container.mux(packet)
+                    sound = av.AudioFrame.from_ndarray(
+                        np.zeros((1, 44_100), dtype=np.float32), format="fltp", layout="mono",
+                    )
+                    sound.sample_rate = 44_100
+                    for packet in audio.encode(sound):
+                        container.mux(packet)
+                for stream in (video, audio):
+                    for packet in stream.encode(None):
+                        container.mux(packet)
+            original_bytes = source.read_bytes()
+            cloud = root / "cloud"
+            cloud_recordings = cloud / "转写资料"
+            output = root / "output"
+            settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
+            history = HistoryStore(root / "history.json")
+            window = MainWindow(history, settings=settings)
+            self.addCleanup(QCoreApplication.sendPostedEvents, window, QEvent.Type.DeferredDelete)
+            self.addCleanup(window.deleteLater)
+            self.addCleanup(window.close)
+            self.addCleanup(window.media_player.setSource, QUrl())
+            window.output_edit.setText(str(output))
+            window.set_source(str(source))
+            self.assertFalse(window.keep_audio_only_check.isHidden())
+            self.assertTrue(window.keep_audio_only_check.isChecked())
+
+            def recognize(**options):
+                path = options["media_path"]
+                self.assertEqual(path.suffix, ".m4a")
+                with av.open(str(path)) as extracted:
+                    self.assertFalse(extracted.streams.video)
+                    self.assertEqual(len(extracted.streams.audio), 1)
+                    self.assertAlmostEqual(extracted.duration / av.time_base, 2.0, delta=0.1)
+                    self.assertTrue(any(extracted.decode(audio=0)))
+                return [TranscriptSegment(0.25, 1.5, "Hello!")], [], {"duration_seconds": 2.0}
+
+            with (
+                patch("desktop_app.CLOUD_ROOT", cloud),
+                patch("desktop_app.CLOUD_RECORDINGS_DIR", cloud_recordings),
+                patch("desktop_app.transcribe", side_effect=recognize) as transcribe_mock,
+            ):
+                window.start_transcription()
+                for _ in range(300):
+                    if window.thread is None:
+                        break
+                    self.app.processEvents()
+                    sleep(0.02)
+                self.assertIsNone(window.thread)
+                self.assertEqual(window._task_outcome, "complete", window.log_edit.toPlainText())
+                transcribe_mock.assert_called_once()
+
+                result_folder = output / "lesson"
+                cloud_folder = cloud_recordings / "lesson"
+                cloud_audio = cloud_folder / "lesson.m4a"
+                self.assertEqual(source.read_bytes(), original_bytes)
+                self.assertEqual((result_folder / "lesson.m4a").read_bytes(), cloud_audio.read_bytes())
+                self.assertFalse(list(output.rglob("*.mp4")))
+                self.assertFalse(list(cloud.rglob("*.mp4")))
+                for path in (result_folder / "lesson.json", cloud_folder / "transcript.json"):
+                    payload = json.loads(path.read_text())
+                    self.assertEqual(payload["metadata"]["source"], str(cloud_audio))
+                    self.assertEqual(payload["segments"][0]["start"], 0.25)
+                record, = history.list_records()
+                self.assertEqual(record.media_path, str(cloud_audio))
+                window._open_history_record(record.id)
+                local_audio = result_folder / "lesson.m4a"
+                self.assertEqual(window.media_player.source().toLocalFile(), str(local_audio))
+                for _ in range(100):
+                    if window.media_player.isSeekable():
+                        break
+                    QTest.qWait(20)
+                self.assertTrue(window.media_player.isSeekable())
+                window.media_player.setPosition(250)
+                self.assertEqual(window.media_player.position(), 250)
+                window._prepare_retranscription(record.id)
+                self.assertEqual(window.source_edit.text(), str(local_audio))
+                self.assertTrue(window.keep_audio_only_check.isHidden())
 
     def test_cancel_configuration_returns_to_library(self):
         window = MainWindow()

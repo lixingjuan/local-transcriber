@@ -128,6 +128,7 @@ from transcribe import (
     build_dialogue,
     diarize,
     download_audio,
+    extract_listening_audio,
     fetch_media_title,
     format_clock,
     is_url,
@@ -145,6 +146,7 @@ MEDIA_FILTER = (
     "音视频文件 (*.mp3 *.m4a *.wav *.flac *.aac *.ogg *.mp4 *.mov *.mkv *.webm *.avi);;"
     "所有文件 (*)"
 )
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi"}
 MEDIA_EXTENSIONS = {
     ".mp3",
     ".m4a",
@@ -152,11 +154,7 @@ MEDIA_EXTENSIONS = {
     ".flac",
     ".aac",
     ".ogg",
-    ".mp4",
-    ".mov",
-    ".mkv",
-    ".webm",
-    ".avi",
+    *VIDEO_EXTENSIONS,
 }
 MODEL_LABELS = {
     "快速（base）": "base",
@@ -633,29 +631,41 @@ def replace_transcript_files(
         if stale not in changes and stale.is_file():
             changes[stale] = None
 
+    cloud_result = task.cloud_result
+    if cloud_result:
+        with TemporaryDirectory(prefix=".retranscribe-cloud-", dir=result.parent) as directory:
+            pending = Path(directory) / "transcript.json"
+            payload = json.loads(destinations[result].read_text(encoding="utf-8"))
+            old_payload = json.loads(cloud_result.read_text(encoding="utf-8"))
+            old_metadata = old_payload.get("metadata") or {}
+            payload["metadata"]["source"] = old_metadata.get("source") or media.name
+            pending.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            changes[cloud_result] = pending
+            install_record_files(result, changes, begin_install)
+    else:
+        install_record_files(result, changes, begin_install)
+    return list(destinations)
+
+
+def install_record_files(
+    result: Path, changes: dict[Path, Path | None], begin_install: Callable[[], None],
+) -> None:
+    """Publish a record's files together, restoring any previous files on failure."""
     with contextlib.ExitStack() as stack:
         directories = {}
         operations = []
-        cloud_result = task.cloud_result
-        for target in dict.fromkeys([*changes, *([cloud_result] if cloud_result else [])]):
+        for target, source in changes.items():
             if target.parent not in directories:
                 directories[target.parent] = Path(stack.enter_context(
-                    TemporaryDirectory(prefix=".retranscribe-", dir=target.parent)
+                    TemporaryDirectory(prefix=".install-record-", dir=target.parent)
                 ))
             staging = directories[target.parent]
             backup = None
             if target.is_file():
                 backup = staging / ("previous-" + target.name)
                 shutil.copy2(target, backup)
-            source = changes.get(target)
-            pending = staging / ("new-" + target.name) if source or target == cloud_result else None
-            if target == cloud_result:
-                payload = json.loads(destinations[result].read_text(encoding="utf-8"))
-                old_payload = json.loads(target.read_text(encoding="utf-8"))
-                old_metadata = old_payload.get("metadata") or {}
-                payload["metadata"]["source"] = old_metadata.get("source") or media.name
-                pending.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            elif pending is not None:
+            pending = staging / ("new-" + target.name) if source is not None else None
+            if pending is not None:
                 shutil.copy2(source, pending)
             operations.append((target, pending, backup))
 
@@ -676,8 +686,6 @@ def replace_transcript_files(
                 else:
                     backup.replace(target)
             raise
-
-    return list(destinations)
 
 
 class TranscriptionWorker(QObject):
@@ -701,6 +709,8 @@ class TranscriptionWorker(QObject):
         bbc_download: Future[PreparedBBCAudio] | None = None,
         model_loader: Callable[[str], WhisperModel] | None = None,
         retranscription: Retranscription | None = None,
+        *,
+        keep_audio_only: bool = False,
     ) -> None:
         super().__init__()
         self.source = source
@@ -714,6 +724,7 @@ class TranscriptionWorker(QObject):
         self.bbc_download = bbc_download
         self.model_loader = model_loader
         self.retranscription = retranscription
+        self.keep_audio_only = keep_audio_only
         self._cancel_event = threading.Event()
         self._installing = False
 
@@ -740,6 +751,21 @@ class TranscriptionWorker(QObject):
                 self.stage.emit("正在准备素材…")
                 media_path = self._resolve_media()
                 self._ensure_active()
+                output_stem = self.output_name or _clean_default_output_name(media_path.stem) or "转写"
+                result_dir = self.output_dir / output_stem
+                task = self.retranscription
+                audio_target = None
+                if self.keep_audio_only and task is None:
+                    self.stage.emit("正在准备听读音频…")
+                    self.output_dir.mkdir(parents=True, exist_ok=True)
+                    audio_staging = Path(staging.enter_context(
+                        TemporaryDirectory(prefix=".listening-audio-", dir=self.output_dir)
+                    ))
+                    audio_target = result_dir / f"{output_stem}.m4a"
+                    staged_audio = audio_staging / audio_target.name
+                    extract_listening_audio(media_path, staged_audio, self.is_cancelled)
+                    media_path = staged_audio
+                    self._ensure_active()
                 self.stage.emit("正在识别语音…")
                 segments, words, metadata = transcribe(
                     media_path=media_path,
@@ -754,14 +780,15 @@ class TranscriptionWorker(QObject):
                     raise RuntimeError("没有识别到语音内容。")
 
                 self.stage.emit("正在写入结果…")
-                output_stem = self.output_name or _clean_default_output_name(media_path.stem) or "转写"
-                result_dir = self.output_dir / output_stem
                 if self.bbc_episode is not None:
                     output_stem = "transcript"
                     result_dir = self.output_dir / self.bbc_episode.folder
                     metadata["bbc_episode"] = self.bbc_episode.metadata()
                 write_dir = result_dir
-                if task := self.retranscription:
+                if audio_target is not None:
+                    write_dir = audio_staging
+                    metadata["source"] = str(audio_target.resolve())
+                if task is not None:
                     result_dir = task.result.parent
                     output_stem = task.result.stem
                     write_dir = Path(staging.enter_context(
@@ -795,6 +822,13 @@ class TranscriptionWorker(QObject):
                 self._ensure_active()
                 if task is not None:
                     paths = replace_transcript_files(task, paths, media_path, self._begin_retranscription_install)
+                elif audio_target is not None:
+                    result_dir.mkdir(parents=True, exist_ok=True)
+                    changes = {result_dir / path.name: path for path in paths}
+                    result = result_dir / f"{output_stem}.json"
+                    install_record_files(result, changes | {audio_target: media_path}, self._ensure_active)
+                    paths = list(changes)
+                    media_path = audio_target
                 transcript_items = [
                     {"start": item.start, "end": item.end, "text": item.text}
                     for item in segments
@@ -2123,6 +2157,10 @@ class MainWindow(QMainWindow):
         output_label = QLabel("保存位置")
         settings_grid.addWidget(output_label, 12, 0, 1, 2)
         settings_grid.addWidget(output_widget, 13, 0, 1, 2)
+        self.keep_audio_only_check = QCheckBox("仅保留音频")
+        self.keep_audio_only_check.setToolTip("声迹保存用于听读的音频副本，原视频仍在原位置。")
+        self.keep_audio_only_check.hide()
+        settings_grid.addWidget(self.keep_audio_only_check, 14, 0, 1, 2)
         settings_layout.addLayout(settings_grid)
         control_layout.addWidget(self.settings_box)
         control_layout.addStretch()
@@ -2941,6 +2979,10 @@ class MainWindow(QMainWindow):
         self._reset_retranscription()
         self._reset_task_feedback(keep_log=not navigate)
         self.source_edit.setText(source)
+        self.keep_audio_only_check.setChecked(True)
+        self.keep_audio_only_check.setVisible(
+            not is_url(source) and Path(source).suffix.lower() in VIDEO_EXTENSIONS
+        )
         self._selected_bbc_episode = bbc_episode
         self._output_name_user_edited = False
         bbc_key = episode_key(source)
@@ -2982,11 +3024,7 @@ class MainWindow(QMainWindow):
                 )
             except OSError:
                 size_text = "本地文件"
-            kind = (
-                "视频"
-                if path.suffix.lower() in {".mp4", ".mov", ".mkv", ".webm", ".avi"}
-                else "音频"
-            )
+            kind = "视频" if path.suffix.lower() in VIDEO_EXTENSIONS else "音频"
             self.drop_area.show_source(
                 path.name, f"{kind}文件 · {size_text}", tooltip=str(path)
             )
@@ -3057,6 +3095,7 @@ class MainWindow(QMainWindow):
         self._clear_bbc_batch()
         self._reset_retranscription()
         self.source_edit.clear()
+        self.keep_audio_only_check.hide()
         self.drop_area.clear_source()
         self.start_button.setEnabled(False)
         self._reset_task_feedback()
@@ -3275,6 +3314,7 @@ class MainWindow(QMainWindow):
 
         self.set_source(str(media))
         self._retranscription = Retranscription(record_id, result, previous, metadata, cloud_result)
+        self.keep_audio_only_check.hide()
         self.workspace_source_name.setText(record.title)
         self.execution_source_name.setText(record.title)
         self.config_title.setText("准备重新转写")
@@ -3749,6 +3789,9 @@ class MainWindow(QMainWindow):
             bbc_download=download,
             model_loader=batch.model_loader if batch else None,
             retranscription=task,
+            keep_audio_only=(
+                not self.keep_audio_only_check.isHidden() and self.keep_audio_only_check.isChecked()
+            ),
         )
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)

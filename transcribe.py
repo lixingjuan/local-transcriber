@@ -7,6 +7,8 @@ import argparse
 import json
 import sys
 from dataclasses import asdict, dataclass
+from fractions import Fraction
+from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Iterable
 from urllib.parse import urlparse
@@ -66,6 +68,44 @@ CancelCheck = Callable[[], bool]
 def _raise_if_cancelled(cancel_check: CancelCheck | None) -> None:
     if cancel_check and cancel_check():
         raise RuntimeError("操作已取消。")
+
+
+def extract_listening_audio(
+    source: Path, destination: Path, cancel_check: CancelCheck | None = None,
+) -> None:
+    """Encode the first audio track as an AAC-only M4A for playback and transcription."""
+    import av
+
+    sample_rate = 48_000
+    time_base = Fraction(1, sample_rate)
+    try:
+        with av.open(str(source), mode="r") as media:
+            if not media.streams.audio:
+                raise RuntimeError("视频中没有可提取的音轨。")
+            source_audio = media.streams.audio[0]
+            layout = "mono" if source_audio.codec_context.channels == 1 else "stereo"
+            resampler = av.AudioResampler(format="fltp", layout=layout, rate=sample_rate)
+            with av.open(str(destination), mode="w") as output:
+                audio = output.add_stream("aac", rate=sample_rate)
+                audio.layout = layout
+                audio.bit_rate = 64_000 if layout == "mono" else 128_000
+                sample_count = 0
+                for frame in chain(media.decode(source_audio), (None,)):
+                    _raise_if_cancelled(cancel_check)
+                    if frame is not None:
+                        frame.pts = None
+                    for resampled in resampler.resample(frame):
+                        resampled.time_base = time_base
+                        resampled.pts = sample_count
+                        sample_count += resampled.samples
+                        for packet in audio.encode(resampled):
+                            output.mux(packet)
+                if not sample_count:
+                    raise RuntimeError("视频中没有可提取的音频内容。")
+                for packet in audio.encode(None):
+                    output.mux(packet)
+    except av.error.FFmpegError as exc:
+        raise RuntimeError(f"无法提取视频音频：{exc}") from exc
 
 
 def fetch_media_title(url: str) -> str:
