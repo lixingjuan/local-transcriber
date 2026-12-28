@@ -14,6 +14,7 @@ from desktop_tree import SIDEBAR_LAYOUT_MARGINS, SIDEBAR_LAYOUT_SPACING, Sidebar
 from desktop_vocabulary import VOCABULARY_STYLE, WordDetail
 from dictionary_search import WordSearchResult
 from vocabulary_context import VocabularyContext, WordDetailRequest
+from word_utils import word_key
 
 
 class DictionaryLookupWorkspace(SidebarSplitter):
@@ -157,6 +158,8 @@ class DictionaryLookupWorkspace(SidebarSplitter):
             self._set_status("没有匹配结果；按回车可直接查询这个词")
         if first is not None:
             self.results.setCurrentItem(first)
+            if word_key(results.words[0].word) == word_key(query):
+                self.detail.add_to_favorites()
 
     def _show_result(self, current: QListWidgetItem | None, _previous=None) -> None:
         if current is None:

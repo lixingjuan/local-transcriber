@@ -3,6 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from PySide6.QtTest import QSignalSpy
 from PySide6.QtWidgets import QApplication
 
 from desktop_dictionary import DictionaryLookupWorkspace
@@ -40,6 +41,7 @@ class DictionaryLookupWorkspaceTests(unittest.TestCase):
         self.assertEqual(self.workspace.results.count(), 2)
         self.assertEqual(self.workspace.detail.current_request, WordDetailRequest(word="structure"))
         self.workspace.detail._next_accent.assert_not_called()
+        self.assertEqual(self.store.favorite_count(), 0)
 
         result = self.workspace.results.currentItem()
         self.workspace.results.itemClicked.emit(result)
@@ -47,6 +49,27 @@ class DictionaryLookupWorkspaceTests(unittest.TestCase):
 
         self.assertEqual(self.workspace.detail._next_accent.call_count, 2)
         self.assertEqual(self.workspace.detail.pending_accents, ["英音", "美音"])
+
+    def test_search_timer_adds_only_the_exact_first_result_to_favorites(self):
+        self.context.search.search.return_value = DictionarySearchResults(words=(
+            WordSearchResult("structure", ("主要词库",)),
+            WordSearchResult("structured", ("主要词库",)),
+        ))
+        changes = QSignalSpy(self.workspace.detail.favorite_changed)
+
+        self.workspace.search.setText(" STRUCTURE ")
+
+        self.assertTrue(changes.wait(2000))
+        self.assertEqual(self.store.favorite_words_by_recency(), ["structure"])
+        self.assertEqual(self.workspace.detail.favorite_button.text(), "★ 已加入")
+        self.workspace.detail._next_accent.assert_not_called()
+
+        self.workspace.search.returnPressed.emit()
+
+        self.assertEqual(changes.count(), 1)
+        self.assertEqual(self.store.favorite_count(), 1)
+        self.workspace.search.clear()
+        self.assertEqual(self.workspace.results.item(0).text(), "structure")
 
     def test_empty_query_shows_recent_favorites_without_autoplay(self):
         self.store.set_favorite("atmosphere", True)

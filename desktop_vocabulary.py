@@ -392,6 +392,9 @@ class WordDetail(QWidget):
     def _toggle_favorite(self):
         self._update_favorite(toggle=True)
 
+    def add_to_favorites(self) -> None:
+        self._update_favorite(toggle=False)
+
     def _update_favorite(self, *, toggle: bool) -> None:
         word = self.current_word
         if not word_key(word):
@@ -807,7 +810,7 @@ class WordDetailDialog(QDialog):
         self.detail.back_button.setVisible(bool(self.history))
         self.detail.show_request(request)
         if save_to_favorites:
-            self.detail._update_favorite(toggle=False)
+            self.detail.add_to_favorites()
 
     def _follow(self, word: str, sense_id: str):
         current = self.detail.current_request
