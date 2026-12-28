@@ -2039,6 +2039,9 @@ print(json.dumps({{"done": True}}), flush=True)
             def mediaStatus(self):
                 return QMediaPlayer.MediaStatus.LoadedMedia
 
+            def playbackState(self):
+                return QMediaPlayer.PlaybackState.StoppedState
+
             def play(self):
                 self.played = True
 
@@ -2088,6 +2091,9 @@ print(json.dumps({{"done": True}}), flush=True)
                 with (
                     patch.object(window.media_player, "mediaStatus", return_value=QMediaPlayer.MediaStatus.LoadedMedia),
                     patch.object(window.media_player, "isSeekable", return_value=True),
+                    patch.object(
+                        window.media_player, "playbackState", return_value=QMediaPlayer.PlaybackState.PlayingState,
+                    ) as playback_state,
                     patch.object(window.media_player, "position", side_effect=lambda: position),
                     patch.object(window.media_player, "setPosition", side_effect=seek),
                     patch.object(window.media_player, "play") as play,
@@ -2101,36 +2107,83 @@ print(json.dumps({{"done": True}}), flush=True)
                         self.assertEqual(scrollbar.value(), initial_scroll)
                     self.assertEqual(play.call_count, 3)
 
-                    last_visible = max(
-                        row for row in range(view.count())
-                        if viewport.rect().contains(view.visualItemRect(view.item(row)))
-                    )
-                    seek(last_visible * 1000)
+                    seek(12000)
+                    self.assertEqual(view.currentRow(), 12)
                     self.assertEqual(scrollbar.value(), initial_scroll)
-                    seek((last_visible + 1) * 1000)
-                    self.assertGreater(scrollbar.value(), initial_scroll)
-                    self.assertTrue(viewport.rect().contains(view.visualItemRect(view.currentItem())))
 
                     point = viewport.rect().center()
-                    event = QWheelEvent(
-                        QPointF(point), QPointF(viewport.mapToGlobal(point)),
-                        QPoint(), QPoint(0, -360), Qt.MouseButton.NoButton,
-                        Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False,
-                    )
-                    QCoreApplication.sendEvent(viewport, event)
+
+                    def scroll(delta, phase=Qt.ScrollPhase.NoScrollPhase):
+                        event = QWheelEvent(
+                            QPointF(point), QPointF(viewport.mapToGlobal(point)),
+                            QPoint(), QPoint(0, delta), Qt.MouseButton.NoButton,
+                            Qt.KeyboardModifier.NoModifier, phase, False,
+                        )
+                        QCoreApplication.sendEvent(viewport, event)
+
+                    timer = window._transcript_follow_timer
+                    self.assertEqual(timer.interval(), 5000)
+                    scroll(-360)
                     manually_scrolled = scrollbar.value()
                     self.assertGreater(manually_scrolled, initial_scroll)
                     seek(1000)
                     self.assertEqual(view.currentRow(), 1)
                     self.assertEqual(scrollbar.value(), manually_scrolled)
                     self.assertTrue(window.return_to_playback_button.isVisible())
+                    self.assertTrue(timer.isActive())
 
                     QTest.mouseClick(window.return_to_playback_button, Qt.MouseButton.LeftButton)
                     self.assertEqual(position, 1000)
                     self.assertTrue(viewport.rect().contains(view.visualItemRect(view.currentItem())))
                     self.assertFalse(window.return_to_playback_button.isVisible())
+                    self.assertFalse(timer.isActive())
                     seek(40000)
                     self.assertTrue(viewport.rect().contains(view.visualItemRect(view.currentItem())))
+                    self.assertTrue(view.visualItemRect(view.currentItem()).contains(viewport.rect().center()))
+
+                    timer.setInterval(120)
+                    scroll(0, Qt.ScrollPhase.ScrollBegin)
+                    scroll(-240, Qt.ScrollPhase.ScrollUpdate)
+                    scroll(-120, Qt.ScrollPhase.ScrollMomentum)
+                    seek(24000)
+                    self.assertTrue(window.return_to_playback_button.isVisible())
+                    self.assertFalse(timer.isActive())
+                    scroll(0, Qt.ScrollPhase.ScrollEnd)
+                    self.assertTrue(timer.isActive())
+                    QTest.qWait(400)
+                    self.assertEqual(view.currentRow(), 24)
+                    self.assertTrue(view.visualItemRect(view.currentItem()).contains(viewport.rect().center()))
+                    self.assertFalse(window.return_to_playback_button.isVisible())
+                    for row in (25, 26):
+                        self.assertTrue(viewport.rect().contains(view.visualItemRect(view.item(row))))
+                        seek(row * 1000)
+                        self.assertEqual(view.visualItemRect(view.currentItem()).center().y(), point.y())
+
+                    scroll(-360)
+                    lower_point = QPoint(point.x(), viewport.height() * 3 // 4)
+                    lower_row = view.indexAt(lower_point).row()
+                    seek(lower_row * 1000)
+                    self.assertTrue(viewport.rect().contains(view.visualItemRect(view.currentItem())))
+                    self.assertGreater(view.visualItemRect(view.currentItem()).top(), point.y())
+                    QTest.qWait(400)
+                    self.assertTrue(view.visualItemRect(view.currentItem()).contains(point))
+
+                    scroll(360)
+                    visible_row = view.indexAt(viewport.rect().center()).row()
+                    seek(visible_row * 1000)
+                    self.assertTrue(timer.isActive())
+                    QTest.qWait(400)
+                    self.assertTrue(window._transcript_following)
+                    self.assertEqual(view.visualItemRect(view.currentItem()).center().y(), point.y())
+
+                    scroll(-360)
+                    seek(1000)
+                    playback_state.return_value = QMediaPlayer.PlaybackState.PausedState
+                    window._on_playback_state_changed(playback_state.return_value)
+                    QTest.qWait(160)
+                    self.assertTrue(window.return_to_playback_button.isVisible())
+                    self.assertEqual(view.currentRow(), 1)
+                    self.assertFalse(timer.isActive())
             finally:
                 window.close()
 
@@ -2226,7 +2279,12 @@ print(json.dumps({{"done": True}}), flush=True)
                 )
 
             window._highlight_transcript_row(0)
-            with patch.object(window, "_toggle_playback") as toggle:
+            with (
+                patch.object(window, "_toggle_playback") as toggle,
+                patch.object(
+                    window.media_player, "playbackState", return_value=QMediaPlayer.PlaybackState.PlayingState,
+                ),
+            ):
                 QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=at_offset(start))
                 toggle.assert_called_once()
                 toggle.reset_mock()
@@ -2236,10 +2294,12 @@ print(json.dumps({{"done": True}}), flush=True)
                 self.assertEqual(view.currentRow(), 0)
                 QTest.mouseRelease(view.viewport(), Qt.MouseButton.LeftButton, pos=at_offset(end))
                 self.assertEqual(view.selection, {0: (start, end)})
+                self.assertFalse(window._transcript_follow_timer.isActive())
                 window._highlight_transcript_row(1)
                 self.assertEqual(view.currentRow(), 0)
                 view._menu.actions()[0].trigger()
                 toggle.assert_not_called()
+                self.assertTrue(window._transcript_follow_timer.isActive())
             self.assertFalse(view.holding_selection)
             self.assertEqual(view.marked_ranges[0], [(start, end)])
             self.assertEqual(window.marks_list.item(0).text(), "00:00:00\nthis phrase")

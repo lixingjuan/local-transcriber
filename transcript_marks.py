@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from math import ceil
 
-from PySide6.QtCore import QPoint, QPointF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEasingCurve, QPoint, QPointF, QPropertyAnimation, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAbstractTextDocumentLayout, QColor, QFont, QPalette, QTextCharFormat,
     QTextCursor, QTextDocument,
@@ -88,6 +88,7 @@ class SelectableSubtitles(QListWidget):
     word_lookup_requested = Signal(str, QPoint, str)
     selection_finished = Signal()
     manual_scroll = Signal()
+    scroll_finished = Signal()
 
     def __init__(self) -> None:
         super().__init__()
@@ -96,6 +97,7 @@ class SelectableSubtitles(QListWidget):
         self._press = None
         self._anchor = None
         self._dragged = False
+        self._wheel_scrolling = False
         self._menu = QMenu(self)
         self._menu.addAction("标记", self._save_selection)
         self._menu.addAction("查词", self._lookup_selection)
@@ -105,12 +107,33 @@ class SelectableSubtitles(QListWidget):
         self.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setMouseTracking(True)
-        self.verticalScrollBar().actionTriggered.connect(self._scrollbar_action)
+        scrollbar = self.verticalScrollBar()
+        scrollbar.actionTriggered.connect(self._scrollbar_action)
+        scrollbar.sliderPressed.connect(self.manual_scroll)
+        scrollbar.sliderReleased.connect(self.scroll_finished)
+        self._playback_scroll = QPropertyAnimation(scrollbar, b"value", self)
+        self._playback_scroll.setDuration(220)
+        self._playback_scroll.setEasingCurve(QEasingCurve.Type.InOutCubic)
 
     def _scrollbar_action(self, _action: int) -> None:
         scrollbar = self.verticalScrollBar()
         if scrollbar.sliderPosition() != scrollbar.value():
             self.manual_scroll.emit()
+
+    def wheelEvent(self, event) -> None:
+        phase = event.phase()
+        phased_scroll = phase not in (Qt.ScrollPhase.NoScrollPhase, Qt.ScrollPhase.ScrollEnd)
+        if phased_scroll and not self._wheel_scrolling:
+            self._wheel_scrolling = True
+            self.manual_scroll.emit()
+        super().wheelEvent(event)
+        if phase == Qt.ScrollPhase.ScrollEnd:
+            self._wheel_scrolling = False
+            self.scroll_finished.emit()
+
+    @property
+    def browsing(self) -> bool:
+        return self.holding_selection or self._wheel_scrolling or self.verticalScrollBar().isSliderDown()
 
     def set_playback_row(self, row: int) -> None:
         auto_scroll = self.hasAutoScroll()
@@ -120,24 +143,26 @@ class SelectableSubtitles(QListWidget):
         finally:
             self.setAutoScroll(auto_scroll)
 
-    def _playback_scroll_offset(self, row: int) -> int:
-        rect = self.visualItemRect(self.item(row))
-        height = self.viewport().height()
-        if rect.height() > height:
-            # Keep a long row still if it already fills the viewport.
-            return max(0, rect.top()) + min(0, rect.bottom() - height + 1)
-        if rect.top() < 0:
-            return rect.top()
-        return max(0, rect.bottom() - height + 1)
+    def playback_row_is_visible(self, row: int) -> bool:
+        item = self.item(row)
+        return item is not None and self.visualItemRect(item).intersects(self.viewport().rect())
 
-    def reveal_playback_row(self, row: int) -> None:
-        offset = self._playback_scroll_offset(row)
+    def cancel_playback_scroll(self) -> None:
+        self._playback_scroll.stop()
+
+    def center_playback_row(self, row: int, *, animated: bool = False) -> None:
+        self.cancel_playback_scroll()
+        rect = self.visualItemRect(self.item(row))
+        offset = rect.center().y() - self.viewport().rect().center().y()
         if offset:
             scrollbar = self.verticalScrollBar()
-            # Leave room for the adjacent text after crossing the viewport edge.
-            spare_height = self.viewport().height() - self.visualItemRect(self.item(row)).height()
-            padding = min(32, max(0, spare_height))
-            scrollbar.setValue(scrollbar.value() + offset + (padding if offset > 0 else -padding))
+            position = scrollbar.value() + offset
+            if animated:
+                self._playback_scroll.setStartValue(scrollbar.value())
+                self._playback_scroll.setEndValue(max(scrollbar.minimum(), min(scrollbar.maximum(), position)))
+                self._playback_scroll.start()
+            else:
+                scrollbar.setValue(position)
 
     @property
     def holding_selection(self) -> bool:
@@ -247,13 +272,17 @@ class SelectableSubtitles(QListWidget):
             right = end if row == last else utf16_length(item.text())
             if left < right:
                 selection[row] = (left, right)
+        began_selection = bool(selection) and not self.selection
         self.selection = selection
+        if began_selection:
+            self.manual_scroll.emit()
         self.viewport().update()
 
     def mousePressEvent(self, event) -> None:
         if event.button() != Qt.MouseButton.LeftButton:
             super().mousePressEvent(event)
             return
+        self.cancel_playback_scroll()
         self.cancel_selection()
         self._press = event.position().toPoint()
         self._anchor = self._text_position(self._press, exact=True)
@@ -302,5 +331,8 @@ class SelectableSubtitles(QListWidget):
             self.manual_scroll.emit()
 
     def hideEvent(self, event) -> None:
+        if self._wheel_scrolling:
+            self._wheel_scrolling = False
+            self.scroll_finished.emit()
         self.cancel_selection()
         super().hideEvent(event)

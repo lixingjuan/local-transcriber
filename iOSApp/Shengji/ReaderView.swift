@@ -1623,22 +1623,7 @@ private struct RecordPicker: View {
 }
 
 private struct TranscriptReaderPage: View {
-    private enum SegmentVisibility {
-        case hidden, partial, readable
-
-        init(_ geometry: GeometryProxy) {
-            let row = CGRect(origin: .zero, size: geometry.size)
-            guard let viewport = geometry.bounds(of: .scrollView) else { self = .hidden; return }
-            let visibleHeight = row.intersection(viewport).height
-            if visibleHeight <= 0 {
-                self = .hidden
-            } else if visibleHeight >= min(row.height, viewport.height) - 1 {
-                self = .readable
-            } else {
-                self = .partial
-            }
-        }
-    }
+    private static let followDelay: Duration = .seconds(5)
 
     let record: SavedRecord
     @ObservedObject var model: ReaderModel
@@ -1648,7 +1633,9 @@ private struct TranscriptReaderPage: View {
     @State private var selectionScroll: SelectableTranscriptText.Coordinator?
     @State private var stationarySegment: Int?
     @State private var followsPlayback = true
-    @State private var segmentVisibility: [Int: SegmentVisibility] = [:]
+    @State private var scrollInteraction = TranscriptScrollProbe.Interaction()
+    @State private var scrollActivity = 0
+    @State private var visibleSegments: Set<Int> = []
     @State private var showMarks = false
     @State private var showChapters = false
     @State private var showWorksheet = false
@@ -1659,6 +1646,13 @@ private struct TranscriptReaderPage: View {
         guard followsPlayback, transcriptLaidOut, activeTextSelection == nil, selectionScroll == nil,
               !showChapters, pendingChapter == nil, model.currentSegment != stationarySegment else { return nil }
         return model.currentSegment
+    }
+
+    private var followResumeRequest: Int? {
+        guard !followsPlayback, model.playing, transcriptLaidOut,
+              activeTextSelection == nil, selectionScroll == nil,
+              !showMarks, !showChapters, pendingChapter == nil, !showWorksheet else { return nil }
+        return scrollActivity
     }
 
     var body: some View {
@@ -1803,17 +1797,32 @@ private struct TranscriptReaderPage: View {
                                         .onTapGesture { tapSegment(at: index) }
                                         .accessibilityHidden(true)
                                 }
-                                .onGeometryChange(for: SegmentVisibility.self) {
-                                    SegmentVisibility($0)
-                                } action: { visibility in
-                                    segmentVisibility[index] = visibility == .hidden ? nil : visibility
+                                .onGeometryChange(for: Bool.self) { geometry in
+                                    guard let viewport = geometry.bounds(of: .scrollView) else { return false }
+                                    let row = CGRect(origin: .zero, size: geometry.size)
+                                    return row.intersection(viewport).height > 0
+                                } action: { isVisible in
+                                    if isVisible {
+                                        visibleSegments.insert(index)
+                                    } else {
+                                        visibleSegments.remove(index)
+                                    }
                                 }
-                                .onDisappear { segmentVisibility[index] = nil }
+                                .onDisappear { visibleSegments.remove(index) }
                             }
                         }
                         .padding(.horizontal, 12)
+                        .background { TranscriptScrollProbe(interaction: scrollInteraction).allowsHitTesting(false) }
+                        .onGeometryChange(for: CGFloat.self) { geometry in
+                            return geometry.frame(in: .scrollView).minY
+                        } action: { _ in
+                            if !followsPlayback { scrollActivity += 1 }
+                        }
                     }
-                    .modifier(TranscriptManualScroll { followsPlayback = false })
+                    .modifier(TranscriptManualScroll {
+                        followsPlayback = false
+                        scrollActivity += 1
+                    })
                     .onGeometryChange(for: Bool.self) { geometry in
                         geometry.size.height > 0
                     } action: { ready in
@@ -1825,18 +1834,30 @@ private struct TranscriptReaderPage: View {
                     .task(id: followedSegment) {
                         guard let index = followedSegment else { return }
                         await Task.yield()
-                        guard !Task.isCancelled, followedSegment == index,
-                              segmentVisibility[index] != .readable else { return }
-                        withAnimation(.easeInOut(duration: 0.2)) { proxy.scrollTo(index) }
+                        guard !Task.isCancelled, followedSegment == index else { return }
+                        withAnimation(.easeInOut(duration: 0.2)) { proxy.scrollTo(index, anchor: .center) }
+                    }
+                    .task(id: followResumeRequest) {
+                        guard let request = followResumeRequest else { return }
+                        do {
+                            repeat {
+                                while scrollInteraction.isActive {
+                                    try await Task.sleep(for: .milliseconds(100))
+                                }
+                                try await Task.sleep(for: Self.followDelay)
+                            } while scrollInteraction.isActive
+                            guard !Task.isCancelled, followResumeRequest == request else { return }
+                            resumeFollowing(using: proxy)
+                        } catch {
+                            return
+                        }
                     }
                     .overlay(alignment: .bottomTrailing) {
                         if !followsPlayback, let index = model.currentSegment,
-                           segmentVisibility[index] == nil {
+                           !visibleSegments.contains(index) {
                             Button("回到播放位置", systemImage: "location.fill") {
                                 activeTextSelection?.dismissSelection()
-                                stationarySegment = index
-                                followsPlayback = true
-                                withAnimation(.easeInOut(duration: 0.2)) { proxy.scrollTo(index) }
+                                resumeFollowing(using: proxy)
                             }
                             .font(.subheadline.weight(.semibold))
                             .buttonStyle(.borderedProminent)
@@ -1924,6 +1945,7 @@ private struct TranscriptReaderPage: View {
             selectionChanged: { coordinator, isSelected in
                 if isSelected {
                     activeTextSelection = coordinator
+                    followsPlayback = false
                 } else if activeTextSelection === coordinator {
                     stationarySegment = model.currentSegment
                     activeTextSelection = nil
@@ -1940,12 +1962,21 @@ private struct TranscriptReaderPage: View {
         )
     }
 
+    private func resumeFollowing(using proxy: ScrollViewProxy) {
+        stationarySegment = model.currentSegment
+        followsPlayback = true
+        if let index = model.currentSegment {
+            withAnimation(.easeInOut(duration: 0.2)) { proxy.scrollTo(index, anchor: .center) }
+        }
+    }
+
     private func tapSegment(at index: Int) {
         if let activeTextSelection {
             activeTextSelection.dismissSelection()
             return
         }
-        stationarySegment = index
+        followsPlayback = false
+        scrollActivity += 1
         model.playSegment(at: index)
     }
 }
@@ -1956,7 +1987,7 @@ private struct TranscriptManualScroll: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 18.0, *) {
             content.onScrollPhaseChange { _, phase in
-                if phase == .interacting { onScroll() }
+                if phase == .interacting || phase == .decelerating { onScroll() }
             }
         } else {
             content.simultaneousGesture(DragGesture().onChanged { value in
@@ -1964,6 +1995,40 @@ private struct TranscriptManualScroll: ViewModifier {
             })
         }
     }
+}
+
+private struct TranscriptScrollProbe: UIViewRepresentable {
+    @MainActor
+    final class Interaction {
+        weak var scrollView: UIScrollView?
+
+        var isActive: Bool {
+            guard let scrollView else { return false }
+            return scrollView.isTracking || scrollView.isDragging || scrollView.isDecelerating
+        }
+    }
+
+    final class ProbeView: UIView {
+        var interaction: Interaction?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            guard window != nil else { return }
+            var ancestor = superview
+            while let view = ancestor, !(view is UIScrollView) { ancestor = view.superview }
+            interaction?.scrollView = ancestor as? UIScrollView
+        }
+    }
+
+    let interaction: Interaction
+
+    func makeUIView(context: Context) -> ProbeView {
+        let view = ProbeView()
+        view.interaction = interaction
+        return view
+    }
+
+    func updateUIView(_ uiView: ProbeView, context: Context) {}
 }
 
 @available(iOS 18.0, *)
