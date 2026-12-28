@@ -962,6 +962,7 @@ struct NoteReadingView: View {
         else { return [MarkdownBlock(id: -1, intents: [], text: AttributedString(note.markdown), parsed: false)] }
 
         var result: [MarkdownBlock] = []
+        var displayedListItems: Set<Int> = []
         for run in parsed.runs {
             let components = run.presentationIntent?.components ?? []
             let row = components.first {
@@ -974,7 +975,21 @@ struct NoteReadingView: View {
             let id = table?.identity ?? components.first?.identity ?? -1
             let text = AttributedString(parsed[run.range])
             if result.last?.id != id {
-                result.append(MarkdownBlock(id: id, intents: table.map { [$0.kind] } ?? components.map(\.kind)))
+                let listItems = components.indices.filter {
+                    if case .listItem = components[$0].kind { return true }
+                    return false
+                }
+                var listItem: MarkdownListItem?
+                if let index = listItems.first, case let .listItem(ordinal) = components[index].kind {
+                    let container = components.dropFirst(index + 1).first?.kind
+                    listItem = MarkdownListItem(
+                        marker: container == .orderedList ? "\(ordinal)." : "•",
+                        depth: listItems.count,
+                        showsMarker: displayedListItems.insert(components[index].identity).inserted
+                    )
+                }
+                result.append(MarkdownBlock(id: id, intents: table.map { [$0.kind] } ?? components.map(\.kind),
+                                            listItem: listItem))
             }
             if let row, case let .tableCell(column) = components.first?.kind {
                 result[result.count - 1].appendCell(text, row: row.identity, column: column,
@@ -999,18 +1014,27 @@ private struct MarkdownTableRow: Identifiable {
     var cells: [Int: AttributedString] = [:]
 }
 
+private struct MarkdownListItem {
+    let marker: String
+    let depth: Int
+    let showsMarker: Bool
+}
+
 private struct MarkdownBlock {
     let id: Int
     let intents: [PresentationIntent.Kind]
     var text = AttributedString()
     private var tableRows: [MarkdownTableRow] = []
     private let parsed: Bool
+    private let listItem: MarkdownListItem?
 
-    init(id: Int, intents: [PresentationIntent.Kind], text: AttributedString = AttributedString(), parsed: Bool = true) {
+    init(id: Int, intents: [PresentationIntent.Kind], text: AttributedString = AttributedString(),
+         parsed: Bool = true, listItem: MarkdownListItem? = nil) {
         self.id = id
         self.intents = intents
         self.text = text
         self.parsed = parsed
+        self.listItem = listItem
     }
 
     var speechText: String? {
@@ -1037,10 +1061,6 @@ private struct MarkdownBlock {
         return level
     }
 
-    private var isListItem: Bool {
-        intents.contains { if case .listItem = $0 { return true }; return false }
-    }
-
     private var headingFont: Font {
         switch headingLevel {
         case 1: return .title.bold()
@@ -1060,17 +1080,44 @@ private struct MarkdownBlock {
             }
         }
         if previous.headingLevel != nil { return 16 }
-        if isListItem && previous.isListItem { return 6 }
+        if listItem != nil && previous.listItem != nil { return 6 }
         return 12
     }
 
     @ViewBuilder var view: some View {
+        if let listItem {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(listItem.marker)
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+                    .opacity(listItem.showsMarker ? 1 : 0)
+                    .accessibilityHidden(!listItem.showsMarker)
+                blockView
+            }
+            .padding(.leading, CGFloat(listItem.depth) * 16)
+        } else {
+            blockView
+        }
+    }
+
+    private func styledText(_ value: AttributedString, font: Font) -> Text {
+        var styled = value
+        // Keep the surrounding font and apply bold only to the Markdown strong runs.
+        for run in value.runs {
+            guard let intent = run.inlinePresentationIntent, intent.contains(.stronglyEmphasized) else { continue }
+            let bold = font.bold()
+            styled[run.range].font = intent.contains(.emphasized) ? bold.italic() : bold
+        }
+        return Text(styled).font(font)
+    }
+
+    @ViewBuilder private var blockView: some View {
         switch intents.first {
         case let .table(columns):
             tableView(columns: columns)
         case .header:
-            Text(text)
-                .font(headingFont)
+            styledText(text, font: headingFont)
                 .accessibilityAddTraits(.isHeader)
         case .codeBlock:
             ScrollView(.horizontal) {
@@ -1081,17 +1128,10 @@ private struct MarkdownBlock {
         case .thematicBreak:
             Divider()
         default:
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                if let item = intents.first(where: { if case .listItem = $0 { true } else { false } }),
-                   case let .listItem(ordinal) = item {
-                    Text(intents.contains(.orderedList) ? "\(ordinal)." : "•")
-                        .foregroundStyle(.secondary)
-                }
-                Text(text).lineSpacing(4)
-            }
-            .font(.body)
-            .padding(.leading, intents.contains(.blockQuote) ? 12 : 0)
-            .foregroundStyle(intents.contains(.blockQuote) ? Color.secondary : Color.primary.opacity(0.82))
+            styledText(text, font: .body)
+                .lineSpacing(4)
+                .padding(.leading, intents.contains(.blockQuote) ? 12 : 0)
+                .foregroundStyle(intents.contains(.blockQuote) ? Color.secondary : Color.primary.opacity(0.82))
         }
     }
 
@@ -1104,9 +1144,8 @@ private struct MarkdownBlock {
                     HStack(alignment: .top, spacing: 0) {
                         ForEach(columns.indices, id: \.self) { index in
                             let alignment = columns[index].alignment
-                            Text(row.cells[index] ?? AttributedString())
-                                .font(.subheadline)
-                                .fontWeight(row.isHeader ? .semibold : .regular)
+                            styledText(row.cells[index] ?? AttributedString(),
+                                       font: row.isHeader ? .subheadline.weight(.semibold) : .subheadline)
                                 .multilineTextAlignment(alignment == .center ? .center : alignment == .right ? .trailing : .leading)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .padding(.horizontal, 12)
