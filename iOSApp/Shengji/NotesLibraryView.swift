@@ -802,6 +802,8 @@ struct NoteReadingView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(Array(content.enumerated()), id: \.offset) { index, block in
+                            let previous = index > 0 ? content[index - 1] : nil
+                            let spacing = previous.map { block.spacing(after: $0) } ?? 0
                             block.view
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .background {
@@ -825,7 +827,10 @@ struct NoteReadingView: View {
                                         .accessibilityHint(String(block.text.characters.prefix(80)))
                                     }
                                 }
-                                .padding(.top, index == 0 ? 0 : block.spacing(after: content[index - 1]))
+                                .padding(.top, spacing)
+                                .overlay(alignment: .leading) {
+                                    block.quoteBars(topSpacing: spacing, after: previous)
+                                }
                                 .id(index)
                         }
                     }
@@ -988,8 +993,11 @@ struct NoteReadingView: View {
                         showsMarker: displayedListItems.insert(components[index].identity).inserted
                     )
                 }
+                let quoteIDs = components.reversed().compactMap { component in
+                    component.kind == .blockQuote ? component.identity : nil
+                }
                 result.append(MarkdownBlock(id: id, intents: table.map { [$0.kind] } ?? components.map(\.kind),
-                                            listItem: listItem))
+                                            listItem: listItem, quoteIDs: quoteIDs))
             }
             if let row, case let .tableCell(column) = components.first?.kind {
                 result[result.count - 1].appendCell(text, row: row.identity, column: column,
@@ -1021,20 +1029,24 @@ private struct MarkdownListItem {
 }
 
 private struct MarkdownBlock {
+    private static let quoteIndent: CGFloat = 14
+
     let id: Int
     let intents: [PresentationIntent.Kind]
     var text = AttributedString()
     private var tableRows: [MarkdownTableRow] = []
     private let parsed: Bool
     private let listItem: MarkdownListItem?
+    private let quoteIDs: [Int]
 
     init(id: Int, intents: [PresentationIntent.Kind], text: AttributedString = AttributedString(),
-         parsed: Bool = true, listItem: MarkdownListItem? = nil) {
+         parsed: Bool = true, listItem: MarkdownListItem? = nil, quoteIDs: [Int] = []) {
         self.id = id
         self.intents = intents
         self.text = text
         self.parsed = parsed
         self.listItem = listItem
+        self.quoteIDs = quoteIDs
     }
 
     var speechText: String? {
@@ -1084,7 +1096,28 @@ private struct MarkdownBlock {
         return 12
     }
 
-    @ViewBuilder var view: some View {
+    @ViewBuilder func quoteBars(topSpacing: CGFloat, after previous: MarkdownBlock?) -> some View {
+        if !quoteIDs.isEmpty {
+            let continuingDepth = zip(quoteIDs, previous?.quoteIDs ?? []).prefix { $0.0 == $0.1 }.count
+            HStack(spacing: 0) {
+                ForEach(quoteIDs.indices, id: \.self) { depth in
+                    Rectangle()
+                        .fill(.secondary.opacity(0.45))
+                        .frame(width: 3)
+                        .padding(.top, depth < continuingDepth ? 0 : topSpacing)
+                        .frame(width: Self.quoteIndent, alignment: .leading)
+                }
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+    }
+
+    var view: some View {
+        listView.padding(.leading, CGFloat(quoteIDs.count) * Self.quoteIndent)
+    }
+
+    @ViewBuilder private var listView: some View {
         if let listItem {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(listItem.marker)
@@ -1130,8 +1163,7 @@ private struct MarkdownBlock {
         default:
             styledText(text, font: .body)
                 .lineSpacing(4)
-                .padding(.leading, intents.contains(.blockQuote) ? 12 : 0)
-                .foregroundStyle(intents.contains(.blockQuote) ? Color.secondary : Color.primary.opacity(0.82))
+                .foregroundStyle(quoteIDs.isEmpty ? Color.primary.opacity(0.82) : Color.secondary)
         }
     }
 
