@@ -803,7 +803,10 @@ struct NoteReadingView: View {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(Array(content.enumerated()), id: \.offset) { index, block in
                             let previous = index > 0 ? content[index - 1] : nil
+                            let next = index + 1 < content.count ? content[index + 1] : nil
                             let spacing = previous.map { block.spacing(after: $0) } ?? 0
+                            let quoteStart = block.sharedQuoteDepth(with: previous)
+                            let quoteEnd = block.sharedQuoteDepth(with: next)
                             block.view
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .background {
@@ -827,9 +830,10 @@ struct NoteReadingView: View {
                                         .accessibilityHint(String(block.text.characters.prefix(80)))
                                     }
                                 }
-                                .padding(.top, spacing)
-                                .overlay(alignment: .leading) {
-                                    block.quoteBars(topSpacing: spacing, after: previous)
+                                .padding(.top, spacing + block.quoteTopPadding(sharedDepth: quoteStart))
+                                .padding(.bottom, block.quoteBottomPadding(sharedDepth: quoteEnd))
+                                .background {
+                                    block.quoteFrame(topSpacing: spacing, sharedStart: quoteStart, sharedEnd: quoteEnd)
                                 }
                                 .id(index)
                         }
@@ -1029,7 +1033,20 @@ private struct MarkdownListItem {
 }
 
 private struct MarkdownBlock {
-    private static let quoteIndent: CGFloat = 14
+    // Match the desktop quote frame and adapt its colors for dark appearance.
+    private static let quoteInset: CGFloat = 12
+    private static let quoteTopInset: CGFloat = 8
+    private static let quoteBottomInset: CGFloat = 3
+    private static let quoteFill = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 37 / 255, green: 40 / 255, blue: 44 / 255, alpha: 1)
+            : UIColor(red: 248 / 255, green: 249 / 255, blue: 250 / 255, alpha: 1)
+    })
+    private static let quoteRule = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 101 / 255, green: 117 / 255, blue: 137 / 255, alpha: 1)
+            : UIColor(red: 197 / 255, green: 210 / 255, blue: 223 / 255, alpha: 1)
+    })
 
     let id: Int
     let intents: [PresentationIntent.Kind]
@@ -1092,20 +1109,44 @@ private struct MarkdownBlock {
             }
         }
         if previous.headingLevel != nil { return 16 }
+        if quoteIDs != previous.quoteIDs { return 10 }
         if listItem != nil && previous.listItem != nil { return 6 }
-        return 12
+        return quoteIDs.isEmpty ? 12 : 4
     }
 
-    @ViewBuilder func quoteBars(topSpacing: CGFloat, after previous: MarkdownBlock?) -> some View {
+    func sharedQuoteDepth(with neighbor: MarkdownBlock?) -> Int {
+        zip(quoteIDs, neighbor?.quoteIDs ?? []).prefix { $0.0 == $0.1 }.count
+    }
+
+    func quoteTopPadding(sharedDepth: Int) -> CGFloat {
+        CGFloat(quoteIDs.count - sharedDepth) * Self.quoteTopInset
+    }
+
+    func quoteBottomPadding(sharedDepth: Int) -> CGFloat {
+        CGFloat(quoteIDs.count - sharedDepth) * Self.quoteBottomInset
+    }
+
+    @ViewBuilder func quoteFrame(topSpacing: CGFloat, sharedStart: Int, sharedEnd: Int) -> some View {
         if !quoteIDs.isEmpty {
-            let continuingDepth = zip(quoteIDs, previous?.quoteIDs ?? []).prefix { $0.0 == $0.1 }.count
-            HStack(spacing: 0) {
-                ForEach(quoteIDs.indices, id: \.self) { depth in
-                    Rectangle()
-                        .fill(.secondary.opacity(0.45))
-                        .frame(width: 3)
-                        .padding(.top, depth < continuingDepth ? 0 : topSpacing)
-                        .frame(width: Self.quoteIndent, alignment: .leading)
+            Canvas { context, size in
+                // Span the gaps within a quote while drawing its corners only at its endpoints.
+                for depth in quoteIDs.indices {
+                    let opens = depth >= sharedStart
+                    let closes = depth >= sharedEnd
+                    let inset = CGFloat(depth) * Self.quoteInset
+                    let top = opens ? topSpacing + CGFloat(depth - sharedStart) * Self.quoteTopInset : 0
+                    let bottom = size.height - CGFloat(max(0, depth - sharedEnd)) * Self.quoteBottomInset
+                    let rect = CGRect(x: inset, y: top, width: size.width - 2 * inset, height: bottom - top)
+                    guard rect.width > 0, rect.height > 0 else { continue }
+                    let radius = min(6, rect.width, rect.height / 2)
+                    let frame = UnevenRoundedRectangle(
+                        bottomTrailingRadius: closes ? radius : 0,
+                        topTrailingRadius: opens ? radius : 0,
+                        style: .circular
+                    )
+                    context.fill(frame.path(in: rect), with: .color(Self.quoteFill))
+                    let rule = CGRect(x: rect.minX, y: rect.minY, width: min(3, rect.width), height: rect.height)
+                    context.fill(Path(rule), with: .color(Self.quoteRule))
                 }
             }
             .allowsHitTesting(false)
@@ -1114,7 +1155,7 @@ private struct MarkdownBlock {
     }
 
     var view: some View {
-        listView.padding(.leading, CGFloat(quoteIDs.count) * Self.quoteIndent)
+        listView.padding(.horizontal, CGFloat(quoteIDs.count) * Self.quoteInset)
     }
 
     @ViewBuilder private var listView: some View {
@@ -1163,7 +1204,7 @@ private struct MarkdownBlock {
         default:
             styledText(text, font: .body)
                 .lineSpacing(4)
-                .foregroundStyle(quoteIDs.isEmpty ? Color.primary.opacity(0.82) : Color.secondary)
+                .foregroundStyle(Color.primary.opacity(0.82))
         }
     }
 
