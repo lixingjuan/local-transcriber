@@ -368,6 +368,7 @@ private struct MarkPlayback {
     @Published private(set) var refreshingCloudRecords = false
     @Published private var finishedInitialCloudScan = false
     @Published private var listeningProgress = ListeningProgressLibrary()
+    @Published private var markCounts: [String: Int] = [:]
     private var openRecord: SavedRecord?
     private var recordLoadTask: Task<Void, Never>?
     private var trackTransitionBackgroundTask = UIBackgroundTaskIdentifier.invalid
@@ -445,6 +446,10 @@ private struct MarkPlayback {
         return progress.position > 0 ? "听到 \(playbackClock(progress.position))" : "听了一部分"
     }
 
+    func markCount(for record: SavedRecord) -> Int {
+        markCounts[record.storageKey, default: 0]
+    }
+
     deinit {
         cloudRefreshTask?.cancel()
         recordLoadTask?.cancel()
@@ -491,6 +496,7 @@ private struct MarkPlayback {
                 await self?.synchronizeListeningProgress()
                 try Task.checkCancellation()
                 self?.cloudFolders = result.folders
+                self?.updateCloudMarkCounts(for: result.records, snapshots: result.markSnapshots)
                 self?.cloudRecords = result.records
                 if let reader = self, let selected = reader.selectedRecord,
                    let replacement = result.records.first(where: { $0.recordingKey == selected.recordingKey }) {
@@ -569,7 +575,8 @@ private struct MarkPlayback {
 
     private nonisolated static func readCloudRecords(bookmark: Data) throws
         -> (records: [SavedRecord], folders: [[String]], renewedBookmark: Data?,
-            translationMigrations: [TranslationSyncCandidate]) {
+            translationMigrations: [TranslationSyncCandidate],
+            markSnapshots: [UUID: (fingerprint: String, shared: TranscriptMarks)]) {
         var stale = false
         let root = try URL(resolvingBookmarkData: bookmark, options: .withoutUI, relativeTo: nil, bookmarkDataIsStale: &stale)
         guard root.startAccessingSecurityScopedResource() else { throw CocoaError(.fileReadNoPermission) }
@@ -579,6 +586,7 @@ private struct MarkPlayback {
         var found: [SavedRecord] = []
         var organizedKeys = Set<String>()
         var migrations: [TranslationSyncCandidate] = []
+        var markSnapshots: [UUID: (fingerprint: String, shared: TranscriptMarks)] = [:]
         for package in scan.packages {
             try Task.checkCancellation()
             let folder = package.directory
@@ -610,6 +618,8 @@ private struct MarkPlayback {
             var hasTranslation = transcript?.hasTranslation == true
             if let data, let transcript {
                 let fingerprint = CloudTranslations.fingerprint(data)
+                let sharedMarks = try? TranscriptMarks().readingSharedMarks(folder: folder, fingerprint: fingerprint)
+                markSnapshots[record.id] = (fingerprint, sharedMarks ?? TranscriptMarks())
                 let count = transcript.segments.count
                 let local = CloudTranslations.validated(
                     readCachedTranslations(at: translationCacheURL(for: fingerprint)), segmentCount: count
@@ -627,7 +637,7 @@ private struct MarkPlayback {
         for indices in duplicates where indices.count > 1 {
             for index in indices { found[index].distinguishCloudPath = true }
         }
-        return (found, scan.folders, stale ? try root.bookmarkData() : nil, migrations)
+        return (found, scan.folders, stale ? try root.bookmarkData() : nil, migrations, markSnapshots)
     }
 
     private nonisolated static func migrateCloudTranslations(
@@ -774,9 +784,7 @@ private struct MarkPlayback {
             }
         }
         openRecord = current
-        if let key = markKey, let data = UserDefaults.standard.data(forKey: key) {
-            marks = (try? TranscriptMarks.decode(data)) ?? TranscriptMarks()
-        }
+        marks = Self.localMarks(for: current, fingerprint: recording.translationFingerprint)
         Task { await synchronizeMarks() }
         nowPlayingArtwork = recordingArtwork(for: record)
         if let position = listeningProgress.resumePosition(for: current), position < recording.player.duration {
@@ -903,10 +911,6 @@ private struct MarkPlayback {
         return url
     }
 
-    private nonisolated static func translationCacheURL(for data: Data) -> URL {
-        translationCacheURL(for: CloudTranslations.fingerprint(data))
-    }
-
     private nonisolated static func translationCacheURL(for fingerprint: String) -> URL {
         recordsDirectory().appendingPathComponent("Translations", isDirectory: true)
             .appendingPathComponent("\(fingerprint).zh-Hans.json")
@@ -943,7 +947,31 @@ private struct MarkPlayback {
 
     private var markKey: String? {
         guard let record = openRecord, let fingerprint = translationFingerprint else { return nil }
+        return Self.markKey(for: record, fingerprint: fingerprint)
+    }
+
+    private static func markKey(for record: SavedRecord, fingerprint: String) -> String {
         return "marks.v1." + CloudTranslations.fingerprint(Data(record.storageKey.utf8)) + "." + fingerprint
+    }
+
+    private static func localMarks(for record: SavedRecord, fingerprint: String) -> TranscriptMarks {
+        guard let data = UserDefaults.standard.data(forKey: markKey(for: record, fingerprint: fingerprint)),
+              let saved = try? TranscriptMarks.decode(data) else { return TranscriptMarks() }
+        return saved
+    }
+
+    private func updateCloudMarkCounts(
+        for cloudRecords: [SavedRecord], snapshots: [UUID: (fingerprint: String, shared: TranscriptMarks)]
+    ) {
+        var counts = markCounts
+        for record in self.cloudRecords { counts.removeValue(forKey: record.storageKey) }
+        for record in cloudRecords {
+            guard let snapshot = snapshots[record.id] else { continue }
+            var merged = Self.localMarks(for: record, fingerprint: snapshot.fingerprint)
+            merged.merge(snapshot.shared)
+            counts[record.storageKey] = merged.visible.count
+        }
+        markCounts = counts
     }
 
     func editMarks(_ change: (inout TranscriptMarks) -> Void) {
@@ -955,15 +983,16 @@ private struct MarkPlayback {
     }
 
     private func storeMarks(_ next: TranscriptMarks) {
-        guard let key = markKey else { return }
+        guard let key = markKey, let record = openRecord else { return }
         do {
             UserDefaults.standard.set(try JSONEncoder().encode(next), forKey: key)
             marks = next
+            markCounts[record.storageKey] = visibleMarks.count
         } catch { self.error = "无法保存标记" }
     }
 
     func synchronizeMarks() async {
-        guard let folder = openRecord?.cloudFolder, let fingerprint = translationFingerprint,
+        guard let record = openRecord, let folder = record.cloudFolder, let fingerprint = translationFingerprint,
               let key = markKey, let bookmark = UserDefaults.standard.data(forKey: "icloudFolderBookmark") else { return }
         let local = marks, device = progressDeviceID
         do {
@@ -980,6 +1009,7 @@ private struct MarkPlayback {
             var merged = marks
             merged.merge(incoming)
             if marks != merged { storeMarks(merged) }
+            else { markCounts[record.storageKey] = visibleMarks.count }
         } catch { NSLog("Mark sync failed: %@", error.localizedDescription) }
     }
 
@@ -1029,20 +1059,26 @@ private struct MarkPlayback {
     }
 
     private func loadRecords() {
-        let url = Self.recordsDirectory().appendingPathComponent("records.json")
+        let directory = Self.recordsDirectory()
+        let url = directory.appendingPathComponent("records.json")
         if let data = try? Data(contentsOf: url), let saved = try? JSONDecoder().decode([SavedRecord].self, from: data) {
+            var counts: [String: Int] = [:]
             records = saved.map { record in
+                let transcriptURL = directory.appendingPathComponent(record.jsonName)
+                guard let transcriptData = try? Data(contentsOf: transcriptURL) else { return record }
+                let fingerprint = CloudTranslations.fingerprint(transcriptData)
+                counts[record.storageKey] = Self.localMarks(for: record, fingerprint: fingerprint).visible.count
                 guard record.hasTranslation != true || record.bbcEpisodeID == nil,
-                      let transcriptData = try? Data(contentsOf: Self.recordsDirectory().appendingPathComponent(record.jsonName)),
                       let transcript = try? JSONDecoder().decode(Transcript.self, from: transcriptData) else {
                     return record
                 }
                 var updated = record
-                updated.hasTranslation = transcript.hasTranslation || !Self.readCachedTranslations(at: Self.translationCacheURL(for: transcriptData)).isEmpty
+                updated.hasTranslation = transcript.hasTranslation || !Self.readCachedTranslations(at: Self.translationCacheURL(for: fingerprint)).isEmpty
                 updated.bbcEpisodeID = transcript.metadata?.bbc_episode.map { $0.id ?? "" }
                 updated.bbcProgrammeSlug = transcript.metadata?.bbc_episode?.programme
                 return updated
             }
+            markCounts = counts
         }
     }
 
@@ -1552,9 +1588,23 @@ struct ReaderView: View {
 
     private func listeningHome(persistentSidebar: Bool = false) -> some View {
         let selectedBook = bookSelection?.book
+        let showingTranscript = !showingNote && selectedBook == nil && model.selectedRecord != nil
+        let sidebarButton = Button {
+            if persistentSidebar {
+                withAnimation(reduceMotion ? nil : .default) { showWideSidebar.toggle() }
+            } else {
+                setRecordsVisible(true)
+            }
+        } label: {
+            Image(systemName: "sidebar.left")
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel(persistentSidebar && showWideSidebar ? "关闭侧栏" : "打开侧栏")
+
         return NavigationStack {
             ZStack {
-                transcriptHome(persistentSidebar: persistentSidebar)
+                transcriptHome(persistentSidebar: persistentSidebar, sidebarButton: sidebarButton)
                     .opacity(showingNote || selectedBook != nil ? 0 : 1)
                     .allowsHitTesting(!showingNote && selectedBook == nil)
                     .accessibilityHidden(showingNote || selectedBook != nil)
@@ -1570,23 +1620,14 @@ struct ReaderView: View {
                     noteHome(persistentSidebar: persistentSidebar)
                 }
             }
-            .navigationTitle(selectedBook?.title ?? (showingNote ? "笔记" : "听读"))
+            .navigationTitle(selectedBook?.title ?? (showingNote ? "笔记" : ""))
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar(showingTranscript ? .hidden : .visible, for: .navigationBar)
             .toolbarBackground(pageBackground, for: .navigationBar)
             .toolbarBackground(.visible, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        if persistentSidebar {
-                            withAnimation(reduceMotion ? nil : .default) { showWideSidebar.toggle() }
-                        } else {
-                            setRecordsVisible(true)
-                        }
-                    } label: {
-                        Image(systemName: "sidebar.left")
-                            .frame(minWidth: 44, minHeight: 44)
-                    }
-                    .accessibilityLabel(persistentSidebar && showWideSidebar ? "关闭侧栏" : "打开侧栏")
+                    sidebarButton
                 }
                 if showingNote && noteHistory.count > 1 {
                     ToolbarItem(placement: .topBarTrailing) {
@@ -1607,10 +1648,10 @@ struct ReaderView: View {
         }
     }
 
-    private func transcriptHome(persistentSidebar: Bool) -> some View {
+    private func transcriptHome(persistentSidebar: Bool, sidebarButton: some View) -> some View {
         Group {
             if let selectedRecord = model.selectedRecord {
-                TranscriptReaderPage(record: selectedRecord, model: model)
+                TranscriptReaderPage(record: selectedRecord, model: model, sidebarButton: sidebarButton)
                     .id(selectedRecord)
             } else if model.waitingForCloudContinuation {
                 ProgressView("正在查找上次听读的记录…")
@@ -1804,6 +1845,7 @@ private struct RecordPicker: View {
 
     private func recordRow(_ record: SavedRecord) -> some View {
         let isSelected = selectedRecord?.isSameRecording(as: record) == true
+        let markCount = model.markCount(for: record)
         return Button {
             select(record)
         } label: {
@@ -1825,6 +1867,16 @@ private struct RecordPicker: View {
                                 .background(Color.teal.opacity(0.12), in: Capsule())
                                 .fixedSize()
                                 .accessibilityLabel("含译文")
+                        }
+                        if markCount > 0 {
+                            Text(markCount.formatted())
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.teal)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.teal.opacity(0.12), in: Capsule())
+                                .fixedSize()
+                                .accessibilityLabel("\(markCount) 条标记")
                         }
                     }
                     HStack {
@@ -1861,11 +1913,12 @@ private struct RecordPicker: View {
     }
 }
 
-private struct TranscriptReaderPage: View {
-    private static let followDelay: Duration = .seconds(5)
+private struct TranscriptReaderPage<SidebarButton: View>: View {
+    private let followDelay: Duration = .seconds(5)
 
     let record: SavedRecord
     @ObservedObject var model: ReaderModel
+    let sidebarButton: SidebarButton
     @AppStorage("playFromClickedWord") private var playFromClickedWord = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var isLoading: Bool { model.loadingRecord }
@@ -1896,28 +1949,76 @@ private struct TranscriptReaderPage: View {
         return scrollActivity
     }
 
-    var body: some View {
-        VStack(spacing: 8) {
-            HStack(alignment: .top, spacing: 16) {
+    private var header: some View {
+        let episode = model.transcript?.metadata?.bbc_episode
+        let worksheet = episode?.worksheet
+        let links = episode?.links ?? []
+
+        return HStack(alignment: .top, spacing: 8) {
+            sidebarButton
+                .buttonStyle(.plain)
+
+            VStack(alignment: .leading, spacing: 4) {
                 Text(record.title)
                     .font(.title2.weight(.bold))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(minHeight: 44, alignment: .leading)
                     .accessibilityAddTraits(.isHeader)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Button { showMarks = true } label: {
-                    Image(systemName: model.visibleMarks.isEmpty ? "bookmark" : "bookmark.fill")
-                        .font(.body.weight(.medium))
-                        .frame(minWidth: 44, minHeight: 44)
-                        .background(Color(uiColor: .secondarySystemBackground), in: Circle())
-                        .contentShape(Rectangle())
+
+                ScrollView(.horizontal) {
+                    HStack(spacing: 8) {
+                        if worksheet != nil {
+                            Button { showWorksheet = true } label: {
+                                headerActionLabel { Text("BBC 练习题") }
+                            }
+                        }
+                        if !links.isEmpty {
+                            Menu {
+                                ForEach(links, id: \.label) { resource in
+                                    Link(resource.label, destination: resource.url)
+                                }
+                            } label: {
+                                headerActionLabel { Text("BBC 资料") }
+                            }
+                        }
+                        Button { showMarks = true } label: {
+                            headerActionLabel {
+                                Label("标记", systemImage: model.visibleMarks.isEmpty ? "bookmark" : "bookmark.fill")
+                            }
+                        }
+                        .accessibilityValue("\(model.visibleMarks.count) 条")
+                        .disabled(isLoading || loadError != nil)
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("标记")
-                .accessibilityValue("\(model.visibleMarks.count) 条")
-                .disabled(isLoading || loadError != nil)
+                .scrollIndicators(.hidden)
+                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
             }
-            .padding(.horizontal, 22)
-            .padding(.top, 12)
-            .frame(maxWidth: 720)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 8)
+        .frame(maxWidth: 720)
+        .sheet(isPresented: $showWorksheet) {
+            if let worksheet {
+                BBCWorksheetPreview(source: worksheet)
+            }
+        }
+    }
+
+    private func headerActionLabel<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        content()
+            .font(.subheadline.weight(.medium))
+            .fixedSize()
+            .padding(.horizontal, 10)
+            .frame(minWidth: 44, minHeight: 44)
+            .background(Color(uiColor: .secondarySystemBackground), in: Capsule())
+            .contentShape(Rectangle())
+    }
+
+    var body: some View {
+        VStack(spacing: 8) {
+            header
             if isLoading {
                 ProgressView("正在打开音频…")
                     .frame(maxHeight: .infinity)
@@ -1932,31 +2033,6 @@ private struct TranscriptReaderPage: View {
             } else if let transcript = model.transcript {
                 if #available(iOS 18.0, *) {
                     TranscriptTranslationControl(record: record, model: model, transcript: transcript)
-                }
-                if let episode = transcript.metadata?.bbc_episode {
-                    HStack {
-                        if let worksheet = episode.worksheet {
-                            Button {
-                                showWorksheet = true
-                            } label: {
-                                Label("打开 BBC 练习题", systemImage: "doc.text")
-                            }
-                            .buttonStyle(.bordered)
-                            .sheet(isPresented: $showWorksheet) {
-                                BBCWorksheetPreview(source: worksheet)
-                            }
-                        }
-                        if !episode.links.isEmpty {
-                            Menu("BBC 资料", systemImage: "link") {
-                                ForEach(episode.links, id: \.label) { resource in
-                                    Link(resource.label, destination: resource.url)
-                                }
-                            }
-                        }
-                        Spacer()
-                    }
-                    .font(.subheadline)
-                    .padding(.horizontal)
                 }
                 let chapters = model.playableChapters
                 if !chapters.isEmpty {
@@ -2063,7 +2139,7 @@ private struct TranscriptReaderPage: View {
                                 while scrollInteraction.isActive {
                                     try await Task.sleep(for: .milliseconds(100))
                                 }
-                                try await Task.sleep(for: Self.followDelay)
+                                try await Task.sleep(for: followDelay)
                             } while scrollInteraction.isActive
                             guard !Task.isCancelled, followResumeRequest == request else { return }
                             resumeFollowing(using: proxy)

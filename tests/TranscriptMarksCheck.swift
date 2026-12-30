@@ -9,6 +9,12 @@ struct TranscriptMarksCheck {
         func sync(_ state: TranscriptMarks, _ id: UUID) throws -> TranscriptMarks {
             try state.synchronize(folder: folder, fingerprint: "test", device: id)
         }
+        let directory = folder.appendingPathComponent("标记/test")
+        let initialFiles = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        let listing = try TranscriptMarks().readingSharedMarks(folder: folder, fingerprint: "test")
+        precondition(listing.visible.count == 1 && listing.visible[0].count == 2)
+        let filesAfterListing = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        precondition(Set(filesAfterListing) == Set(initialFiles))
         let mac = try sync(TranscriptMarks(), phone)
         precondition(mac.visible.count == 1 && mac.visible[0].count == 2)
         let first = mac.visible[0][0]

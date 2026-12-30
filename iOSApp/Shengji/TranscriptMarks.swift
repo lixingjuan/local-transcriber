@@ -67,11 +67,21 @@ struct TranscriptMarks: Codable, Equatable {
 
     private static let lock = NSLock()
 
+    func readingSharedMarks(folder: URL, fingerprint: String) throws -> Self {
+        let directory = Self.directory(in: folder, fingerprint: fingerprint)
+        guard FileManager.default.fileExists(atPath: directory.path) else { return self }
+        return try mergingSnapshots(in: directory).merged
+    }
+
+    private static func directory(in folder: URL, fingerprint: String) -> URL {
+        folder.appendingPathComponent("标记", isDirectory: true)
+            .appendingPathComponent(fingerprint, isDirectory: true)
+    }
+
     func synchronize(folder: URL, fingerprint: String, device: UUID) throws -> Self {
         Self.lock.lock()
         defer { Self.lock.unlock() }
-        let directory = folder.appendingPathComponent("标记", isDirectory: true)
-            .appendingPathComponent(fingerprint, isDirectory: true)
+        let directory = Self.directory(in: folder, fingerprint: fingerprint)
         let manager = FileManager.default
         if !manager.fileExists(atPath: directory.path) {
             guard !marks.isEmpty || !deleted.isEmpty else { return self }
@@ -79,9 +89,17 @@ struct TranscriptMarks: Codable, Equatable {
             try manager.createDirectory(at: directory, withIntermediateDirectories: true)
         }
         let own = directory.appendingPathComponent(device.uuidString.lowercased() + ".json")
+        let (merged, previous) = try mergingSnapshots(in: directory, device: device)
+        if merged != previous && (!merged.marks.isEmpty || !merged.deleted.isEmpty) {
+            try CloudTranslations.writeData(JSONEncoder().encode(merged), to: own)
+        }
+        return merged
+    }
+
+    private func mergingSnapshots(in directory: URL, device: UUID? = nil) throws -> (merged: Self, previous: Self?) {
         var merged = self
         var previous: Self?
-        for url in try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
+        for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
             guard url.pathExtension == "json",
                   let id = UUID(uuidString: url.deletingPathExtension().lastPathComponent) else { continue }
             do {
@@ -93,9 +111,6 @@ struct TranscriptMarks: Codable, Equatable {
                 if id == device { throw error }
             }
         }
-        if merged != previous && (!merged.marks.isEmpty || !merged.deleted.isEmpty) {
-            try CloudTranslations.writeData(JSONEncoder().encode(merged), to: own)
-        }
-        return merged
+        return (merged, previous)
     }
 }
