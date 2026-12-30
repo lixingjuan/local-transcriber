@@ -18,12 +18,21 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
+class WordTiming:
+    offset: int
+    length: int
+    start: float
+    end: float
+
+
+@dataclass(frozen=True)
 class TranscriptSegment:
     start: float
     end: float
     text: str
     # Optional user-supplied translation; transcription never fills this automatically.
     translation: str = ""
+    words: tuple[WordTiming, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -55,6 +64,29 @@ class DialogueTurn:
     end: float
     speaker: str
     text: str
+    words: tuple[WordTiming, ...] = ()
+
+
+def word_timings(
+    text: str, words: Iterable[tuple[str, float | None, float | None]],
+) -> tuple[WordTiming, ...]:
+    cursor = offset = 0
+    timings = []
+    for raw, start, end in words:
+        word = raw.strip()
+        if not word:
+            continue
+        index = text.find(word, cursor)
+        if index < 0:
+            continue
+        # Qt and UIKit both use UTF-16 offsets for displayed text.
+        offset += len(text[cursor:index].encode("utf-16-le")) // 2
+        length = len(word.encode("utf-16-le")) // 2
+        if start is not None and end is not None:
+            timings.append(WordTiming(offset, length, start, end))
+        offset += length
+        cursor = index + len(word)
+    return tuple(timings)
 
 
 def is_url(value: str) -> bool:
@@ -211,9 +243,11 @@ def transcribe(
         text = segment.text.strip()
         if not text:
             continue
-        item = TranscriptSegment(segment.start, segment.end, text)
+        raw_words = segment.words or []
+        timings = word_timings(text, ((word.word, word.start, word.end) for word in raw_words))
+        item = TranscriptSegment(segment.start, segment.end, text, words=timings)
         segments.append(item)
-        for word in segment.words or []:
+        for word in raw_words:
             if word.start is None or word.end is None or not word.word.strip():
                 continue
             words.append(TranscriptWord(word.start, word.end, word.word))
@@ -300,7 +334,12 @@ def build_dialogue(
     current_speaker = ""
     current_start = 0.0
     current_end = 0.0
-    current_words: list[str] = []
+    current_words: list[TranscriptWord] = []
+
+    def finish_turn() -> DialogueTurn:
+        text = "".join(word.text for word in current_words).strip()
+        timings = word_timings(text, ((word.text, word.start, word.end) for word in current_words))
+        return DialogueTurn(current_start, current_end, current_speaker, text, timings)
 
     for word in word_items:
         raw_speaker = best_speaker_for_word(word, span_items)
@@ -309,31 +348,17 @@ def build_dialogue(
         speaker = speaker_names[raw_speaker]
 
         if current_words and speaker != current_speaker:
-            turns.append(
-                DialogueTurn(
-                    current_start,
-                    current_end,
-                    current_speaker,
-                    "".join(current_words).strip(),
-                )
-            )
+            turns.append(finish_turn())
             current_words = []
 
         if not current_words:
             current_speaker = speaker
             current_start = word.start
         current_end = word.end
-        current_words.append(word.text)
+        current_words.append(word)
 
     if current_words:
-        turns.append(
-            DialogueTurn(
-                current_start,
-                current_end,
-                current_speaker,
-                "".join(current_words).strip(),
-            )
-        )
+        turns.append(finish_turn())
     return [turn for turn in turns if turn.text]
 
 

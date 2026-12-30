@@ -8,9 +8,9 @@ from math import ceil
 from PySide6.QtCore import QEasingCurve, QPoint, QPointF, QPropertyAnimation, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAbstractTextDocumentLayout, QColor, QFont, QPalette, QTextCharFormat,
-    QTextCursor, QTextDocument,
+    QTextCursor, QTextDocument, QTextLine,
 )
-from PySide6.QtWidgets import QApplication, QListWidget, QMenu, QStyle, QStyledItemDelegate
+from PySide6.QtWidgets import QApplication, QListWidget, QListWidgetItem, QMenu, QStyle, QStyledItemDelegate
 
 
 def utf16_length(text: str) -> int:
@@ -23,6 +23,7 @@ def subtitle_excerpt(text: str, start: int, end: int) -> str:
 
 
 class SubtitleDelegate(QStyledItemDelegate):
+    source_length_role = Qt.ItemDataRole.UserRole + 1
     horizontal_padding = 14
     vertical_padding = 12
 
@@ -50,10 +51,20 @@ class SubtitleDelegate(QStyledItemDelegate):
         context = QAbstractTextDocumentLayout.PaintContext()
         color = QColor("#155d9c" if selected else "#25272a")
         context.palette.setColor(QPalette.ColorRole.Text, color)
-        selections = [
+        selections = []
+        source_length = index.data(self.source_length_role)
+        if source_length is not None:
+            muted = QColor("#4d6984" if selected else "#616b76")
+            source_start = view._text_start(view.item(row))
+            selections.append(self.highlight(document, 0, source_start, None, muted))
+            translation_start = source_start + source_length + 1
+            text_end = document.characterCount() - 1
+            if translation_start < text_end:
+                selections.append(self.highlight(document, translation_start, text_end, None, muted))
+        selections.extend(
             self.highlight(document, start, end, "#ffe6a1", color)
             for start, end in view.marked_ranges.get(row, ())
-        ]
+        )
         if row in view.selection:
             start, end = view.selection[row]
             selections.append(self.highlight(document, start, end, "#bddcff", color))
@@ -75,7 +86,8 @@ class SubtitleDelegate(QStyledItemDelegate):
         cursor.setPosition(start)
         cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
         text_format = QTextCharFormat()
-        text_format.setBackground(QColor(background))
+        if background is not None:
+            text_format.setBackground(QColor(background))
         text_format.setForeground(color)
         selection = QAbstractTextDocumentLayout.Selection()
         selection.cursor = cursor
@@ -84,6 +96,7 @@ class SubtitleDelegate(QStyledItemDelegate):
 
 
 class SelectableSubtitles(QListWidget):
+    text_clicked = Signal(QListWidgetItem, int)
     mark_requested = Signal(list)
     word_lookup_requested = Signal(str, QPoint, str)
     selection_finished = Signal()
@@ -226,7 +239,7 @@ class SelectableSubtitles(QListWidget):
         if word:
             self.word_lookup_requested.emit(word, position, sentence)
 
-    def _text_position(self, point, *, exact: bool = False):
+    def _text_position(self, point, *, exact: bool = False, character: bool = False):
         item = self.itemAt(point)
         if item is None:
             return None
@@ -239,9 +252,24 @@ class SelectableSubtitles(QListWidget):
         )
         layout = document.documentLayout()
         start = self._text_start(item)
-        if exact and layout.hitTest(document_point, Qt.HitTestAccuracy.ExactHit) < 0:
-            return None
-        position = layout.hitTest(document_point, Qt.HitTestAccuracy.FuzzyHit)
+        if exact or character:
+            hit = layout.hitTest(document_point, Qt.HitTestAccuracy.ExactHit)
+            if hit < 0:
+                return None
+        if character:
+            block = document.findBlock(hit)
+            block_point = document_point - layout.blockBoundingRect(block).topLeft()
+            for index in range(block.layout().lineCount()):
+                line = block.layout().lineAt(index)
+                if line.y() <= block_point.y() < line.y() + line.height():
+                    position = block.position() + line.xToCursor(
+                        block_point.x(), QTextLine.CursorPosition.CursorOnCharacter,
+                    )
+                    break
+            else:
+                return None
+        else:
+            position = layout.hitTest(document_point, Qt.HitTestAccuracy.FuzzyHit)
         if position < 0 or (exact and position < start):
             return None
         return self.row(item), max(start, min(position, document.characterCount() - 1))
@@ -310,7 +338,11 @@ class SelectableSubtitles(QListWidget):
             clicked = not self._dragged and item is not None and item is self.itemAt(self._press)
             if clicked:
                 self._press = self._anchor = None
-                self.itemClicked.emit(item)
+                hit = self._text_position(point, exact=True, character=True)
+                if hit is None:
+                    self.itemClicked.emit(item)
+                else:
+                    self.text_clicked.emit(item, hit[1] - self._text_start(item))
                 self.selection_finished.emit()
             else:
                 self.cancel_selection()

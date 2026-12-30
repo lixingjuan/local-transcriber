@@ -284,10 +284,78 @@ class DesktopAppTests(unittest.TestCase):
                 self.assertFalse(mobile.exists())
                 self.assertIs(window.page_stack.currentWidget(), window.reader_page)
                 self.assertEqual(window.reader_title.fullText(), episode.title)
-                self.assertEqual(window.bbc_resource_buttons["worksheet_url"].property("bbcUrl"), worksheet)
-                self.assertTrue(window.bbc_resource_buttons["worksheet_url"].isVisibleTo(window))
-                self.assertTrue(window.bbc_resource_buttons["video_url"].isHidden())
+                worksheet_action = window.bbc_resource_actions["worksheet_url"]
+                self.assertEqual(worksheet_action.data(), QUrl(worksheet))
+                self.assertTrue(worksheet_action.isVisible())
+                self.assertIn(worksheet_action, window.reader_more_button.menu().actions())
+                self.assertFalse(window.bbc_resource_actions["video_url"].isVisible())
                 self.assertEqual(len(window.history_store.list_records()), 1)
+
+    def test_retranscriptions_run_in_queue_order_after_a_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            history = HistoryStore(root / "history.json")
+            records = []
+            sources = []
+            for name in ("First", "Second", "Third"):
+                media = root / f"{name}.wav"
+                with wave.open(str(media), "wb") as audio:
+                    audio.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+                    audio.writeframes(b"\0" * 16000)
+                result = root / f"{name}.json"
+                result.write_text(json.dumps({
+                    "metadata": {"source": str(media)},
+                    "segments": [{"start": 0.0, "end": 1.0, "text": "Old"}],
+                }), encoding="utf-8")
+                records.append(history.upsert(title=name, result_path=result, media_path=media))
+                sources.append(media)
+
+            settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
+            window = MainWindow(history, settings)
+            first_started = Event()
+            release_first = Event()
+
+            def recognize(**kwargs):
+                if kwargs["media_path"] == sources[0]:
+                    first_started.set()
+                    release_first.wait(5)
+                    raise RuntimeError("Test failure")
+                return (
+                    [TranscriptSegment(0.0, 1.0, "New")],
+                    [TranscriptWord(0.0, 1.0, "New")],
+                    {"source": str(kwargs["media_path"])},
+                )
+
+            with (
+                patch("desktop_app.transcribe", side_effect=recognize) as transcribe,
+                patch("desktop_app.diarize", return_value=[SpeakerSpan(0.0, 1.0, "SPEAKER_00")]),
+                patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes) as confirm,
+            ):
+                try:
+                    window.library.retranscribe_requested.emit(records[0].id)
+                    window.start_button.click()
+                    self.assertTrue(first_started.wait(3))
+                    for record in (records[0], records[1], records[1], records[2]):
+                        window.library.retranscribe_requested.emit(record.id)
+                    self.assertEqual(confirm.call_count, 2)
+                    self.assertEqual(transcribe.call_count, 1)
+                    self.assertIn("排队 2", window.task_button.text())
+                finally:
+                    release_first.set()
+                    for _ in range(500):
+                        if window.thread is None:
+                            break
+                        self.app.processEvents()
+                        sleep(0.01)
+
+                self.assertIsNone(window.thread)
+                self.assertEqual([call.kwargs["media_path"] for call in transcribe.call_args_list], sources)
+                self.assertNotIn("排队", window.task_button.text())
+                self.assertIn("Test failure", window.log_edit.toPlainText())
+                for record, expected in zip(records, ("Old", "New", "New")):
+                    payload = json.loads(Path(record.result_path).read_text(encoding="utf-8"))
+                    self.assertEqual(payload["segments"][0]["text"], expected)
+            self.close_cloud_reader(window)
 
     def test_retranscription_overwrites_record_and_resets_state_even_with_identical_segments(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -362,7 +430,7 @@ class DesktopAppTests(unittest.TestCase):
             cloud_metadata = json.loads(mobile.read_text(encoding="utf-8"))["metadata"]
             self.assertEqual(metadata["bbc_episode"], episode)
             self.assertEqual(cloud_metadata["transcript_revision"], metadata["transcript_revision"])
-            window.close()
+            self.close_cloud_reader(window)
 
     def test_failed_speaker_detection_keeps_existing_transcript_and_exports(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -528,6 +596,43 @@ class DesktopAppTests(unittest.TestCase):
                 window._open_history_record(older.id)
             self.assertEqual(store.get(older.id).result_path, str(moved.resolve()))
             self.assertEqual(listed_records(), expected)
+
+    def test_history_word_timing_badge_updates_when_result_is_replaced(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = HistoryStore(root / "history.json")
+            media = root / "audio.mp3"
+            media.touch()
+            segment = {"start": 0, "end": 1, "text": "Hello"}
+            word = {"start": 0, "end": 1, "offset": 0, "length": 5}
+            old_result = root / "old.json"
+            old_result.write_text(json.dumps({"segments": [segment]}), encoding="utf-8")
+            timed_result = root / "timed.json"
+            timed_result.write_text(json.dumps([dict(segment, words=[word])]), encoding="utf-8")
+            invalid_result = root / "invalid.json"
+            invalid_result.write_text(
+                json.dumps([dict(segment, words=[dict(word, length=6)])]), encoding="utf-8",
+            )
+            for result in (old_result, timed_result, invalid_result, root / "missing.json"):
+                store.upsert(title=result.stem, result_path=result, media_path=media)
+            records = store.list_records()
+            library = HistoryLibrary(records)
+            self.addCleanup(library.close)
+
+            def rows():
+                return dict(library.record_list.item(i).text().splitlines()
+                            for i in range(library.record_list.count()))
+
+            self.assertIn("无词级", rows()["old"])
+            self.assertIn("有词级", rows()["timed"])
+            self.assertIn("无词级", rows()["invalid"])
+            self.assertIn("词级未知", rows()["missing"])
+
+            old_result.write_text(
+                json.dumps({"segments": [dict(segment, words=[word])]}), encoding="utf-8",
+            )
+            library.set_records(records)
+            self.assertIn("有词级", rows()["old"])
 
     def test_history_disclosure_is_independent_and_search_temporarily_expands_groups(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1840,16 +1945,48 @@ class DesktopAppTests(unittest.TestCase):
         window.show()
         window._set_details_visible(True)
         player = window.findChild(QFrame, "playerPanel")
-        for _ in range(2):
-            self.app.processEvents()
+        for width in (900, 1440):
+            window.resize(width, 620)
+            QTest.qWait(20)
             self.assertIs(player.parentWidget(), window.page_stack.parentWidget())
             self.assertEqual(player.geometry().left(), window.page_stack.geometry().left())
             self.assertEqual(player.width(), window.page_stack.width())
-            self.assertGreater(player.geometry().top(), window.page_stack.geometry().bottom())
-            self.assertLess(window.player_slider.geometry().right(), window.duration_label.x())
-            self.assertLess(window.duration_label.geometry().right(), window.play_button.x())
+            self.assertEqual(player.y(), window.page_stack.geometry().bottom() + 1)
+            self.assertEqual(
+                player.mapTo(window.centralWidget(), player.rect().bottomLeft()).y(),
+                window.centralWidget().rect().bottom(),
+            )
+            transport = (
+                window.previous_sentence_button, window.play_button, window.next_sentence_button,
+            )
+            timeline = (window.current_time_label, window.player_slider, window.duration_label)
+            options = (window.speed_combo, window.repeat_combo, window.playback_settings_button)
+            if width == 900:
+                self.assertLessEqual(player.height(), 70)
+                self.assertLess(window.player_slider.geometry().bottom(), window.play_button.y())
+                rows = (timeline, transport + options)
+            else:
+                self.assertLessEqual(player.height(), 44)
+                rows = (timeline + transport + options,)
+            for row in rows:
+                for left, right in zip(row, row[1:]):
+                    self.assertLess(left.geometry().right(), right.x())
+                for control in row:
+                    self.assertTrue(player.rect().contains(control.geometry()))
+                    self.assertAlmostEqual(
+                        control.geometry().center().y(), row[0].geometry().center().y(), delta=1,
+                    )
             self.assertTrue(window.execution_page.isVisibleTo(window))
-            window.library_toggle.click()
+        window._set_details_visible(False)
+        QTest.qWait(20)
+        central = window.centralWidget()
+        self.assertEqual(player.mapTo(central, player.rect().topRight()).x(), central.rect().right())
+        edge = window.findChild(QFrame, "playerPanelEdge")
+        divider = window.library_splitter
+        self.assertEqual(edge.mapTo(divider, QPoint()).x(), divider.divider_position() + 1)
+        self.assertEqual(edge.mapTo(central, edge.rect().topRight()).x() + 1, player.mapTo(central, QPoint()).x())
+        self.assertEqual(edge.mapTo(central, edge.rect().bottomLeft()).y(), central.rect().bottom())
+        self.assertEqual(edge.height(), player.height())
 
     def test_player_option_labels_fit_when_task_sidebar_is_open(self):
         window = MainWindow()
@@ -1869,31 +2006,56 @@ class DesktopAppTests(unittest.TestCase):
                 for index in range(combo.count())
             )
             self.assertGreaterEqual(text_area.width(), required_width)
+            arrow_area = combo.style().subControlRect(
+                QStyle.ComplexControl.CC_ComboBox, option, QStyle.SubControl.SC_ComboBoxArrow, combo
+            )
+            self.assertAlmostEqual(text_area.center().y(), arrow_area.center().y(), delta=1)
+            combo.showPopup()
+            self.app.processEvents()
+            view = combo.view()
+            try:
+                self.assertTrue(view.isVisible())
+                for row in range(combo.count()):
+                    index = combo.model().index(row, 0)
+                    self.assertGreaterEqual(view.viewport().width(), view.sizeHintForIndex(index).width())
+                last = combo.model().index(combo.count() - 1, 0)
+                QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=view.visualRect(last).center())
+                self.assertEqual(combo.currentIndex(), last.row())
+            finally:
+                combo.hidePopup()
 
-    def test_reader_actions_run_horizontally_and_wrap_in_narrow_window(self):
-        window = MainWindow()
+    def test_reader_more_menu_opens_available_bbc_resources_and_finder(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
+        window = MainWindow(HistoryStore(root / "history.json"), settings=settings)
         self.addCleanup(window.close)
-        window.resize(1300, 700)
-        window.show()
-        window._show_transcript_result(
-            "/tmp/example.mp3", [{"start": 0.0, "end": 1.0, "text": "First."}],
-        )
-        window._set_bbc_reader_resources({"bbc_episode": {
-            key: "https://www.bbc.co.uk/learningenglish/" for key in window.bbc_resource_buttons
-        }}, "Episode")
-        self.app.processEvents()
-        buttons = [window.reader_play_button, *window.bbc_resource_buttons.values(), window.reader_output_button]
-        self.assertEqual(len({button.y() for button in buttons}), 1)
-        self.assertEqual([button.x() for button in buttons], sorted(button.x() for button in buttons))
-
         window.resize(900, 620)
+        window.show()
         window._set_details_visible(True)
+        resources = {
+            "worksheet_url": "https://www.bbc.co.uk/learningenglish/worksheet.pdf",
+            "transcript_url": "https://www.bbc.co.uk/learningenglish/transcript.pdf",
+            "url": "https://www.bbc.co.uk/learningenglish/episode",
+            "video_url": "https://example.com/unavailable",
+        }
+        items = [{"start": 0.0, "end": 1.0, "text": "First."}]
+        window._show_record_preview(root / "first.json", str(root / "first.mp3"), items, {"bbc_episode": resources})
         self.app.processEvents()
-        self.assertGreater(len({button.y() for button in buttons}), 1)
-        for index, button in enumerate(buttons):
-            self.assertLess(button.geometry().right(), window.reader_content.width())
-            self.assertLess(button.geometry().bottom(), window.transcript_list.geometry().top())
-            self.assertFalse(any(button.geometry().intersects(other.geometry()) for other in buttons[:index]))
+        self.assertTrue(window.reader_more_button.isVisibleTo(window))
+        menu = window.reader_more_button.menu()
+        actions = [action for action in menu.actions() if action.isVisible() and not action.isSeparator()]
+        self.assertEqual([action.text() for action in actions], [
+            "BBC 练习题", "英文原稿", "BBC 单集页面", "在 Finder 中显示",
+        ])
+        with patch("desktop_app.QDesktopServices.openUrl") as open_url:
+            for action in actions:
+                action.trigger()
+            self.assertEqual([call.args[0] for call in open_url.call_args_list], [
+                QUrl(resources[key]) for key in ("worksheet_url", "transcript_url", "url")
+            ] + [QUrl.fromLocalFile(str(root))])
+
+        window._show_record_preview(root / "second.json", str(root / "second.mp3"), items, {})
+        self.assertEqual([action.text() for action in menu.actions() if action.isVisible()], ["在 Finder 中显示"])
 
     def test_mac_translation_streams_by_segment_and_reopens_cached_transcript(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2057,6 +2219,110 @@ print(json.dumps({{"done": True}}), flush=True)
 
         self.assertEqual(fake_player.position, 3250)
         self.assertTrue(fake_player.played)
+
+    def test_sentence_buttons_step_from_the_playhead_or_pending_seek(self):
+        window = MainWindow()
+        self.addCleanup(window.close)
+        self.assertFalse(window.next_sentence_button.isEnabled())
+        window._show_transcript_result(
+            "/tmp/example.mp3",
+            [
+                {"start": 0.0, "end": 1.0, "text": "First."},
+                {"start": 1.2, "end": 2.0, "text": "Second."},
+                {"start": 2.5, "end": 3.0, "text": "Third."},
+            ],
+        )
+        with (
+            patch.object(window.media_player, "position", return_value=500),
+            patch.object(window, "_apply_pending_seek"),
+        ):
+            window.previous_sentence_button.click()
+            self.assertIsNone(window._pending_seek_position)
+            for button, position, row in (
+                (window.next_sentence_button, 1200, 1),
+                (window.next_sentence_button, 2500, 2),
+                (window.next_sentence_button, 2500, 2),
+                (window.previous_sentence_button, 1200, 1),
+                (window.previous_sentence_button, 0, 0),
+            ):
+                with self.subTest(position=position):
+                    button.click()
+                    self.assertEqual(window._pending_seek_position, position)
+                    self.assertEqual(window.transcript_list.currentRow(), row)
+                    self.assertEqual(window._repeat_segment_row, row)
+                    self.assertTrue(window._play_after_pending_seek)
+            window._pending_seek_position = None
+
+    def test_clicking_a_wrapped_word_restarts_at_its_timestamp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
+        window = MainWindow(HistoryStore(root / "history.json"), settings=settings)
+        self.addCleanup(window.close)
+        original = "We waited a long time. " * 12 + "Finally."
+        items, _ = window._parse_transcript_payload({"segments": [{
+            "start": 2, "end": 20, "speaker": "🎙",
+            "text": original,
+            "words": [{"offset": len(original) - 8, "length": 8, "start": 17, "end": 18}],
+            "translation": "最后。",
+        }]})
+        window._show_transcript_result("/tmp/example.mp3", items)
+        window.resize(850, 700)
+        window.show()
+        QApplication.processEvents()
+        view = window.transcript_list
+        item = view.item(0)
+        row_rect = view.visualItemRect(item)
+        delegate = view.itemDelegate()
+        document = delegate.document(item.text(), row_rect.width())
+        document.documentLayout()
+        block = document.begin()
+        index = view._text_start(item) + items[0]["words"][0]["offset"]
+        line = block.layout().lineForTextPosition(index)
+        self.assertGreater(line.lineNumber(), 0)
+        left, _ = line.cursorToX(index)
+        right, _ = line.cursorToX(index + 1)
+        word = row_rect.topLeft() + QPoint(
+            delegate.horizontal_padding + round(left + 0.75 * (right - left)),
+            delegate.vertical_padding + round(line.y() + line.height() / 2),
+        )
+        timestamp = row_rect.topLeft() + QPoint(delegate.horizontal_padding + 3, delegate.vertical_padding + 7)
+        with patch.object(window, "_play_transcript_position") as play:
+            for point in (word, word, timestamp):
+                QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=point)
+            self.assertEqual([call.args for call in play.call_args_list], [(17000, 0), (17000, 0), (2000, 0)])
+            self.assertTrue(play.call_args_list[0].kwargs["repeat_from_position"])
+
+            play.reset_mock()
+            window.play_from_word_action.trigger()
+            QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=word)
+            play.assert_called_once_with(2000, 0)
+            self.assertFalse(settings.value("playFromClickedWord", True, type=bool))
+
+    def test_clicking_a_mark_uses_the_player_word_setting(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
+        window = MainWindow(HistoryStore(root / "history.json"), settings=settings)
+        self.addCleanup(window.close)
+        window._show_transcript_result(str(root / "audio.wav"), [{
+            "start": 2, "end": 6, "text": "first, next", "translation": "第一，下一",
+            "words": [{"offset": 7, "length": 4, "start": 4.5, "end": 5}],
+        }])
+        self.assertTrue(window.reader_description.isHidden())
+        self.assertIn(window.play_from_word_action, window.playback_settings_button.menu().actions())
+
+        window._add_transcript_mark([{"time": 2000, "start": 5, "text": ", next", "type": "original"}])
+        window._add_transcript_mark([{"time": 2000, "start": 3, "text": "下一", "type": "translation"}])
+        original, translation = (window.marks_list.item(i) for i in range(2))
+        with patch.object(window, "_play_transcript_position") as play:
+            window.marks_list.itemClicked.emit(original)
+            play.assert_called_once_with(4500, 0, repeat_from_position=True)
+            play.reset_mock()
+            window.marks_list.itemClicked.emit(translation)
+            play.assert_called_once_with(2000, 0)
+            play.reset_mock()
+            window.playback_settings_button.menu().actions()[0].trigger()
+            window.marks_list.itemClicked.emit(original)
+            play.assert_called_once_with(2000, 0)
 
     def test_transcript_clicks_stay_in_place_and_follow_pauses_when_scrolled(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2381,6 +2647,94 @@ print(json.dumps({{"done": True}}), flush=True)
 
         self.assertEqual(window._transcript_marks, [outer])
         self.assertEqual(window.saved, 2)
+
+    def test_mark_queue_repeats_resolved_ranges_with_context_in_time_order(self):
+        class FakePlayer:
+            def __init__(self):
+                self.current_position = 0
+                self.played = []
+                self.running = False
+
+            def position(self):
+                return self.current_position
+
+            def setPosition(self, position):
+                self.current_position = position
+
+            def duration(self):
+                return 5650
+
+            def isSeekable(self):
+                return True
+
+            def mediaStatus(self):
+                return QMediaPlayer.MediaStatus.LoadedMedia
+
+            def playbackState(self):
+                return (QMediaPlayer.PlaybackState.PlayingState if self.running
+                        else QMediaPlayer.PlaybackState.PausedState)
+
+            def play(self):
+                self.running = True
+                self.played.append(self.current_position)
+
+            def pause(self):
+                self.running = False
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
+            window = MainWindow(HistoryStore(root / "history.json"), settings=settings)
+            self.addCleanup(window.deleteLater)
+            window._preview_items = [
+                {"start": 0.1, "end": 0.4, "text": "first"},
+                {"start": 1.0, "end": 2.0, "text": "one two", "words": [
+                    {"offset": 4, "length": 3, "start": 1.5, "end": 1.8},
+                ]},
+                {"start": 2.2, "end": 2.3, "text": "and"},
+                {"start": 3.0, "end": 4.0, "text": "three four"},
+                {"start": 5.0, "end": 5.5, "text": "five"},
+            ]
+            def spoken(time, start, text):
+                return {"time": time, "start": start, "text": text, "type": "original"}
+
+            # Overlapping context plays continuously within a mark. The longer gap is skipped.
+            window._transcript_marks = [
+                [spoken(1000, 4, "two"), spoken(2200, 0, "and"), spoken(5000, 0, "five")],
+                [spoken(100, 0, "first")],
+                [spoken(3000, 0, "three")],
+                [spoken(5000, 0, "five")],
+            ]
+            window._refresh_transcript_marks()
+            window._preview_key = window._playing_key = "record"
+            player = FakePlayer()
+            window.media_player = player
+            window._player_duration = player.duration()
+            self.assertEqual(window.mark_repeat_count.value(), 3)
+            window.play_marks_button.click()
+            self.assertIn("1 条标记", window.mark_playback_notice.text())
+
+            for boundary in [700] * 3 + [2600, 5650] * 3 + [5650] * 3:
+                player.current_position = boundary - 1
+                window._check_mark_boundary()
+                self.assertTrue(player.running)
+                player.current_position = boundary
+                window._check_mark_boundary()
+
+            self.assertEqual(player.played, [0] * 3 + [1300, 4800] * 3 + [4800] * 3)
+            self.assertFalse(player.running)
+            self.assertEqual(player.position(), 5650)
+            self.assertIsNone(window._mark_playback)
+            self.assertEqual(window.play_marks_button.text(), "播放所有标记")
+            window.mark_repeat_count.setValue(2)
+            self.assertEqual(settings.value("markRepeatCount", type=int), 2)
+            player.played.clear()
+            window.play_marks_button.click()
+            for boundary in [700] * 2 + [2600, 5650] * 2 + [5650] * 2:
+                player.current_position = boundary
+                window._check_mark_boundary()
+            self.assertEqual(player.played, [0] * 2 + [1300, 4800] * 2 + [4800] * 2)
+            self.assertFalse(player.running)
 
     def test_playback_speed_control_updates_player(self):
         class FakePlayer:

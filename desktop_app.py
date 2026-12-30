@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 from bisect import bisect_right
+from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from functools import lru_cache
 import io
@@ -16,10 +17,11 @@ import sys
 import threading
 import traceback
 from weakref import ref
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime
 from hashlib import sha256
 from itertools import chain
+from math import isfinite
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import TYPE_CHECKING, Callable
@@ -86,6 +88,7 @@ from PySide6.QtWidgets import (
     QLayout,
     QLayoutItem,
     QLineEdit,
+    QListView,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
@@ -101,6 +104,7 @@ from PySide6.QtWidgets import (
     QSplitter,
     QStackedWidget,
     QStyle,
+    QStyleOptionComboBox,
     QStyledItemDelegate,
     QToolButton,
     QVBoxLayout,
@@ -119,7 +123,7 @@ from listening_library import MEDIA_EXTENSIONS, cloud_package_dirs, cloud_tree
 from vocabulary_context import VocabularyContext
 from vocabulary_store import VocabularyStore
 import cloud_marks
-from transcript_marks import SelectableSubtitles, subtitle_excerpt, utf16_length
+from transcript_marks import SelectableSubtitles, SubtitleDelegate, subtitle_excerpt, utf16_length
 from mac_translation import CloudTranslationSync, MacTranslation, TranslationCache, supported as mac_translation_supported
 from bbc_learning import (
     BBC_PROGRAMMES, SIX_MINUTE_ENGLISH, BBCProgramme, Episode, catalogue_programme, download_episode_audio,
@@ -177,6 +181,8 @@ SEGMENT_REPEAT_COUNTS: dict[str, int | None] = {
     "无限": None,
 }
 SEGMENT_REPEAT_TOLERANCE_MS = 120
+MARK_LEAD_IN_MS = 200
+MARK_TAIL_MS = 300
 TRANSCRIPT_FOLLOW_DELAY_MS = 5_000
 APP_DISPLAY_NAME = "声迹"
 INTERNAL_APP_NAME = "本地音视频转文字"
@@ -224,6 +230,95 @@ class ListeningTranscript:
     segment_count: int
     duration: float
     segments_digest: bytes
+    has_word_timings: bool | None
+
+
+def valid_word_timings(words: object, text: str, segment_end: float) -> list[dict]:
+    if not isinstance(words, list) or not words:
+        return []
+    length = utf16_length(text)
+    return [
+        word for word in words
+        if isinstance(word, dict)
+        and type(word.get("offset")) is int and type(word.get("length")) is int
+        and 0 <= word["offset"] < word["offset"] + word["length"] <= length
+        and type(word.get("start")) in (int, float)
+        and type(word.get("end")) in (int, float)
+        and 0 <= word["start"] <= min(word["end"], segment_end) and isfinite(word["end"])
+    ]
+
+
+def word_playback_start(segment: dict, start: int, end: int) -> int | None:
+    word = min(
+        (word for word in segment.get("words", ())
+         if word["offset"] < end and start < word["offset"] + word["length"]),
+        key=lambda word: word["offset"],
+        default=None,
+    )
+    if word is None:
+        return None
+    gap = subtitle_excerpt(str(segment["text"]), start, max(start, word["offset"]))
+    if any(character.isalnum() for character in gap):
+        return None
+    return round(max(float(segment["start"]), word["start"]) * 1000)
+
+
+def marked_audio_range(part: dict, segment: dict) -> tuple[int, int] | None:
+    source = str(segment.get("text" if part["type"] == "original" else "translation", "")).strip()
+    start = part["start"]
+    end = start + utf16_length(part["text"])
+    if subtitle_excerpt(source, start, end) != part["text"]:
+        return None
+    audio_start, audio_end = float(segment["start"]), float(segment["end"])
+    if start != 0 or end != utf16_length(source):
+        if part["type"] != "original":
+            return None
+        words = sorted(segment.get("words", ()), key=lambda word: word["offset"])
+        covered = start
+        times = []
+        for word in words:
+            left, right = word["offset"], word["offset"] + word["length"]
+            if left >= end or right <= start:
+                continue
+            # Word timestamps cannot isolate a selection that cuts through a word.
+            outside = subtitle_excerpt(source, left, max(left, start))
+            outside += subtitle_excerpt(source, min(right, end), right)
+            gap = subtitle_excerpt(source, covered, max(covered, left))
+            if any(character.isalnum() for character in outside + gap):
+                return None
+            if min(audio_end, word["end"]) <= max(audio_start, word["start"]):
+                return None
+            times.append(word)
+            covered = max(covered, right)
+        if not times or any(character.isalnum() for character in subtitle_excerpt(source, covered, max(covered, end))):
+            return None
+        audio_start = max(audio_start, min(word["start"] for word in times))
+        audio_end = min(audio_end, max(word["end"] for word in times))
+    bounds = round(audio_start * 1000), round(audio_end * 1000)
+    return bounds if 0 <= bounds[0] < bounds[1] else None
+
+
+@dataclass
+class MarkPlayback:
+    entries: list[tuple[list[dict], list[tuple[int, int]]]]
+    count: int
+    index: int = 0
+    span: int = 0
+    iteration: int = 1
+
+    @property
+    def bounds(self) -> tuple[int, int]:
+        return self.entries[self.index][1][self.span]
+
+    def advance(self) -> bool:
+        self.span += 1
+        if self.span == len(self.entries[self.index][1]):
+            self.span = 0
+            self.iteration += 1
+            if self.iteration > self.count:
+                self.iteration = 1
+                self.index += 1
+        return self.index < len(self.entries)
 
 
 @lru_cache(maxsize=512)
@@ -239,8 +334,18 @@ def listening_transcript(path: Path, modified_ns: int, size: int) -> ListeningTr
     metadata = payload.get("metadata") if isinstance(payload, dict) else None
     duration = max((item["end"] for item in segments
                     if isinstance(item, dict) and isinstance(item.get("end"), (int, float))), default=0.0)
+    try:
+        has_word_timings = any(
+            valid_word_timings(item["words"], str(item.get("text", "")).strip(), float(item["end"]))
+            for item in segments
+            if isinstance(item, dict) and isinstance(item.get("words"), list) and item["words"]
+        )
+    except (KeyError, TypeError, ValueError, OverflowError):
+        has_word_timings = None
     digest = sha256(json.dumps(segments, sort_keys=True).encode()).digest()
-    return ListeningTranscript(metadata if isinstance(metadata, dict) else {}, len(segments), duration, digest)
+    return ListeningTranscript(
+        metadata if isinstance(metadata, dict) else {}, len(segments), duration, digest, has_word_timings,
+    )
 
 
 def listening_identity(result: Path) -> tuple[bytes, str] | None:
@@ -499,6 +604,101 @@ class CleanComboBox(QComboBox):
             self.width() - self.arrow_width, 0, self.arrow_width - 4, self.height()
         )
         self.arrow_label.raise_()
+
+
+class PlayerOptionComboBox(QComboBox):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setObjectName("playerOption")
+        view = QListView()
+        view.setTextElideMode(Qt.TextElideMode.ElideNone)
+        view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setView(view)
+        self.setItemDelegate(QStyledItemDelegate(view))
+
+    def showPopup(self) -> None:
+        view = self.view()
+        width = view.sizeHintForColumn(self.modelColumn()) + 2 * view.frameWidth()
+        view.setMinimumWidth(max(self.width(), width))
+        super().showPopup()
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        option = QStyleOptionComboBox()
+        self.initStyleOption(option)
+        arrow = self.style().subControlRect(
+            QStyle.ComplexControl.CC_ComboBox, option, QStyle.SubControl.SC_ComboBoxArrow, self,
+        )
+        center = QRectF(arrow).center()
+        chevron = QPainterPath(center + QPointF(-2.75, -1.25))
+        chevron.lineTo(center + QPointF(0, 1.5))
+        chevron.lineTo(center + QPointF(2.75, -1.25))
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(QPen(
+                QColor("#536476"), 1.25, Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin,
+            ))
+            painter.drawPath(chevron)
+
+
+class PlayerPanel(QFrame):
+    def __init__(
+        self, context: QHBoxLayout, timeline: QHBoxLayout, transport: QHBoxLayout, options: QHBoxLayout,
+        divider: QWidget,
+    ) -> None:
+        super().__init__()
+        self.setObjectName("playerPanel")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 6, 12, 6)
+        layout.setSpacing(4)
+        layout.addLayout(context)
+
+        self._controls = QGridLayout()
+        self._controls.setHorizontalSpacing(12)
+        self._controls.setVerticalSpacing(2)
+        self._controls.setColumnStretch(0, 1)
+        self._transport = transport
+        self._timeline = timeline
+        self._options = options
+        self._stacked: bool | None = None
+        layout.addLayout(self._controls)
+
+        # Fill the workspace half of the splitter's drag area up to its center line.
+        extension = QVBoxLayout(divider)
+        extension.setContentsMargins(divider.sizeHint().width() // 2 + 1, 0, 0, 0)
+        extension.setSpacing(0)
+        extension.addStretch()
+        self._edge = QFrame(divider)
+        self._edge.setObjectName("playerPanelEdge")
+        self._edge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        extension.addWidget(self._edge)
+        self._arrange_controls()
+
+    def event(self, event: QEvent) -> bool:
+        if event.type() in (QEvent.Type.Resize, QEvent.Type.LayoutRequest):
+            self._arrange_controls()
+        if event.type() == QEvent.Type.Resize:
+            self._edge.setFixedHeight(self.height())
+        return super().event(event)
+
+    def _arrange_controls(self) -> None:
+        groups = (self._timeline, self._transport, self._options)
+        required_width = sum(group.minimumSize().width() for group in groups) + 2 * self._controls.horizontalSpacing()
+        margins = self.layout().contentsMargins()
+        stacked = self.contentsRect().width() - margins.left() - margins.right() < required_width
+        if stacked == self._stacked:
+            return
+        self._stacked = stacked
+        for group in groups:
+            self._controls.removeItem(group)
+        if stacked:
+            self._controls.addLayout(self._timeline, 0, 0, 1, 3)
+            self._controls.addLayout(self._transport, 1, 1)
+            self._controls.addLayout(self._options, 1, 2)
+        else:
+            for column, group in enumerate(groups):
+                self._controls.addLayout(group, 0, column)
 
 
 class WrappingActions(QLayout):
@@ -882,10 +1082,12 @@ class TranscriptionWorker(QObject):
                     install_record_files(result, changes | {audio_target: media_path}, self._ensure_active)
                     paths = list(changes)
                     media_path = audio_target
-                transcript_items = [
-                    {"start": item.start, "end": item.end, "text": item.text}
-                    for item in segments
-                ]
+                transcript_items = []
+                for segment in segments:
+                    item = {"start": segment.start, "end": segment.end, "text": segment.text}
+                    if segment.words:
+                        item["words"] = [asdict(word) for word in segment.words]
+                    transcript_items.append(item)
                 self.completed.emit(
                     [str(path) for path in paths],
                     str(result_dir),
@@ -1363,6 +1565,36 @@ def workspace_icon(workspace: str) -> QIcon:
     return icon
 
 
+def transport_icon(action: str) -> QIcon:
+    pixmap = QPixmap(36, 36)
+    pixmap.setDevicePixelRatio(2)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    primary = action in ("play", "pause")
+    painter.setBrush(QColor("#ffffff" if primary else "#34404d"))
+    if action == "settings":
+        for x in (4, 9, 14):
+            painter.drawEllipse(QPointF(x, 9), 1.25, 1.25)
+    elif action == "pause":
+        for x in (4.5, 10.5):
+            painter.drawRoundedRect(QRectF(x, 3.5, 3, 11), 0.8, 0.8)
+    else:
+        if action == "previous":
+            painter.translate(18, 0)
+            painter.scale(-1, 1)
+        path = QPainterPath(QPointF(5.5 if primary else 3.5, 3.5))
+        path.lineTo(14 if primary else 12, 9)
+        path.lineTo(5.5 if primary else 3.5, 14.5)
+        path.closeSubpath()
+        painter.drawPath(path)
+        if not primary:
+            painter.drawRoundedRect(QRectF(12.5, 3.5, 2, 11), 0.6, 0.6)
+    painter.end()
+    return QIcon(pixmap)
+
+
 class HistoryRowDelegate(QStyledItemDelegate):
     """Give titles and metadata separate space even when titles are long."""
 
@@ -1421,10 +1653,15 @@ class HistoryRowDelegate(QStyledItemDelegate):
             title_height = QFontMetrics(title_font).height()
             detail_height = QFontMetrics(detail_font).height()
             top = row.y() + (row.height() - title_height - detail_height - 2) // 2
-            self._draw_text(painter, QRect(body.x(), top, body.width(), title_height),
+            date_label, duration, note, (badge, badge_color) = index.data(self.metadata_role)
+            badge_width = QFontMetrics(detail_font).horizontalAdvance(badge)
+            self._draw_text(painter, QRect(body.x(), top, body.width() - badge_width - 8, title_height),
                             title, title_font, "#202831")
+            self._draw_text(
+                painter, QRect(body.right() - badge_width + 1, top, badge_width, title_height),
+                badge, detail_font, badge_color, Qt.AlignmentFlag.AlignRight,
+            )
 
-            date_label, duration, note = index.data(self.metadata_role)
             detail = date_label if not note else f"{date_label} · {note}"
             detail_y = top + title_height + 2
             duration_width = QFontMetrics(detail_font).horizontalAdvance(duration) + (4 if duration else 0)
@@ -1753,15 +1990,27 @@ class HistoryLibrary(QWidget):
     def _record_item(self, record: TranscriptionRecord, published: date | None) -> QListWidgetItem:
         date_label = published.isoformat() if published else self._format_date(record.created_at)
         duration = self._format_duration(record.duration_seconds) if record.duration_seconds else ""
+        result = Path(record.result_path)
         note = ""
-        if not Path(record.result_path).is_file():
+        if not result.is_file():
             note = "结果文件已移动"
         elif not Path(record.media_path).is_file():
             note = "源媒体已移动"
-        details = [value for value in (date_label, duration, note) if value]
+        try:
+            info = result.stat()
+            summary = listening_transcript(result, info.st_mtime_ns, info.st_size)
+        except OSError:
+            summary = None
+        if summary is None or summary.has_word_timings is None:
+            badge = ("词级未知", "#5c6a77")
+        elif summary.has_word_timings:
+            badge = ("有词级", "#28736a")
+        else:
+            badge = ("无词级", "#9a570c")
+        details = [value for value in (date_label, duration, note, badge[0]) if value]
         item = QListWidgetItem(f"{record.title}\n{'  ·  '.join(details)}")
         item.setData(Qt.ItemDataRole.UserRole, record.id)
-        item.setData(HistoryRowDelegate.metadata_role, (date_label, duration, note))
+        item.setData(HistoryRowDelegate.metadata_role, (date_label, duration, note, badge))
         item.setToolTip(f"{record.title}\n{' · '.join(details)}\n{record.result_path}")
         return item
 
@@ -1856,6 +2105,7 @@ class MainWindow(QMainWindow):
         self.thread: QThread | None = None
         self.worker: TranscriptionWorker | None = None
         self._retranscription: Retranscription | None = None
+        self._retranscription_queue: deque[str] = deque()
         self.last_output_dir: Path | None = None
         self._reader_output_dir: Path | None = None
         self._preview_media: str | None = None
@@ -1905,8 +2155,14 @@ class MainWindow(QMainWindow):
         self._pending_seek_position: int | None = None
         self._play_after_pending_seek = False
         self._repeat_segment_row = -1
+        self._repeat_start: int | None = None
         self._repeat_iteration = 1
         self._repeat_seek_in_progress = False
+        self._mark_playback: MarkPlayback | None = None
+        self._mark_boundary_timer = QTimer(self)
+        self._mark_boundary_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._mark_boundary_timer.setInterval(10)
+        self._mark_boundary_timer.timeout.connect(self._check_mark_boundary)
         self._user_seeking = False
         self.settings = settings or QSettings("LocalTranscriber", "LocalTranscriber")
         history_root = Path(
@@ -1962,6 +2218,7 @@ class MainWindow(QMainWindow):
         self.media_player.durationChanged.connect(self._on_player_duration_changed)
         self.media_player.playbackStateChanged.connect(self._on_playback_state_changed)
         self.media_player.mediaStatusChanged.connect(self._apply_pending_seek, Qt.ConnectionType.QueuedConnection)
+        self.media_player.mediaStatusChanged.connect(self._check_mark_boundary, Qt.ConnectionType.QueuedConnection)
         self.media_player.seekableChanged.connect(self._apply_pending_seek)
         self.media_player.errorOccurred.connect(self._on_player_error)
         self._restore_settings()
@@ -1977,15 +2234,20 @@ class MainWindow(QMainWindow):
         restart_action.triggered.connect(self._request_restart)
         file_menu.addAction(restart_action)
 
+        playback_menu = self.menuBar().addMenu("播放")
+        self.play_from_word_action = playback_menu.addAction("点击单词从该词播放")
+        self.play_from_word_action.setCheckable(True)
+        self.play_from_word_action.setChecked(self.settings.value("playFromClickedWord", True, type=bool))
+        self.play_from_word_action.toggled.connect(
+            lambda enabled: self.settings.setValue("playFromClickedWord", enabled)
+        )
+
         central = SplitBackground() if self._integrated_mac_title_bar else SoftBackground()
         if self._integrated_mac_title_bar:
             central.setAttribute(Qt.WidgetAttribute.WA_ContentsMarginsRespectsSafeArea, False)
         self.setCentralWidget(central)
         outer = QVBoxLayout(central)
-        if self._integrated_mac_title_bar:
-            outer.setContentsMargins(0, 0, 16, 14)
-        else:
-            outer.setContentsMargins(16, 14, 16, 14)
+        self._set_workspace_margins(listening=True)
 
         self.library_splitter = SidebarSplitter(Qt.Orientation.Horizontal)
         self.library_splitter.setChildrenCollapsible(False)
@@ -1997,7 +2259,7 @@ class MainWindow(QMainWindow):
             lambda groups: self.settings.setValue("historyCollapsedGroups", groups)
         )
         self.library.open_requested.connect(self._play_history_record)
-        self.library.retranscribe_requested.connect(self._prepare_retranscription)
+        self.library.retranscribe_requested.connect(self._request_retranscription)
         self.library.rename_requested.connect(self._rename_history_record)
         self.library.remove_requested.connect(self._remove_history_record)
         self.library_splitter.addWidget(self.library)
@@ -2027,13 +2289,16 @@ class MainWindow(QMainWindow):
         self.header_title = ElidedLabel()
         self.header_title.setObjectName("sourceName")
         self.header_title.setTextFormat(Qt.TextFormat.PlainText)
+        title_policy = self.header_title.sizePolicy()
+        title_policy.setRetainSizeWhenHidden(True)
+        self.header_title.setSizePolicy(title_policy)
         navigation.addWidget(self.library_toggle)
         if self._integrated_mac_title_bar:
             header = MacTitleBar()
             header.setObjectName("macTitleBar")
             header.setFixedHeight(34)
             header.setLayout(navigation)
-            navigation.setContentsMargins(76, 0, 0, 0)
+            navigation.setContentsMargins(76, 0, 16, 0)
             navigation.setSpacing(0)
             self._header_title_inset = QWidget()
             navigation.addWidget(self._header_title_inset)
@@ -2041,6 +2306,7 @@ class MainWindow(QMainWindow):
             outer.insertWidget(0, header)
             self.main_area.installEventFilter(self)
         else:
+            navigation.setContentsMargins(0, 0, 16, 0)
             main_layout.addLayout(navigation)
         navigation.addWidget(self.header_title, 1)
         navigation.addWidget(self.task_button)
@@ -2053,6 +2319,7 @@ class MainWindow(QMainWindow):
         content_column = QWidget()
         content_layout = QVBoxLayout(content_column)
         content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(0)
         content_layout.addWidget(self.page_stack, 1)
         self.task_splitter.addWidget(content_column)
         main_layout.addWidget(self.task_splitter, 1)
@@ -2413,47 +2680,51 @@ class MainWindow(QMainWindow):
         welcome.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.reader_stack.addWidget(welcome)
         self.reader_content = QFrame()
-        self.reader_content.setObjectName("executionPanel")
+        self.reader_content.setObjectName("readerContent")
         self.reader_stack.addWidget(self.reader_content)
         reader_layout = QVBoxLayout(self.reader_content)
-        reader_layout.setContentsMargins(16, 16, 16, 14)
-        reader_layout.setSpacing(15)
+        reader_layout.setContentsMargins(22, 18, 22, 8)
+        reader_layout.setSpacing(9)
 
         self.reader_title = ElidedLabel("转写结果")
-        self.reader_title.setObjectName("workspaceHeading")
-        self.reader_description = QLabel("点击任意段落，即可从对应位置播放原声。")
+        self.reader_title.setObjectName("readerTitle")
+        self.reader_description = QLabel()
         self.reader_description.setObjectName("secondaryText")
         self.reader_description.setWordWrap(True)
-        reader_layout.addWidget(self.reader_title)
+        self.reader_description.hide()
+        reader_heading = QHBoxLayout()
+        reader_heading.addWidget(self.reader_title, 1)
+        reader_layout.addLayout(reader_heading)
         reader_layout.addWidget(self.reader_description)
 
         self.reader_play_button = PointerButton("播放此记录")
         self.reader_play_button.setObjectName("readerPlayButton")
         self.reader_play_button.clicked.connect(self._play_preview)
         reader_actions = WrappingActions()
-        reader_actions.addWidget(self.reader_play_button)
         self.translation_button = PointerButton("翻译本篇")
-        self.translation_button.setObjectName("softButton")
+        self.translation_button.setObjectName("readerAction")
         self.translation_button.clicked.connect(self._translate_preview)
         self.translation_button.hide()
         reader_actions.addWidget(self.translation_button)
-        self.bbc_resource_buttons = {}
+        self.reader_more_button = PointerButton("更多")
+        self.reader_more_button.setObjectName("readerAction")
+        reader_more_menu = QMenu(self.reader_more_button)
+        self.reader_more_button.setMenu(reader_more_menu)
+        self.bbc_resource_actions = {}
         for key, label in (
             ("worksheet_url", "BBC 练习题"), ("transcript_url", "英文原稿"),
             ("video_url", "视频"), ("url", "BBC 单集页面"),
         ):
-            button = PointerButton(label)
-            button.setObjectName("softButton")
-            button.clicked.connect(
-                lambda checked=False, item=button: QDesktopServices.openUrl(QUrl(item.property("bbcUrl") or ""))
+            action = reader_more_menu.addAction(label)
+            action.triggered.connect(
+                lambda checked=False, item=action: QDesktopServices.openUrl(item.data())
             )
-            button.hide()
-            self.bbc_resource_buttons[key] = button
-            reader_actions.addWidget(button)
-        self.reader_output_button = PointerButton("在 Finder 中显示")
-        self.reader_output_button.setObjectName("softButton")
-        self.reader_output_button.clicked.connect(self._open_reader_output_dir)
-        reader_actions.addWidget(self.reader_output_button)
+            action.setVisible(False)
+            self.bbc_resource_actions[key] = action
+        self.reader_resource_separator = reader_more_menu.addSeparator()
+        self.reader_resource_separator.setVisible(False)
+        self.reader_output_action = reader_more_menu.addAction("在 Finder 中显示", self._open_reader_output_dir)
+        self.reader_output_action.setEnabled(False)
         reader_layout.addLayout(reader_actions)
         self.translation_status = QLabel()
         self.translation_status.setObjectName("secondaryText")
@@ -2468,22 +2739,52 @@ class MainWindow(QMainWindow):
             QListWidget.SelectionMode.SingleSelection
         )
         self.transcript_list.itemClicked.connect(self._on_transcript_item_clicked)
+        self.transcript_list.text_clicked.connect(self._on_transcript_text_clicked)
         self.transcript_list.mark_requested.connect(self._mark_selection)
         self.transcript_list.word_lookup_requested.connect(self._open_reader_word)
         self.transcript_list.selection_finished.connect(self._on_transcript_selection_finished)
         self.transcript_list.manual_scroll.connect(self._pause_transcript_follow)
         self.transcript_list.scroll_finished.connect(self._schedule_transcript_follow)
         self._transcript_marks: list[list[dict[str, object]]] = []
+        self._displayed_transcript_marks: list[list[dict[str, object]]] | None = None
 
         self.marks_button = PointerButton("标记 (0)")
-        self.marks_button.setObjectName("softButton")
+        self.marks_button.setObjectName("readerAction")
         self.marks_button.setCheckable(True)
-        reader_actions.addWidget(self.marks_button)
+        reader_heading.addWidget(self.marks_button)
+        reader_heading.addWidget(self.reader_more_button)
+        self.return_to_playback_button = PointerButton("回到播放位置")
+        self.return_to_playback_button.setObjectName("readerAction")
+        self.return_to_playback_button.clicked.connect(self._return_to_playback)
+        self.return_to_playback_button.hide()
+        reader_actions.addWidget(self.return_to_playback_button)
         self.marks_panel = QFrame()
         self.marks_panel.setMinimumWidth(210)
         self.marks_panel.setMaximumWidth(300)
         marks_layout = QVBoxLayout(self.marks_panel)
         marks_layout.setContentsMargins(0, 0, 0, 0)
+        self.play_marks_button = PointerButton("播放所有标记")
+        self.play_marks_button.setEnabled(False)
+        self.play_marks_button.clicked.connect(self._toggle_mark_playback)
+        marks_layout.addWidget(self.play_marks_button)
+        mark_options = QHBoxLayout()
+        mark_count_label = QLabel("每条标记")
+        self.mark_repeat_count = QSpinBox()
+        self.mark_repeat_count.setRange(1, 99)
+        self.mark_repeat_count.setValue(self.settings.value("markRepeatCount", 3, type=int))
+        self.mark_repeat_count.setSuffix(" 遍")
+        self.mark_repeat_count.setAccessibleName("每条标记播放次数")
+        self.mark_repeat_count.valueChanged.connect(lambda count: self.settings.setValue("markRepeatCount", count))
+        mark_count_label.setBuddy(self.mark_repeat_count)
+        mark_options.addWidget(mark_count_label)
+        mark_options.addWidget(self.mark_repeat_count)
+        mark_options.addStretch()
+        marks_layout.addLayout(mark_options)
+        self.mark_playback_notice = QLabel()
+        self.mark_playback_notice.setObjectName("secondaryText")
+        self.mark_playback_notice.setWordWrap(True)
+        self.mark_playback_notice.hide()
+        marks_layout.addWidget(self.mark_playback_notice)
         self.marks_empty = QLabel("拖选字幕文字即可标记")
         self.marks_empty.setObjectName("secondaryText")
         self.marks_empty.setWordWrap(True)
@@ -2503,24 +2804,35 @@ class MainWindow(QMainWindow):
         subtitles_layout.addWidget(self.marks_panel)
         reader_layout.addLayout(subtitles_layout, 1)
 
-        player_panel = QFrame()
-        player_panel.setObjectName("playerPanel")
-        player_layout = QVBoxLayout(player_panel)
-        player_layout.setContentsMargins(15, 11, 15, 11)
-        player_layout.setSpacing(8)
         self.playing_title = ElidedLabel("未载入音频")
-        self.playing_title.setObjectName("sourceName")
-        playback_row = QHBoxLayout()
-        playback_row.setSpacing(11)
-        self.play_button = PointerButton("▶")
+        self.playing_title.setObjectName("secondaryText")
+        self.playing_title.hide()
+        self.reader_play_button.hide()
+        self.repeat_status_label = QLabel()
+        self.repeat_status_label.setObjectName("repeatStatus")
+        self.repeat_status_label.hide()
+        playback_context = QHBoxLayout()
+        playback_context.addWidget(self.playing_title, 1)
+        playback_context.addWidget(self.reader_play_button)
+        playback_context.addWidget(self.repeat_status_label, 0, Qt.AlignmentFlag.AlignRight)
+
+        self.play_button = PointerButton()
         self.play_button.setObjectName("playButton")
-        self.play_button.setFixedSize(38, 34)
+        self.play_button.setFixedSize(30, 30)
+        self.play_button.setIcon(transport_icon("play"))
+        self.play_button.setIconSize(QSize(16, 16))
         self.play_button.setAccessibleName("播放")
         self.play_button.setToolTip("播放/暂停（空格键）")
+        self.play_button.setEnabled(False)
         self.play_button.clicked.connect(self._toggle_playback)
+        self.previous_sentence_button = self._make_sentence_button("上一句", -1)
+        self.next_sentence_button = self._make_sentence_button("下一句", 1)
         self.current_time_label = QLabel("00:00")
         self.current_time_label.setObjectName("playerTime")
         self.player_slider = QSlider(Qt.Orientation.Horizontal)
+        self.player_slider.setObjectName("playerProgress")
+        self.player_slider.setFixedHeight(24)
+        self.player_slider.setMinimumWidth(56)
         self.player_slider.setRange(0, 0)
         self.player_slider.setAccessibleName("播放进度")
         self.player_slider.sliderMoved.connect(self.media_player.setPosition)
@@ -2528,51 +2840,55 @@ class MainWindow(QMainWindow):
         self.player_slider.sliderReleased.connect(self._on_seek_finished)
         self.duration_label = QLabel("00:00")
         self.duration_label.setObjectName("playerTime")
-        playback_row.addWidget(self.current_time_label)
-        playback_row.addWidget(self.player_slider, 1)
-        playback_row.addWidget(self.duration_label)
-        playback_row.addWidget(self.play_button)
-        playback_settings_row = QHBoxLayout()
-        playback_settings_row.setSpacing(8)
-        playback_settings_row.addWidget(self.playing_title, 1)
-        self.return_to_playback_button = PointerButton("回到播放位置")
-        self.return_to_playback_button.setObjectName("softButton")
-        self.return_to_playback_button.clicked.connect(self._return_to_playback)
-        self.return_to_playback_button.hide()
-        playback_settings_row.addWidget(self.return_to_playback_button)
         transcript_scrollbar = self.transcript_list.verticalScrollBar()
         transcript_scrollbar.valueChanged.connect(self._update_return_to_playback)
         transcript_scrollbar.rangeChanged.connect(self._update_return_to_playback)
-        self.repeat_status_label = QLabel("正常播放")
-        self.repeat_status_label.setObjectName("repeatStatus")
-        self.repeat_status_label.hide()
-        playback_settings_row.addWidget(self.repeat_status_label)
-        speed_label = QLabel("倍速")
-        speed_label.setObjectName("playerTime")
-        self.speed_combo = CleanComboBox(arrow_width=24)
-        self.speed_combo.setObjectName("playerOption")
+        self.playback_settings_button = QToolButton()
+        self.playback_settings_button.setObjectName("playerSettings")
+        self.playback_settings_button.setFixedSize(28, 26)
+        self.playback_settings_button.setIcon(transport_icon("settings"))
+        self.playback_settings_button.setIconSize(QSize(16, 16))
+        self.playback_settings_button.setAccessibleName("播放设置")
+        self.playback_settings_button.setToolTip("播放设置")
+        self.playback_settings_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.playback_settings_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        playback_settings = QMenu(self.playback_settings_button)
+        playback_settings.addAction(self.play_from_word_action)
+        self.playback_settings_button.setMenu(playback_settings)
+
+        self.speed_combo = PlayerOptionComboBox()
         self.speed_combo.addItems(PLAYBACK_SPEEDS.keys())
         self.speed_combo.setCurrentText("1.0×")
-        self.speed_combo.setFixedWidth(82)
+        self.speed_combo.setFixedSize(64, 26)
         self.speed_combo.setAccessibleName("播放速度")
+        self.speed_combo.setToolTip("播放速度")
         self.speed_combo.currentTextChanged.connect(self._on_speed_changed)
-        repeat_label = QLabel("每段")
-        repeat_label.setObjectName("playerTime")
-        self.repeat_combo = CleanComboBox(arrow_width=24)
-        self.repeat_combo.setObjectName("playerOption")
+        self.repeat_combo = PlayerOptionComboBox()
         self.repeat_combo.addItems(SEGMENT_REPEAT_COUNTS.keys())
         self.repeat_combo.setCurrentText("1 遍")
-        self.repeat_combo.setFixedWidth(86)
+        self.repeat_combo.setFixedSize(58, 26)
         self.repeat_combo.setAccessibleName("每段播放次数")
+        self.repeat_combo.setToolTip("每段播放次数")
         self.repeat_combo.currentTextChanged.connect(self._on_repeat_count_changed)
-        playback_settings_row.addWidget(speed_label)
-        playback_settings_row.addWidget(self.speed_combo)
-        playback_settings_row.addSpacing(8)
-        playback_settings_row.addWidget(repeat_label)
-        playback_settings_row.addWidget(self.repeat_combo)
-        player_layout.addLayout(playback_settings_row)
-        player_layout.addLayout(playback_row)
-        content_layout.addWidget(player_panel)
+
+        transport = QHBoxLayout()
+        transport.setSpacing(2)
+        transport.addWidget(self.previous_sentence_button)
+        transport.addWidget(self.play_button)
+        transport.addWidget(self.next_sentence_button)
+        timeline = QHBoxLayout()
+        timeline.setSpacing(7)
+        timeline.addWidget(self.current_time_label)
+        timeline.addWidget(self.player_slider, 1)
+        timeline.addWidget(self.duration_label)
+        options = QHBoxLayout()
+        options.setSpacing(4)
+        options.addWidget(self.speed_combo)
+        options.addWidget(self.repeat_combo)
+        options.addWidget(self.playback_settings_button)
+        content_layout.addWidget(PlayerPanel(
+            playback_context, timeline, transport, options, self.library_splitter.handle(1),
+        ))
         self.play_pause_shortcut = QShortcut(
             QKeySequence(Qt.Key.Key_Space), self.reader_page
         )
@@ -2583,6 +2899,7 @@ class MainWindow(QMainWindow):
         self.play_pause_shortcut.activated.connect(self._toggle_playback)
         self.page_stack.addWidget(self.reader_page)
         self.page_stack.setCurrentWidget(self.reader_page)
+        self.page_stack.currentChanged.connect(self._update_reader_playback_context)
 
         self._set_stage_state("ready")
 
@@ -2660,10 +2977,15 @@ class MainWindow(QMainWindow):
             QFrame#taskSummary {
                 background: #f7f9fb; border: 1px solid #e8edf1; border-radius: 10px;
             }
-            QFrame#playerPanel {
-                background: #f7f9fb; border: 1px solid #e3e9ee; border-radius: 12px;
+            QFrame#playerPanel, QFrame#playerPanelEdge {
+                background: #f7f8fa; border: none; border-top: 1px solid #e1e5ea;
             }
-            QListWidget#transcriptList, QListWidget#transcriptMarksList {
+            QFrame#readerContent { background: #fff; border: none; }
+            QLabel#readerTitle { color: #202325; font-size: 24px; font-weight: 600; }
+            QListWidget#transcriptList {
+                color: #25272a; background: transparent; border: none; outline: none;
+            }
+            QListWidget#transcriptMarksList {
                 color: #25272a; background: rgba(255,255,255,0.82);
                 border: 1px solid #e3e9ee; border-radius: 12px;
                 padding: 6px; outline: none;
@@ -2700,16 +3022,32 @@ class MainWindow(QMainWindow):
             QListWidget#historyList QScrollBar::sub-line:vertical { height: 0; }
             QListWidget#historyList QScrollBar::add-page:vertical,
             QListWidget#historyList QScrollBar::sub-page:vertical { background: transparent; }
-            QLabel#playerTime { color: #666a70; font-size: 12px; }
+            QLabel#playerTime { color: #55616e; font-size: 11px; }
             QLabel#repeatStatus {
-                color: #176fbd; background: #e8f3fc; border-radius: 8px;
-                padding: 4px 9px; font-size: 12px;
+                color: #42586e; background: #e9eef4; border-radius: 5px;
+                font-size: 11px; padding: 3px 7px;
             }
+            QPushButton#readerAction, QPushButton#readerPlayButton {
+                color: #515960; background: transparent; border: 1px solid transparent;
+                border-radius: 6px; padding: 4px 8px;
+            }
+            QPushButton#readerAction:hover, QPushButton#readerAction:checked,
+            QPushButton#readerPlayButton:hover { background: #edf0f2; color: #232a31; }
+            QPushButton#readerAction:focus, QPushButton#readerPlayButton:focus { border-color: #9cabb8; }
+            QPushButton#readerAction:disabled { color: #8c9095; }
+            QPushButton#sentenceButton, QToolButton#playerSettings {
+                background: transparent; border: 1px solid transparent; border-radius: 7px;
+            }
+            QPushButton#sentenceButton:hover:enabled, QToolButton#playerSettings:hover,
+            QToolButton#playerSettings:pressed { background: #e8edf2; }
+            QPushButton#sentenceButton:focus, QToolButton#playerSettings:focus { border-color: #9cabb8; }
+            QToolButton#playerSettings::menu-indicator { image: none; width: 0; }
             QPushButton#playButton {
-                color: white; background: #2787e3; border: none;
-                border-radius: 17px; font-size: 14px;
+                background: #27333f; border: 1px solid transparent; border-radius: 15px;
             }
-            QPushButton#playButton:hover { background: #1779d2; }
+            QPushButton#playButton:hover { background: #3d4c5c; }
+            QPushButton#playButton:focus { border-color: #778da3; }
+            QPushButton#playButton:disabled { background: #b7bec4; }
             QSlider::groove:horizontal {
                 background: #dce4ea; height: 5px; border-radius: 2px;
             }
@@ -2720,6 +3058,17 @@ class MainWindow(QMainWindow):
                 background: #2787e3; width: 14px; margin: -5px 0;
                 border-radius: 7px;
             }
+            QSlider#playerProgress::groove:horizontal {
+                background: #dce2e8; height: 4px; border-radius: 2px;
+            }
+            QSlider#playerProgress::sub-page:horizontal {
+                background: #597795; height: 4px; border-radius: 2px;
+            }
+            QSlider#playerProgress::handle:horizontal {
+                background: #597795; width: 10px; margin: -3px 0; border-radius: 5px;
+            }
+            QSlider#playerProgress::handle:horizontal:hover,
+            QSlider#playerProgress::handle:horizontal:focus { background: #354e68; }
             QGroupBox {
                 color: #3a3a3c; background: rgba(255,255,255,0.78);
                 border: 1px solid #e6ebef; border-radius: 13px;
@@ -2735,9 +3084,24 @@ class MainWindow(QMainWindow):
                 subcontrol-origin: padding; subcontrol-position: top right;
                 width: 34px; border: none;
             }
-            QComboBox#playerOption { padding-right: 8px; }
+            QComboBox#playerOption {
+                color: #3c4b5a; background: #edf0f4; border: 1px solid transparent;
+                border-radius: 6px; padding: 0 2px 0 8px; font-size: 11px;
+                combobox-popup: 0;
+            }
+            QComboBox#playerOption:hover, QComboBox#playerOption:on { background: #e3e9ef; }
+            QComboBox#playerOption:focus { border-color: #9cabb8; }
             QComboBox#playerOption::drop-down {
-                subcontrol-origin: border; width: 22px;
+                subcontrol-origin: border; subcontrol-position: center right; width: 20px;
+            }
+            QComboBox#playerOption::down-arrow { image: none; width: 0; height: 0; }
+            QComboBox#playerOption QListView {
+                color: #3c4b5a; background: #ffffff; border: 1px solid #dce2e8; padding: 2px;
+                outline: none; font-size: 11px;
+            }
+            QComboBox#playerOption QListView::item { min-height: 23px; padding: 0 4px 0 1px; }
+            QComboBox#playerOption QListView::item:selected {
+                color: #263d54; background: #e3eaf3; border-radius: 4px;
             }
             QLabel#comboArrow {
                 color: #34363a; background: transparent;
@@ -2781,12 +3145,12 @@ class MainWindow(QMainWindow):
                 color: #2787e3; background: transparent; border: none; padding: 5px 8px;
             }
             QPushButton#linkButton:hover { color: #176fbd; }
-            QPushButton#startButton, QPushButton#readerPlayButton {
+            QPushButton#startButton {
                 color: white; background: #2787e3; border: none;
                 border-radius: 9px; padding: 8px 17px; font-weight: 600;
             }
-            QPushButton#startButton:hover, QPushButton#readerPlayButton:hover { background: #1779d2; }
-            QPushButton#startButton:disabled, QPushButton#readerPlayButton:disabled {
+            QPushButton#startButton:hover { background: #1779d2; }
+            QPushButton#startButton:disabled {
                 background: #b5cde2; color: #f5f8fa;
             }
             QDialogButtonBox QPushButton,
@@ -2893,14 +3257,23 @@ class MainWindow(QMainWindow):
         self._workspace_stack.setCurrentWidget(self.library_splitter)
         self._workspace_buttons.button(self._workspace_stack.currentIndex()).setChecked(True)
 
+    def _set_workspace_margins(self, *, listening: bool) -> None:
+        left, top = (0, 0) if self._integrated_mac_title_bar else (16, 14)
+        right, bottom = (0, 0) if listening else (16, 14)
+        self.centralWidget().layout().setContentsMargins(left, top, right, bottom)
+
     def _workspace_changed(self, index: int) -> None:
         self._workspace_buttons.button(index).setChecked(True)
         page = self._workspace_stack.currentWidget()
         listening = page is self.library_splitter
+        self._set_workspace_margins(listening=listening)
         if listening:
             self._refresh_library()
         self.library_toggle.setVisible(listening)
-        self.header_title.setVisible(listening)
+        if hasattr(self, "reader_play_button"):
+            self._update_reader_playback_context()
+        else:
+            self.header_title.setVisible(listening)
         self.task_button.setVisible(listening)
         if page is self.vocabulary_workspace:
             self.vocabulary_workspace.ensure_loaded()
@@ -3361,20 +3734,21 @@ class MainWindow(QMainWindow):
         self.set_source(url, bbc_episode=episode)
 
     def _set_bbc_reader_resources(self, metadata: dict[str, object], default_title: str) -> None:
-        self.reader_description.setText("点击任意段落，即可从对应位置播放原声。")
         episode = metadata.get("bbc_episode")
         episode = episode if isinstance(episode, dict) else {}
         title = episode.get("title")
         self.reader_title.setText(title if isinstance(title, str) and title.strip() else default_title)
-        for key, button in self.bbc_resource_buttons.items():
+        for key, action in self.bbc_resource_actions.items():
             url = episode.get(key)
             available = isinstance(url, str) and is_bbc_url(url)
-            button.setProperty("bbcUrl", url if available else "")
-            button.setVisible(available)
+            action.setData(QUrl(url) if available else None)
+            action.setVisible(available)
+        self.reader_resource_separator.setVisible(any(action.isVisible() for action in self.bbc_resource_actions.values()))
 
     @Slot()
     def show_history(self) -> None:
         self.page_stack.setCurrentWidget(self.reader_page)
+        self._update_reader_playback_context()
 
     def _history_record(self, record_id: str) -> TranscriptionRecord | None:
         return self._history_catalog.get(record_id) or self.history_store.get(record_id)
@@ -3419,9 +3793,44 @@ class MainWindow(QMainWindow):
             self._play_preview()
 
     @Slot(str)
-    def _prepare_retranscription(self, record_id: str) -> None:
-        if self.thread is not None or (record := self._history_record(record_id)) is None:
+    def _request_retranscription(self, record_id: str) -> None:
+        if self._close_after_cancel:
             return
+        if record_id in self._retranscription_queue:
+            self.statusBar().showMessage("这条记录已在重新转写队列中。", 5000)
+            return
+        if self.thread is None:
+            self._prepare_retranscription(record_id)
+            return
+        if self._retranscription and self._retranscription.record_id == record_id:
+            self.statusBar().showMessage("这条记录正在重新转写。", 5000)
+            return
+        record = self._history_record(record_id)
+        if record is None:
+            return
+        answer = QMessageBox.question(
+            self, "加入重新转写队列？",
+            f"「{record.title}」轮到后会自动开始转写。"
+            "转写成功后将覆盖旧稿，并重置这条记录的标记、译文和播放进度。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if answer == QMessageBox.StandardButton.Yes and not self._close_after_cancel:
+            self._retranscription_queue.append(record_id)
+            self.statusBar().showMessage(f"已将「{record.title}」加入重新转写队列。", 5000)
+            self._update_task_button()
+            self._start_next_retranscription()
+
+    def _start_next_retranscription(self) -> None:
+        while self.thread is None and self._retranscription_queue:
+            record_id = self._retranscription_queue.popleft()
+            if self._prepare_retranscription(record_id, queued=True):
+                self.start_transcription(queued_retranscription=True)
+        self._update_task_button()
+
+    def _prepare_retranscription(self, record_id: str, *, queued: bool = False) -> bool:
+        if self.thread is not None or (record := self._history_record(record_id)) is None:
+            return False
         previous = relocated_cloud_record_file(Path(record.result_path)).resolve()
         result = previous.with_name(self._result_title(previous) + ".json")
         try:
@@ -3448,17 +3857,25 @@ class MainWindow(QMainWindow):
                         _, cloud_source = self._parse_transcript_payload(cloud_payload)
                         media = self._resolve_record_media(cloud_source, cloud_result, None)
             if media is None:
+                if queued:
+                    raise ValueError("找不到源音视频")
                 selected, _ = QFileDialog.getOpenFileName(
                     self, "选择这条记录的源音视频", str(result.parent), MEDIA_FILTER,
                 )
                 if not selected:
-                    return
+                    return False
                 media = Path(selected).resolve()
         except (OSError, ValueError, StopIteration) as exc:
-            QMessageBox.warning(self, "无法准备重新转写", str(exc) or "找不到对应的 iCloud 转写稿。")
-            return
+            message = str(exc) or "找不到对应的 iCloud 转写稿。"
+            if queued:
+                skipped = f"已跳过「{record.title}」的重新转写：{message}"
+                self.log_edit.appendPlainText(skipped)
+                self.statusBar().showMessage(skipped, 10000)
+            else:
+                QMessageBox.warning(self, "无法准备重新转写", message)
+            return False
 
-        self.set_source(str(media))
+        self.set_source(str(media), navigate=not queued)
         self._retranscription = Retranscription(record_id, result, previous, metadata, cloud_result)
         self.keep_audio_only_check.hide()
         self.workspace_source_name.setText(record.title)
@@ -3472,6 +3889,7 @@ class MainWindow(QMainWindow):
         self._update_output_summary(result.parent)
         self.dialogue_check.setChecked(True)
         self.start_button.setText("重新转写")
+        return True
 
     def _reset_retranscription(self) -> None:
         if self._retranscription is None:
@@ -3536,6 +3954,9 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def _remove_history_record(self, record_id: str) -> None:
+        if record_id in self._retranscription_queue:
+            self.statusBar().showMessage("这条记录正在排队等待重新转写。", 5000)
+            return
         if self.thread and self._retranscription and record_id == self._retranscription.record_id:
             self.statusBar().showMessage("请等待这条记录重新转写完成。", 5000)
             return
@@ -3752,9 +4173,18 @@ class MainWindow(QMainWindow):
             if not text or start < 0 or end < start:
                 raise ValueError(f"第 {index} 个文本段内容或时间范围无效。")
             speaker = str(raw_item.get("speaker", "")).strip()
+            prefix = f"{speaker}：" if speaker else ""
+            original_text = text
             if speaker:
-                text = f"{speaker}：{text}"
+                text = prefix + text
             item = {"start": start, "end": end, "text": text}
+            words = raw_item.get("words")
+            if isinstance(words, list):
+                prefix_length = utf16_length(prefix)
+                item["words"] = [
+                    dict(word, offset=word["offset"] + prefix_length)
+                    for word in valid_word_timings(words, original_text, end)
+                ]
             translation = raw_item.get("translation", "")
             if isinstance(translation, str) and translation.strip():
                 item["translation"] = translation.strip()
@@ -3953,7 +4383,9 @@ class MainWindow(QMainWindow):
             self._set_stage_state("writing")
 
     @Slot()
-    def start_transcription(self, *, continuing_batch: bool = False) -> None:
+    def start_transcription(
+        self, *, continuing_batch: bool = False, queued_retranscription: bool = False,
+    ) -> None:
         if self.thread is not None:
             return
         source = self.source_edit.text().strip()
@@ -3992,6 +4424,8 @@ class MainWindow(QMainWindow):
         self._update_execution_summary()
         if continuing_batch:
             self.log_edit.appendPlainText(f"\n第 {self._bbc_batch.current_number} 期 · {self.execution_source_name.text()}")
+        elif queued_retranscription:
+            self.log_edit.appendPlainText(f"\n重新转写 · {self.execution_source_name.text()}")
         else:
             self.log_edit.clear()
         if is_url(source):
@@ -4016,7 +4450,7 @@ class MainWindow(QMainWindow):
         self._set_stage_state("preparing")
         self.task_button.setEnabled(True)
         self.new_transcription_button.setEnabled(False)
-        if not continuing_batch:
+        if not continuing_batch and not queued_retranscription:
             self.show_history()
 
         speakers = None
@@ -4070,7 +4504,7 @@ class MainWindow(QMainWindow):
         if self._bbc_batch:
             self._bbc_batch.stopping = True
         self.cancel_button.setText("正在停止…")
-        self.task_button.setText("正在停止…")
+        self._update_task_button()
         self.status_label.setText("正在停止，请稍候…")
         self.worker.request_cancel()
         if self._bbc_batch:
@@ -4087,11 +4521,13 @@ class MainWindow(QMainWindow):
             summary += f"\n后台正在准备 {episodes}的音频"
         self.execution_description.setText(summary)
         if not batch.stopping:
-            self.task_button.setText(f"导入中 · {batch.completed}/{batch.total}")
+            self._update_task_button()
 
     def _update_task_button(self) -> None:
         if self.thread is not None:
-            if batch := self._bbc_batch:
+            if not self.cancel_button.isEnabled() and self.cancel_button.text() == "正在停止…":
+                label = "正在停止…"
+            elif batch := self._bbc_batch:
                 label = f"导入中 · {batch.completed}/{batch.total}"
             else:
                 label = "转写进行中"
@@ -4099,6 +4535,8 @@ class MainWindow(QMainWindow):
             label = {"complete": "任务已完成", "failed": "任务失败", "cancelled": "任务已停止"}.get(
                 self._task_outcome, "转写任务"
             )
+        if self._retranscription_queue:
+            label += f" · 排队 {len(self._retranscription_queue)}"
         self.task_button.setText(label)
 
     def _clear_bbc_batch(self) -> None:
@@ -4126,6 +4564,12 @@ class MainWindow(QMainWindow):
         return SEGMENT_REPEAT_COUNTS[self.repeat_combo.currentText()]
 
     def _update_repeat_status(self) -> None:
+        if (queue := self._mark_playback) is not None:
+            self.repeat_status_label.setText(
+                f"标记 {queue.index + 1}/{len(queue.entries)} · 第 {queue.iteration}/{queue.count} 遍"
+            )
+            self.repeat_status_label.show()
+            return
         target = self._repeat_target()
         if target == 1:
             text = "正常播放"
@@ -4136,8 +4580,9 @@ class MainWindow(QMainWindow):
         self.repeat_status_label.setText(text)
         self.repeat_status_label.setVisible(target != 1)
 
-    def _reset_repeat_progress(self, row: int = -1) -> None:
+    def _reset_repeat_progress(self, row: int = -1, start: int | None = None) -> None:
         self._repeat_segment_row = row
+        self._repeat_start = start
         self._repeat_iteration = 1
         self._repeat_seek_in_progress = False
         self._update_repeat_status()
@@ -4172,7 +4617,9 @@ class MainWindow(QMainWindow):
         self._repeat_iteration += 1
         self._repeat_seek_in_progress = True
         self._update_repeat_status()
-        self.media_player.setPosition(self._transcript_starts[row])
+        self.media_player.setPosition(
+            self._transcript_starts[row] if self._repeat_start is None else self._repeat_start
+        )
         self.media_player.play()
         return True
 
@@ -4187,6 +4634,7 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _on_seek_started(self) -> None:
+        self._stop_mark_playback()
         self._user_seeking = True
 
     @Slot()
@@ -4200,6 +4648,7 @@ class MainWindow(QMainWindow):
         metadata: dict[str, object], *, title: str | None = None,
     ) -> None:
         self._reader_output_dir = result.parent
+        self.reader_output_action.setEnabled(True)
         self._set_bbc_reader_resources(metadata, self._result_title(result))
         if title is not None:
             self.reader_title.setText(title)
@@ -4213,6 +4662,8 @@ class MainWindow(QMainWindow):
         record_key: str | None = None, source_language: str | None = None, cloud_record: Path | None = None,
         revision: object = None,
     ) -> None:
+        self._stop_mark_playback(pause=True)
+        self._displayed_transcript_marks = None
         self.transcript_list.cancel_selection()
         self._preview_media = media_path
         self._preview_items = transcript_items
@@ -4237,6 +4688,7 @@ class MainWindow(QMainWindow):
             start = float(item_data["start"])
             item = QListWidgetItem(self._transcript_row_text(item_data))
             item.setData(Qt.ItemDataRole.UserRole, round(start * 1000))
+            item.setData(SubtitleDelegate.source_length_role, utf16_length(str(item_data["text"]).strip()))
             self.transcript_list.addItem(item)
         key = self._marks_setting()
         saved = self.settings.value(self._mark_state_key())
@@ -4262,9 +4714,7 @@ class MainWindow(QMainWindow):
         self._show_mark_state()
         self._sync_marks()
 
-        self.reader_description.setText(
-            f"共 {len(transcript_items)} 个段落 · 单击字幕播放／暂停 · 拖选文字可标记或查词"
-        )
+        self._set_reader_status()
         self.reader_stack.setCurrentWidget(self.reader_content)
         self._update_translation_controls()
         if self._playing_key is None:
@@ -4284,6 +4734,10 @@ class MainWindow(QMainWindow):
         original = f'{format_clock(start)}    {str(item["text"]).strip()}'
         translation = str(item.get("translation", "")).strip()
         return f"{original}\n{translation}" if translation else original
+
+    def _set_reader_status(self, message: str = "") -> None:
+        self.reader_description.setText(message)
+        self.reader_description.setVisible(bool(message))
 
     def _marks_setting(self) -> str:
         return f"transcriptMarks/{sha256(self._preview_key.encode()).hexdigest()}"
@@ -4390,6 +4844,11 @@ class MainWindow(QMainWindow):
 
     def _refresh_transcript_marks(self) -> None:
         self._transcript_marks.sort(key=lambda mark: (mark[0]["time"], mark[0]["type"], mark[0]["start"]))
+        if self._transcript_marks == self._displayed_transcript_marks:
+            return
+        self._stop_mark_playback(pause=True)
+        self.mark_playback_notice.hide()
+        self._displayed_transcript_marks = self._transcript_marks.copy()
         self.marks_list.clear()
         for mark in self._transcript_marks:
             excerpt = " ".join(part["text"] for part in mark)
@@ -4397,9 +4856,95 @@ class MainWindow(QMainWindow):
             item = QListWidgetItem(f"{time}\n{excerpt}")
             self.marks_list.addItem(item)
         self.marks_button.setText(f"标记 ({len(self._transcript_marks)})")
+        self.play_marks_button.setEnabled(bool(self._transcript_marks))
         self.marks_empty.setVisible(not self._transcript_marks)
         self.marks_list.setVisible(bool(self._transcript_marks))
         self._highlight_transcript_marks()
+
+    def _toggle_mark_playback(self) -> None:
+        if self._mark_playback is not None:
+            self._stop_mark_playback(pause=True)
+            return
+        segments_by_time = {}
+        for segment in self._preview_items:
+            segments_by_time.setdefault(round(float(segment["start"]) * 1000), []).append(segment)
+        entries = []
+        for mark in self._transcript_marks:
+            spans = []
+            for part in mark:
+                matches = [
+                    bounds for segment in segments_by_time.get(part["time"], ())
+                    if (bounds := marked_audio_range(part, segment)) is not None
+                ]
+                if len(matches) != 1:
+                    break
+                spans.append(matches[0])
+            else:
+                merged = []
+                for start, end in sorted(spans):
+                    if merged and start - MARK_LEAD_IN_MS <= merged[-1][1] + MARK_TAIL_MS:
+                        merged[-1] = merged[-1][0], max(end, merged[-1][1])
+                    else:
+                        merged.append((start, end))
+                entries.append((mark, merged))
+        skipped = len(self._transcript_marks) - len(entries)
+        self.mark_playback_notice.setText(f"{skipped} 条标记缺少精确的播放范围，已跳过。")
+        self.mark_playback_notice.setVisible(skipped > 0)
+        if not entries:
+            return
+        entries.sort(key=lambda entry: entry[1][0][0])
+        self._load_preview_audio(restore_position=False)
+        self._mark_playback = MarkPlayback(entries, self.mark_repeat_count.value())
+        self.play_marks_button.setText("停止标记播放")
+        self.mark_repeat_count.setEnabled(False)
+        self._play_mark_span()
+
+    def _play_mark_span(self) -> None:
+        queue = self._mark_playback
+        if queue is None:
+            return
+        mark, _ = queue.entries[queue.index]
+        self.marks_list.setCurrentRow(self._transcript_marks.index(mark))
+        start, _ = queue.bounds
+        self._play_loaded_transcript_position(
+            max(0, start - MARK_LEAD_IN_MS), self._segment_row_at_position(start),
+            follow=True, mark_playback=True,
+        )
+
+    def _stop_mark_playback(self, *, pause: bool = False) -> None:
+        if self._mark_playback is None:
+            return
+        self._mark_playback = None
+        self._mark_boundary_timer.stop()
+        self._pending_seek_position = None
+        self._play_after_pending_seek = False
+        self.play_marks_button.setText("播放所有标记")
+        self.mark_repeat_count.setEnabled(True)
+        self.marks_list.setCurrentRow(-1)
+        self._update_repeat_status()
+        if pause:
+            self.media_player.pause()
+
+    @Slot()
+    def _check_mark_boundary(self) -> None:
+        queue = self._mark_playback
+        if queue is None or self._pending_seek_position is not None:
+            return
+        _, end = queue.bounds
+        end += MARK_TAIL_MS
+        duration = self._player_duration
+        if duration:
+            end = min(end, duration)
+        if (self.media_player.mediaStatus() != QMediaPlayer.MediaStatus.EndOfMedia
+                and (self.media_player.playbackState() != QMediaPlayer.PlaybackState.PlayingState
+                     or self.media_player.position() < end)):
+            return
+        self.media_player.pause()
+        if queue.advance():
+            self._play_mark_span()
+        else:
+            self._stop_mark_playback()
+            self.media_player.setPosition(end)
 
     def _highlight_transcript_marks(self) -> None:
         view = self.transcript_list
@@ -4425,10 +4970,21 @@ class MainWindow(QMainWindow):
         view.viewport().update()
 
     def _on_mark_clicked(self, item: QListWidgetItem) -> None:
-        time = self._transcript_marks[self.marks_list.row(item)][0]["time"]
+        part = self._transcript_marks[self.marks_list.row(item)][0]
+        time = part["time"]
         self._load_preview_audio(restore_position=False)
         row = self._segment_row_at_position(time)
-        self._play_transcript_position(time, row)
+        word_start = None
+        if row >= 0 and self.play_from_word_action.isChecked() and part["type"] == "original":
+            segment = self._preview_items[row]
+            start = part["start"]
+            end = start + utf16_length(part["text"])
+            if subtitle_excerpt(str(segment["text"]).strip(), start, end) == part["text"]:
+                word_start = word_playback_start(segment, start, end)
+        if word_start is None:
+            self._play_transcript_position(time, row)
+        else:
+            self._play_transcript_position(word_start, row, repeat_from_position=True)
         if row >= 0:
             self.transcript_list.scrollToItem(
                 self.transcript_list.item(row), QListWidget.ScrollHint.PositionAtCenter
@@ -4654,6 +5210,30 @@ class MainWindow(QMainWindow):
         self.playing_title.setText(title)
         self.header_title.setText(title)
 
+    def _update_reader_playback_context(self) -> None:
+        showing_transcript = (
+            self.page_stack.currentWidget() is self.reader_page
+            and self.reader_stack.currentWidget() is self.reader_content
+        )
+        self.header_title.setVisible(
+            self._workspace_stack.currentWidget() is self.library_splitter and not showing_transcript
+        )
+        different_record = showing_transcript and self._preview_key != self._playing_key
+        self.playing_title.setVisible(different_record)
+        self.reader_play_button.setVisible(different_record)
+
+    def _make_sentence_button(self, label: str, step: int) -> PointerButton:
+        button = PointerButton()
+        button.setObjectName("sentenceButton")
+        button.setFixedSize(26, 26)
+        button.setIcon(transport_icon("previous" if step < 0 else "next"))
+        button.setIconSize(QSize(16, 16))
+        button.setAccessibleName(label)
+        button.setToolTip(label)
+        button.setEnabled(False)
+        button.clicked.connect(lambda: self._step_sentence(step))
+        return button
+
     @staticmethod
     def _playback_position_setting(record_key: str, revision: str | None = None) -> str:
         identity = f"{record_key}\0{revision}" if revision else record_key
@@ -4675,6 +5255,7 @@ class MainWindow(QMainWindow):
         if self._preview_media is None or self._playing_key == self._preview_key:
             return
         self._save_playback_position()
+        self._stop_mark_playback()
         self.media_player.stop()
         self._playing_revision = self._preview_revision
         self._set_playing_title(self.reader_title.fullText())
@@ -4696,6 +5277,10 @@ class MainWindow(QMainWindow):
         else:
             self.media_player.setSource(source)
         self._playing_key = self._preview_key
+        self.play_button.setEnabled(True)
+        self._update_reader_playback_context()
+        self.previous_sentence_button.setEnabled(bool(self._transcript_starts))
+        self.next_sentence_button.setEnabled(bool(self._transcript_starts))
         if not restore_position:
             return
         position = self.settings.value(
@@ -4720,17 +5305,66 @@ class MainWindow(QMainWindow):
     def _on_transcript_item_clicked(self, item: QListWidgetItem) -> None:
         row = self.transcript_list.row(item)
         self._pause_transcript_follow()
-        if self._playing_key == self._preview_key and row == self._active_transcript_row:
+        if (
+            self._mark_playback is None
+            and not self._preview_items[row].get("words")
+            and self._playing_key == self._preview_key
+            and row == self._active_transcript_row
+        ):
             self._toggle_playback()
             return
         self._play_transcript_position(int(item.data(Qt.ItemDataRole.UserRole) or 0), row)
 
-    def _play_transcript_position(self, position: int, row: int) -> None:
+    @Slot(QListWidgetItem, int)
+    def _on_transcript_text_clicked(self, item: QListWidgetItem, offset: int) -> None:
+        if not self.play_from_word_action.isChecked():
+            self._on_transcript_item_clicked(item)
+            return
+        row = self.transcript_list.row(item)
+        position = word_playback_start(self._preview_items[row], offset, offset + 1)
+        if position is None:
+            self._on_transcript_item_clicked(item)
+            return
+        self._pause_transcript_follow()
+        self._play_transcript_position(position, row, repeat_from_position=True)
+
+    def _play_transcript_position(self, position: int, row: int, *, repeat_from_position: bool = False) -> None:
         self._load_preview_audio(restore_position=False)
-        self._reset_repeat_progress(row)
+        self._play_loaded_transcript_position(position, row, repeat_from_position=repeat_from_position)
+
+    def _step_sentence(self, step: int) -> None:
+        if self._playing_key is None or not self._transcript_starts:
+            return
+        position = self._pending_seek_position
+        if position is None:
+            position = self.media_player.position()
+        if step > 0:
+            row = bisect_right(self._transcript_starts, position)
+        else:
+            row = bisect_right(self._transcript_starts, position) - 1
+            if self._segment_row_at_position(position) >= 0:
+                row -= 1
+        if not 0 <= row < len(self._transcript_starts):
+            return
+        start = self._transcript_starts[row]
+        if self._player_duration and start >= self._player_duration:
+            return
+        if self._playing_key == self._preview_key:
+            self.transcript_list.cancel_selection()
+            self._resume_transcript_follow()
+        self._play_loaded_transcript_position(start, row, follow=True)
+
+    def _play_loaded_transcript_position(
+        self, position: int, row: int, *, repeat_from_position: bool = False, follow: bool = False,
+        mark_playback: bool = False,
+    ) -> None:
+        if not mark_playback:
+            self._stop_mark_playback()
+        self._reset_repeat_progress(row, position if repeat_from_position else None)
         self._pending_seek_position = position
         self._play_after_pending_seek = True
-        self._highlight_transcript_row(row, follow=False)
+        if self._playing_key == self._preview_key:
+            self._highlight_transcript_row(row, follow=follow)
         self._apply_pending_seek()
 
     @Slot()
@@ -4762,6 +5396,8 @@ class MainWindow(QMainWindow):
         self.current_time_label.setText(self._format_player_time(position))
         if self._pending_seek_position is not None:
             return
+        if self._mark_playback is not None:
+            return
         if self._handle_segment_repeat(position):
             return
         row = self._segment_row_at_position(position)
@@ -4790,8 +5426,12 @@ class MainWindow(QMainWindow):
         self, state: QMediaPlayer.PlaybackState
     ) -> None:
         playing = state == QMediaPlayer.PlaybackState.PlayingState
-        self.play_button.setText("❚❚" if playing else "▶")
+        self.play_button.setIcon(transport_icon("pause" if playing else "play"))
         self.play_button.setAccessibleName("暂停" if playing else "播放")
+        if playing and self._mark_playback is not None:
+            self._mark_boundary_timer.start()
+        else:
+            self._mark_boundary_timer.stop()
         self._schedule_transcript_follow()
 
     @Slot()
@@ -4806,6 +5446,15 @@ class MainWindow(QMainWindow):
         ):
             return
         position = self._pending_seek_position
+        if self._mark_playback is not None:
+            if not self.media_player.isSeekable():
+                return
+            duration = self.media_player.duration()
+            if duration and self._mark_playback.bounds[0] >= duration:
+                self._stop_mark_playback(pause=True)
+                self.mark_playback_notice.setText("标记时间超出源文件范围。")
+                self.mark_playback_notice.show()
+                return
         self._pending_seek_position = None
         duration = self.media_player.duration()
         if self.media_player.isSeekable():
@@ -4813,18 +5462,21 @@ class MainWindow(QMainWindow):
         if self._play_after_pending_seek:
             self._play_after_pending_seek = False
             self.media_player.play()
+            if self._mark_playback is not None:
+                self._mark_boundary_timer.start()
 
     def _on_player_error(
         self, error: QMediaPlayer.Error, message: str
     ) -> None:
         if error == QMediaPlayer.Error.NoError:
             return
+        self._stop_mark_playback()
         self._pending_seek_position = None
         self._play_after_pending_seek = False
         error_text = f"无法播放源文件：{message or '未知错误'}"
         self.statusBar().showMessage(error_text, 8000)
         if self._playing_key == self._preview_key:
-            self.reader_description.setText(error_text)
+            self._set_reader_status(error_text)
 
     @Slot(list, str, str, list)
     def _on_completed(
@@ -4909,6 +5561,7 @@ class MainWindow(QMainWindow):
         if task.cloud_result:
             keys.add(str(task.cloud_result))
         if self._playing_key in keys:
+            self._stop_mark_playback()
             self._playing_key = None
             self.media_player.stop()
         previous_revision = task.metadata.get("transcript_revision")
@@ -4935,13 +5588,13 @@ class MainWindow(QMainWindow):
             self._sync_bbc_record(result_path, media_path)
         except OSError as exc:
             if viewing_result:
-                self.reader_description.setText(f"可在 Mac 听读。iCloud 副本保存失败：{exc}")
+                self._set_reader_status(f"可在 Mac 听读。iCloud 副本保存失败：{exc}")
             self.log_edit.appendPlainText(f"iCloud 副本保存失败：{exc}")
             if self._bbc_batch:
                 self._bbc_batch.failures.append(f"{self.execution_source_name.text()}：iCloud 副本保存失败（{exc}）")
         else:
             if viewing_result:
-                self.reader_description.setText("已保存到 iCloud Drive。可在 iPhone 的转写记录中刷新查看。")
+                self._set_reader_status("已保存到 iCloud Drive。可在 iPhone 的转写记录中刷新查看。")
 
     @staticmethod
     def _sync_bbc_record(result_path: Path, media_path: Path) -> None:
@@ -5050,10 +5703,14 @@ class MainWindow(QMainWindow):
         self.worker = None
         if self._close_after_cancel:
             self._close_after_cancel = False
+            self._retranscription_queue.clear()
             self._clear_bbc_batch()
             self.close()
         elif self._bbc_batch:
             self._finish_bbc_batch_episode(self._task_outcome)
+        elif self._retranscription_queue:
+            self.new_transcription_button.setEnabled(True)
+            self._start_next_retranscription()
         else:
             self.new_transcription_button.setEnabled(True)
             self._update_task_button()
@@ -5082,6 +5739,8 @@ class MainWindow(QMainWindow):
         self._update_task_button()
         if not stopped:
             self.task_button.setText(f"导入结束 · {batch.completed}/{batch.total}")
+        if self._retranscription_queue:
+            self._start_next_retranscription()
 
     @Slot()
     def open_output_dir(self) -> None:
@@ -5153,7 +5812,10 @@ class MainWindow(QMainWindow):
             prompt = QMessageBox(self)
             operation = "重启" if self.restart_requested else "退出"
             prompt.setWindowTitle(f"停止转写并{operation}？")
-            prompt.setText("当前转写仍在进行。停止后，本次尚未生成的结果不会保存。")
+            message = "当前转写仍在进行。停止后，本次尚未生成的结果不会保存。"
+            if self._retranscription_queue:
+                message += "排队中的重新转写任务也会清空。"
+            prompt.setText(message)
             stop_button = prompt.addButton(
                 f"停止并{operation}", QMessageBox.ButtonRole.DestructiveRole
             )
@@ -5169,6 +5831,7 @@ class MainWindow(QMainWindow):
                 self.restart_requested = False
             event.ignore()
             return
+        self._retranscription_queue.clear()
         self._clear_bbc_batch()
         self.cloud_translation_timer.stop()
         self._cloud_translation_repeat.clear()
