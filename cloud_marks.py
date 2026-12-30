@@ -47,8 +47,15 @@ def reconcile(state, visible):
     return merge(result)
 
 
-def synchronize(directory, device, local):
-    own = directory / (device.lower() + ".json")
+def visible_marks(state):
+    visible = []
+    for parts in state["marks"].values():
+        if parts not in visible:
+            visible.append(parts)
+    return visible
+
+
+def read_directory(directory, local, own=None):
     result = local
     previous = None
     if directory.exists():
@@ -65,6 +72,12 @@ def synchronize(directory, device, local):
             except (ValueError, OSError):
                 if path == own:
                     raise
+    return result, previous
+
+
+def synchronize(directory, device, local):
+    own = directory / (device.lower() + ".json")
+    result, previous = read_directory(directory, local, own)
     if result != previous and (result["marks"] or result["deleted"]):
         TranslationCache.write_file(own, result)
     return result
@@ -73,11 +86,13 @@ def synchronize(directory, device, local):
 class MarkSync(QObject):
     finished = Signal(str, dict)
 
-    def sync(self, key, local, record, cache_path, cache, root, grouped, parse_transcript):
+    def sync(self, key, local, record, cache_path, cache, root, grouped, parse_transcript, *, known_folder=None):
         def work():
             result = local
             try:
-                match = CloudTranslationSync.match_record(record, cache_path, cache, root, grouped, parse_transcript)
+                match = CloudTranslationSync.match_record(
+                    record, cache_path, cache, root, grouped, parse_transcript, known_folder=known_folder,
+                )
                 if match:
                     folder, fingerprint, _ = match
                     with mark_write_lock:

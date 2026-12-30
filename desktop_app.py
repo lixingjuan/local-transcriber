@@ -1603,6 +1603,7 @@ class HistoryRowDelegate(QStyledItemDelegate):
     expansion_role = Qt.ItemDataRole.UserRole + 3
     opacity_role = Qt.ItemDataRole.UserRole + 4
     depth_role = Qt.ItemDataRole.UserRole + 5
+    mark_count_role = Qt.ItemDataRole.UserRole + 6
 
     @staticmethod
     def _font(option, role: str) -> QFont:
@@ -1662,14 +1663,34 @@ class HistoryRowDelegate(QStyledItemDelegate):
                 badge, detail_font, badge_color, Qt.AlignmentFlag.AlignRight,
             )
 
-            detail = date_label if not note else f"{date_label} · {note}"
             detail_y = top + title_height + 2
-            duration_width = QFontMetrics(detail_font).horizontalAdvance(duration) + (4 if duration else 0)
+            metrics = QFontMetrics(detail_font)
+            duration_width = metrics.horizontalAdvance(duration) + (4 if duration else 0)
             available = max(0, body.width() - duration_width - (10 if duration else 0))
-            self._draw_text(painter, QRect(body.x(), detail_y, available, detail_height),
-                            detail, detail_font, "#5c6a77")
+            mark_count = index.data(self.mark_count_role)
+            if mark_count:
+                label = str(mark_count)
+                tag_width = max(detail_height, metrics.horizontalAdvance(label) + 10)
+                gap = 6
+                date_width = min(metrics.horizontalAdvance(date_label), max(0, available - tag_width - gap))
+                date_rect = QRect(body.x(), detail_y, date_width, detail_height)
+                self._draw_text(painter, date_rect, date_label, detail_font, "#5c6a77")
+                tag_x = body.x() + date_width + (gap if date_width else 0)
+                tag = QRectF(tag_x, detail_y, tag_width, detail_height)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor("#e2ece9"))
+                painter.drawRoundedRect(tag, detail_height / 2, detail_height / 2)
+                self._draw_text(painter, tag.toRect(), label, detail_font, "#28635b",
+                                Qt.AlignmentFlag.AlignHCenter)
+                note_x = tag_x + tag_width + gap
+                self._draw_text(painter, QRect(note_x, detail_y, body.x() + available - note_x, detail_height),
+                                note, detail_font, "#5c6a77")
+            else:
+                detail = date_label if not note else f"{date_label} · {note}"
+                self._draw_text(painter, QRect(body.x(), detail_y, available, detail_height),
+                                detail, detail_font, "#5c6a77")
             if duration:
-                duration_rect = QRect(body.right() - duration_width + 1, detail_y, duration_width, detail_height)
+                duration_rect = QRect(body.right() + 1 - duration_width, detail_y, duration_width, detail_height)
                 painter.setFont(detail_font)
                 painter.setPen(QColor("#5c6a77"))
                 painter.drawText(duration_rect, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, duration)
@@ -1718,6 +1739,8 @@ class HistoryLibrary(QWidget):
         self._collapsed_groups = set(collapsed_groups or ())
         self._search_collapsed_groups: set[str] = set()
         self._group_animations: list[QVariantAnimation] = []
+        self._mark_counts: dict[str, int] = {}
+        self._records: list[TranscriptionRecord] = []
         layout = QVBoxLayout(self)
         layout.setContentsMargins(*SIDEBAR_LAYOUT_MARGINS)
         layout.setSpacing(SIDEBAR_LAYOUT_SPACING)
@@ -1805,10 +1828,30 @@ class HistoryLibrary(QWidget):
         cloud_folders: dict[str, Path] | None = None,
         folders: set[tuple[str, ...]] | None = None,
     ) -> None:
+        previous_paths = {record.id: record.result_path for record in self._records}
+        self._mark_counts = {
+            record.id: self._mark_counts[record.id] for record in records
+            if record.id in self._mark_counts and previous_paths.get(record.id) == record.result_path
+        }
         self._records = records
         self._cloud_folders = cloud_folders or {}
         self._folders = folders or set()
         self._filter_records()
+
+    def set_mark_counts(self, counts: dict[str, int], *, replace: bool = False) -> None:
+        if replace:
+            self._mark_counts.clear()
+        self._mark_counts.update(counts)
+        for index in range(self.record_list.count()):
+            item = self.record_list.item(index)
+            record_id = item.data(Qt.ItemDataRole.UserRole)
+            if record_id is not None and (replace or record_id in counts):
+                self._apply_mark_count(item, self._mark_counts.get(record_id, 0))
+
+    @staticmethod
+    def _apply_mark_count(item: QListWidgetItem, count: int) -> None:
+        item.setData(HistoryRowDelegate.mark_count_role, count or None)
+        item.setData(Qt.ItemDataRole.AccessibleDescriptionRole, f"{count} 条标记" if count else None)
 
     def cloud_folder(self, record_id: str) -> Path | None:
         return self._cloud_folders.get(record_id)
@@ -2011,6 +2054,7 @@ class HistoryLibrary(QWidget):
         item = QListWidgetItem(f"{record.title}\n{'  ·  '.join(details)}")
         item.setData(Qt.ItemDataRole.UserRole, record.id)
         item.setData(HistoryRowDelegate.metadata_role, (date_label, duration, note, badge))
+        self._apply_mark_count(item, self._mark_counts.get(record.id, 0))
         item.setToolTip(f"{record.title}\n{' · '.join(details)}\n{record.result_path}")
         return item
 
@@ -2096,6 +2140,8 @@ class BbcBatch:
 
 
 class MainWindow(QMainWindow):
+    _library_marks_ready = Signal(int, dict)
+
     def __init__(
         self,
         history_store: HistoryStore | None = None,
@@ -2177,6 +2223,9 @@ class MainWindow(QMainWindow):
         self.mark_sync = cloud_marks.MarkSync(self)
         self.mark_sync.finished.connect(self._marks_received)
         self._mark_state = cloud_marks.merge()
+        self._library_marks_generation = 0
+        self._library_marks_running = False
+        self._library_marks_ready.connect(self._apply_library_mark_counts)
         QApplication.instance().applicationStateChanged.connect(self._marks_foreground)
         self.cloud_translation = CloudTranslationSync()
         self.cloud_translation.finished.connect(self._finish_cloud_translation_sync)
@@ -4043,6 +4092,70 @@ class MainWindow(QMainWindow):
                 locations[record.id] = folder
         self._history_catalog = catalog
         self.library.set_records(list(catalog.values()), cloud_folders=locations, folders=folders)
+        self._library_marks_generation += 1
+        self._load_library_mark_counts()
+
+    def _load_library_mark_counts(self) -> None:
+        if self._library_marks_running or not self._history_catalog:
+            return
+        generation = self._library_marks_generation
+        jobs = []
+        for record in self._history_catalog.values():
+            path = Path(record.result_path).resolve()
+            setting = self._marks_setting_for(str(path))
+            legacy = [] if self.settings.contains(setting + "-migrated") else self.settings.value(setting, [], type=list)
+            jobs.append((record.id, path, setting, legacy, self.library.cloud_folder(record.id)))
+        self._library_marks_running = True
+        cache = self.translation_cache
+        root, grouped = CLOUD_ROOT, CLOUD_RECORDINGS_DIR
+
+        def work() -> None:
+            results = {}
+            try:
+                for record_id, path, setting, legacy, folder in jobs:
+                    try:
+                        items, _, metadata = self._read_transcript_result(path)
+                        revision = metadata.get("transcript_revision")
+                        cache_path = cache.path_for(items, revision)
+                        key = f"{setting}-v2/{cache_path.stem}"
+                        state = cloud_marks.merge()
+                        if folder is not None and (folder / "标记").is_dir():
+                            match = CloudTranslationSync.match_record(
+                                path, cache_path, cache, root, grouped, self._parse_transcript_payload,
+                                known_folder=folder,
+                            )
+                            if match:
+                                _, fingerprint, _ = match
+                                state, _ = cloud_marks.read_directory(folder / "标记" / fingerprint, state)
+                        migrated = []
+                        if not (isinstance(revision, str) and revision):
+                            migrated = [parts for mark in legacy if (parts := self._relative_mark_parts(mark, items))]
+                        results[record_id] = (key, state, migrated)
+                    except (OSError, ValueError, TypeError, KeyError, OverflowError):
+                        continue
+            finally:
+                self._library_marks_ready.emit(generation, results)
+
+        QThreadPool.globalInstance().start(work)
+
+    @Slot(int, dict)
+    def _apply_library_mark_counts(self, generation: int, results: dict) -> None:
+        self._library_marks_running = False
+        if generation != self._library_marks_generation:
+            self._load_library_mark_counts()
+            return
+        counts = {}
+        for record_id, (key, cloud_state, legacy) in results.items():
+            saved = self.settings.value(key)
+            if saved:
+                try:
+                    cloud_state = cloud_marks.merge(json.loads(saved), cloud_state)
+                except (TypeError, ValueError):
+                    pass
+            elif legacy and not self.settings.contains(key.partition("-v2/")[0] + "-migrated"):
+                cloud_state = cloud_marks.reconcile(cloud_state, cloud_marks.visible_marks(cloud_state) + legacy)
+            counts[record_id] = len(cloud_marks.visible_marks(cloud_state))
+        self.library.set_mark_counts(counts, replace=True)
 
     @staticmethod
     def _cloud_history_record(result: Path, media: list[Path]) -> TranscriptionRecord | None:
@@ -4227,11 +4340,9 @@ class MainWindow(QMainWindow):
                 media_path = candidates[0].resolve()
         return media_path
 
-    def _open_existing_result_path(
-        self, result_path: Path, *, fallback_media: Path | None = None,
-        title: str | None = None, record_id: str | None = None,
-    ) -> bool:
-        result_path = relocated_cloud_record_file(result_path.expanduser().resolve())
+    def _read_transcript_result(
+        self, result_path: Path,
+    ) -> tuple[list[dict[str, object]], str | None, dict[str, object]]:
         payload = json.loads(result_path.read_text(encoding="utf-8"))
         transcript_items, recorded_source = self._parse_transcript_payload(payload)
         history_metadata: dict[str, object] = {}
@@ -4249,6 +4360,14 @@ class MainWindow(QMainWindow):
                         history_metadata = dict(metadata)
                         if isinstance(metadata.get("source"), str):
                             recorded_source = metadata["source"]
+        return transcript_items, recorded_source, history_metadata
+
+    def _open_existing_result_path(
+        self, result_path: Path, *, fallback_media: Path | None = None,
+        title: str | None = None, record_id: str | None = None,
+    ) -> bool:
+        result_path = relocated_cloud_record_file(result_path.expanduser().resolve())
+        transcript_items, recorded_source, history_metadata = self._read_transcript_result(result_path)
 
         media_path = self._resolve_record_media(recorded_source, result_path, fallback_media)
         if media_path is None:
@@ -4740,7 +4859,11 @@ class MainWindow(QMainWindow):
         self.reader_description.setVisible(bool(message))
 
     def _marks_setting(self) -> str:
-        return f"transcriptMarks/{sha256(self._preview_key.encode()).hexdigest()}"
+        return self._marks_setting_for(self._preview_key)
+
+    @staticmethod
+    def _marks_setting_for(record_key: str) -> str:
+        return f"transcriptMarks/{sha256(record_key.encode()).hexdigest()}"
 
     def _mark_state_key(self) -> str:
         # Keep a revised transcript at the same path separate from its predecessor.
@@ -4748,13 +4871,17 @@ class MainWindow(QMainWindow):
         return self._marks_setting() + "-v2/" + version
 
     def _relative_parts(self, selection):
+        return self._relative_mark_parts(selection, self._preview_items)
+
+    @staticmethod
+    def _relative_mark_parts(selection, items):
         # Qt offsets include the timestamp, padding and (for translations) original.
         result = []
         for part in selection:
-            for index, item in enumerate(self._preview_items):
+            for item in items:
                 if round(float(item["start"]) * 1000) != part["time"]:
                     continue
-                prefix = self.transcript_list._text_start(self.transcript_list.item(index))
+                prefix = len(format_clock(float(item["start"]))) + 4
                 boundary = utf16_length(str(item["text"]).strip())
                 offset = part["start"] - prefix
                 text = part["text"]
@@ -4781,10 +4908,16 @@ class MainWindow(QMainWindow):
 
     def _sync_marks(self):
         if self._preview_cloud_record and self._preview_translation_path:
+            folder = next((folder for record_id in self._preview_history_ids()
+                           if (folder := self.library.cloud_folder(record_id)) is not None), None)
             self.mark_sync.sync(self._mark_state_key(), self._mark_state,
                                 self._preview_cloud_record, self._preview_translation_path,
                                 self.translation_cache, CLOUD_ROOT, CLOUD_RECORDINGS_DIR,
-                                self._parse_transcript_payload)
+                                self._parse_transcript_payload, known_folder=folder)
+
+    def _preview_history_ids(self):
+        return (record.id for record in self._history_catalog.values()
+                if str(Path(record.result_path).resolve()) == self._preview_key)
 
     def _marks_received(self, key, incoming):
         if not self._preview_key or key != self._mark_state_key():
@@ -4796,10 +4929,7 @@ class MainWindow(QMainWindow):
             self._show_mark_state()
 
     def _show_mark_state(self):
-        self._transcript_marks = []
-        for parts in self._mark_state["marks"].values():
-            if parts not in self._transcript_marks:
-                self._transcript_marks.append(parts)
+        self._transcript_marks = cloud_marks.visible_marks(self._mark_state)
         self._refresh_transcript_marks()
 
     @staticmethod
@@ -4841,6 +4971,8 @@ class MainWindow(QMainWindow):
         self.settings.sync()
         if self.settings.status() != QSettings.Status.NoError:
             QMessageBox.warning(self, "标记未保存", "无法将标记保存到本机。")
+        count = len(cloud_marks.visible_marks(self._mark_state))
+        self.library.set_mark_counts({record_id: count for record_id in self._preview_history_ids()})
 
     def _refresh_transcript_marks(self) -> None:
         self._transcript_marks.sort(key=lambda mark: (mark[0]["time"], mark[0]["type"], mark[0]["start"]))

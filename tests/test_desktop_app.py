@@ -2488,6 +2488,61 @@ print(json.dumps({{"done": True}}), flush=True)
                 self.assertEqual(window._transcript_marks, [])
                 self.assertFalse(window.transcript_list.marked_ranges)
 
+    def test_listening_mark_tag_counts_unopened_cloud_records_and_updates_on_edit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            folder = self.cloud_recordings / "lesson"
+            folder.mkdir(parents=True)
+            result = folder / "transcript.json"
+            data = json.dumps([
+                {"start": 0, "end": 1, "text": "First"},
+                {"start": 1, "end": 2, "text": "Second"},
+            ]).encode()
+            result.write_bytes(data)
+            media = folder / "audio.wav"
+            media.touch()
+            shared = folder / "标记" / sha256(data).hexdigest()
+            shared.mkdir(parents=True)
+            phone = shared / "00000000-0000-4000-8000-000000000001.json"
+            first = dict(time=0, type="original", start=0, text="First")
+            second = dict(time=1000, type="original", start=0, text="Second")
+            marks = {"mark": [first, second], "duplicate": [first, second], "removed": [second]}
+            phone.write_text(json.dumps(dict(version=1, marks=marks, deleted=[])))
+            store = HistoryStore(root / "history.json")
+            record = store.upsert(title="Lesson", result_path=result, media_path=media)
+            settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
+            window = MainWindow(store, settings=settings)
+            self.addCleanup(self.close_cloud_reader, window)
+
+            def tag():
+                view = window.library.record_list
+                row = next(view.item(i) for i in range(view.count())
+                           if view.item(i).data(Qt.ItemDataRole.UserRole) == record.id)
+                return row.data(HistoryRowDelegate.mark_count_role)
+
+            self.assertIsNone(window._preview_key)
+            for _ in range(100):
+                if tag() is not None:
+                    break
+                QTest.qWait(20)
+            self.assertEqual(tag(), 2)
+            self.assertEqual(list(shared.iterdir()), [phone])
+
+            phone.write_text(json.dumps(dict(version=1, marks=marks, deleted=["removed"])))
+            window._open_history_record(record.id)
+            for _ in range(100):
+                if window.marks_list.count():
+                    break
+                QTest.qWait(20)
+            self.assertEqual(window.marks_list.count(), 1)
+            self.assertEqual(tag(), 1)
+
+            window._transcript_marks.clear()
+            window._save_transcript_marks()
+            self.assertIsNone(tag())
+            window._add_transcript_mark([first])
+            self.assertEqual(tag(), 1)
+
     def test_mark_migration_splits_bilingual_selection_and_preserves_backup(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -174,12 +174,14 @@ class CloudTranslationSync(QObject):
     def match_record(
         record: Path, cache_path: Path, cache: TranslationCache, root: Path, grouped: Path,
         parse_transcript: Callable[[object], tuple[list[dict[str, object]], str | None]],
+        *, known_folder: Path | None = None,
     ) -> tuple[Path, str, int] | None:
         # The iCloud copy rewrites metadata.source. Compare all segments first, then
         # hash the cloud copy's bytes so iOS can reuse its original local cache key.
         parent = record.parent
         nearby = (parent,) if parent.is_relative_to(grouped) or parent.parent == root else ()
-        folders = chain(nearby, cloud_package_dirs(root, grouped, parent.name))
+        folders = ((known_folder,) if known_folder is not None
+                   else chain(nearby, cloud_package_dirs(root, grouped, parent.name)))
         visited: set[Path] = set()
         for folder in folders:
             if folder in visited:
