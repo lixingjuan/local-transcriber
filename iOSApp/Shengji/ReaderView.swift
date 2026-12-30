@@ -300,7 +300,7 @@ private struct MarkPlayback {
     }
 
     let entries: [Entry]
-    let count: Int
+    var count: Int
     var index = 0
     var span = 0
     var iteration = 1
@@ -389,6 +389,26 @@ private struct MarkPlayback {
     var activeMark: [MarkPart]? { markPlayback.map { $0.entries[$0.index].parts } }
     var markPlaybackStatus: String? {
         markPlayback.map { "标记 \($0.index + 1)/\($0.entries.count) · 第 \($0.iteration)/\($0.count) 遍" }
+    }
+    func canStepMark(by step: Int) -> Bool {
+        guard let queue = markPlayback else { return false }
+        return queue.entries.indices.contains(queue.index + step)
+    }
+
+    func stepMark(by step: Int) {
+        guard var queue = markPlayback, queue.entries.indices.contains(queue.index + step) else { return }
+        queue.index += step
+        queue.span = 0
+        queue.iteration = 1
+        markPlayback = queue
+        playMarkSpan()
+    }
+
+    func setMarkRepeatCount(_ count: Int) {
+        guard var queue = markPlayback else { return }
+        queue.count = min(99, max(1, count))
+        queue.iteration = min(queue.iteration, queue.count)
+        markPlayback = queue
     }
     private var cloudRefreshTask: Task<Void, Never>?
     private var cloudTranslationMigration: Task<Void, Never>?
@@ -1130,7 +1150,7 @@ private struct MarkPlayback {
                 }
             }
             return .init(parts: parts, spans: merged)
-        }.sorted { $0.spans[0].time.lowerBound < $1.spans[0].time.lowerBound }
+        }
         let skipped = visibleMarks.count - entries.count
         markPlaybackNotice = skipped > 0 ? "\(skipped) 条标记缺少精确的播放范围，已跳过。" : nil
         guard !entries.isEmpty else { return }
@@ -1954,57 +1974,57 @@ private struct TranscriptReaderPage<SidebarButton: View>: View {
         let worksheet = episode?.worksheet
         let links = episode?.links ?? []
 
-        return HStack(alignment: .top, spacing: 8) {
-            sidebarButton
-                .buttonStyle(.plain)
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .top, spacing: 8) {
+                sidebarButton
+                    .buttonStyle(.plain)
 
-            VStack(alignment: .leading, spacing: 0) {
                 Text(record.title)
                     .font(.title2.weight(.bold))
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(minHeight: 44, alignment: .leading)
                     .accessibilityAddTraits(.isHeader)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
 
-                HStack(spacing: 8) {
-                    ScrollView(.horizontal) {
-                        HStack(spacing: 12) {
-                            if worksheet != nil {
-                                Button { showWorksheet = true } label: {
-                                    bbcActionLabel("BBC 练习题")
-                                }
+            HStack(spacing: 8) {
+                ScrollView(.horizontal) {
+                    HStack(spacing: 12) {
+                        if worksheet != nil {
+                            Button { showWorksheet = true } label: {
+                                bbcActionLabel("BBC 练习题")
                             }
-                            if !links.isEmpty {
-                                Menu {
-                                    ForEach(links, id: \.label) { resource in
-                                        Link(resource.label, destination: resource.url)
-                                    }
-                                } label: {
-                                    bbcActionLabel("BBC 资料")
+                        }
+                        if !links.isEmpty {
+                            Menu {
+                                ForEach(links, id: \.label) { resource in
+                                    Link(resource.label, destination: resource.url)
                                 }
+                            } label: {
+                                bbcActionLabel("BBC 资料")
                             }
                         }
                     }
-                    .scrollIndicators(.hidden)
-                    .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                    Button { showMarks = true } label: {
-                        Label("标记", systemImage: model.visibleMarks.isEmpty ? "bookmark" : "bookmark.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color.accentColor)
-                            .fixedSize()
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Color.accentColor.opacity(0.10), in: Capsule())
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityValue("\(model.visibleMarks.count) 条")
-                    .disabled(isLoading || loadError != nil)
                 }
-                .buttonStyle(.plain)
+                .scrollIndicators(.hidden)
+                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                Button { showMarks = true } label: {
+                    Label("标记", systemImage: model.visibleMarks.isEmpty ? "bookmark" : "bookmark.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .fixedSize()
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.accentColor.opacity(0.10), in: Capsule())
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityValue("\(model.visibleMarks.count) 条")
+                .disabled(isLoading || loadError != nil)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .buttonStyle(.plain)
         }
         .padding(.horizontal, 12)
         .padding(.top, 8)
@@ -2309,7 +2329,7 @@ private struct TranscriptReaderPage<SidebarButton: View>: View {
                     .onChange(of: model.rate) { _, rate in model.setPlaybackRate(rate) }
 
                     Spacer(minLength: 0)
-                    sentenceButton("上一句", icon: "backward.end.fill", step: -1,
+                    playbackStepButton("上一句", markTitle: "上一条标记", icon: "backward.end.fill", step: -1,
                                    using: proxy, enabled: hasSentences)
                     Button {
                         model.togglePlayback()
@@ -2322,7 +2342,7 @@ private struct TranscriptReaderPage<SidebarButton: View>: View {
                             .contentShape(Circle())
                     }
                     .accessibilityLabel(model.playing ? "暂停" : "播放")
-                    sentenceButton("下一句", icon: "forward.end.fill", step: 1,
+                    playbackStepButton("下一句", markTitle: "下一条标记", icon: "forward.end.fill", step: 1,
                                    using: proxy, enabled: hasSentences)
                     Spacer(minLength: 0)
 
@@ -2356,18 +2376,23 @@ private struct TranscriptReaderPage<SidebarButton: View>: View {
         .background(.bar)
     }
 
-    private func sentenceButton(_ title: String, icon: String, step: Int,
-                                using proxy: ScrollViewProxy, enabled: Bool) -> some View {
-        Button {
-            stepSentence(by: step, using: proxy)
+    private func playbackStepButton(_ title: String, markTitle: String, icon: String, step: Int,
+                                    using proxy: ScrollViewProxy, enabled: Bool) -> some View {
+        let playingMarks = model.activeMark != nil
+        return Button {
+            if playingMarks {
+                model.stepMark(by: step)
+            } else {
+                stepSentence(by: step, using: proxy)
+            }
         } label: {
             Image(systemName: icon)
                 .font(.body.weight(.semibold))
                 .frame(minWidth: 44, minHeight: 44)
                 .contentShape(Rectangle())
         }
-        .accessibilityLabel(title)
-        .disabled(!enabled)
+        .accessibilityLabel(playingMarks ? markTitle : title)
+        .disabled(playingMarks ? !model.canStepMark(by: step) : !enabled)
     }
 
     private func stepSentence(by step: Int, using proxy: ScrollViewProxy) {
@@ -2590,21 +2615,14 @@ private struct MarkList: View {
             List {
                 if !model.visibleMarks.isEmpty {
                     Section {
-                        Stepper("每条标记 \(repeatCount) 遍", value: $repeatCount, in: 1...99)
-                            .disabled(model.activeMark != nil)
-                        if let status = model.markPlaybackStatus {
-                            Text(status)
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                            Button(model.playing ? "暂停" : "继续播放") { model.togglePlayback() }
-                            Button("停止标记播放") { model.stopMarkPlayback() }
-                        } else {
-                            Button("播放所有标记", systemImage: "play.fill") { model.playAllMarks(count: repeatCount) }
-                                .disabled(model.audioDuration == nil)
+                        HStack(spacing: 0) {
+                            Text("每条标记 \(repeatCount) 遍")
+                                .monospacedDigit()
+                            Spacer(minLength: 8)
+                            repeatButton("减少播放次数", icon: "minus", change: -1)
+                            repeatButton("增加播放次数", icon: "plus", change: 1)
                         }
-                        if let notice = model.markPlaybackNotice {
-                            Text(notice).font(.footnote).foregroundStyle(.secondary)
-                        }
+                        .buttonStyle(.borderless)
                     }
                 }
                 ForEach(model.visibleMarks, id: \.self) { parts in
@@ -2628,10 +2646,77 @@ private struct MarkList: View {
                                            description: Text("长按字幕选中文字，再点“标记”。"))
                 }
             }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if !model.visibleMarks.isEmpty {
+                    playbackBar
+                }
+            }
             .navigationTitle("标记 (\(model.visibleMarks.count))")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("完成") { dismiss() } }
         }
+    }
+
+    private var playbackBar: some View {
+        VStack(spacing: 0) {
+            Divider()
+            VStack(spacing: 0) {
+                if let status = model.markPlaybackStatus {
+                    Text(status)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 4) {
+                        playbackButton("上一条标记", icon: "backward.end.fill") { model.stepMark(by: -1) }
+                            .disabled(!model.canStepMark(by: -1))
+                        playbackButton(model.playing ? "暂停" : "继续播放",
+                                       icon: model.playing ? "pause.fill" : "play.fill") { model.togglePlayback() }
+                        playbackButton("下一条标记", icon: "forward.end.fill") { model.stepMark(by: 1) }
+                            .disabled(!model.canStepMark(by: 1))
+                        playbackButton("停止标记播放", icon: "stop.fill") { model.stopMarkPlayback() }
+                    }
+                } else {
+                    Button { model.playAllMarks(count: repeatCount) } label: {
+                        Label("播放所有标记", systemImage: "play.fill")
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .disabled(model.audioDuration == nil)
+                }
+                if let notice = model.markPlaybackNotice {
+                    Text(notice)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .buttonStyle(.borderless)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 4)
+        }
+        .background(.bar)
+    }
+
+    private func playbackButton(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel(title)
+    }
+
+    private func repeatButton(_ title: String, icon: String, change: Int) -> some View {
+        let newCount = repeatCount + change
+        return Button {
+            repeatCount = newCount
+            model.setMarkRepeatCount(newCount)
+        } label: {
+            Image(systemName: icon)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel(title)
+        .disabled(!(1...99).contains(newCount))
     }
 }
 
