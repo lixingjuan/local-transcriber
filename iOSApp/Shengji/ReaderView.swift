@@ -15,13 +15,24 @@ struct Transcript: Decodable {
     }
 
     struct Segment: Decodable {
+        private struct Word: Decodable {
+            let offset: Int
+            let length: Int
+            let start: Double
+            let end: Double
+        }
+
         let start: Double
         let end: Double
         let text: String
         let translation: String?
+        private let words: [Word]
+        private let originalOffset: Int
+
+        var hasWordTimings: Bool { !words.isEmpty }
 
         private enum CodingKeys: String, CodingKey {
-            case start, end, text, translation, speaker
+            case start, end, text, translation, speaker, words
         }
 
         init(from decoder: Decoder) throws {
@@ -32,10 +43,64 @@ struct Transcript: Decodable {
             // Match the Mac row's UTF-16 offsets for speaker-labelled transcripts.
             let speaker = (try? fields.decode(String.self, forKey: .speaker))?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            text = speaker.isEmpty ? original : speaker + "：" + original
+            let prefix = speaker.isEmpty ? "" : speaker + "："
+            originalOffset = prefix.utf16.count
+            text = prefix + original
+            let length = original.utf16.count
+            let segmentEnd = end
+            words = ((try? fields.decode([Word].self, forKey: .words)) ?? []).filter {
+                $0.offset >= 0 && $0.offset < length && $0.length > 0 && $0.length <= length - $0.offset
+                    && $0.start >= 0 && $0.start <= min($0.end, segmentEnd) && $0.end.isFinite
+            }
             let value = (try? fields.decode(String.self, forKey: .translation))?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             translation = value.flatMap { $0.isEmpty ? nil : $0 }
+        }
+
+        func wordPlaybackStart(at offset: Int, length: Int = 1) -> TimeInterval? {
+            let relative = offset - originalOffset
+            guard let word = words.lazy.filter({
+                $0.offset < relative + length && relative < $0.offset + $0.length
+            }).min(by: { $0.offset < $1.offset })
+            else { return nil }
+            let gap = max(0, word.offset - relative)
+            if gap > 0 {
+                let prefix = (text as NSString).substring(with: NSRange(location: offset, length: gap))
+                if prefix.rangeOfCharacter(from: .alphanumerics) != nil { return nil }
+            }
+            return max(start, word.start)
+        }
+
+        func markedAudioRange(_ part: MarkPart, translation displayedTranslation: String?) -> Range<Double>? {
+            let source = part.type == .original ? text : (displayedTranslation ?? "")
+            guard let selection = part.range(in: source), start.isFinite, end.isFinite, start >= 0, end > start else {
+                return nil
+            }
+            if selection.location == 0 && selection.length == source.utf16.count { return start..<end }
+            guard part.type == .original else { return nil }
+            let selectedEnd = NSMaxRange(selection)
+            let units = Array(source.utf16)
+            func hasLetters(_ lower: Int, _ upper: Int) -> Bool {
+                guard lower < upper else { return false }
+                return String(decoding: units[lower..<upper], as: UTF16.self).rangeOfCharacter(from: .alphanumerics) != nil
+            }
+            var covered = selection.location
+            var first = end
+            var last = start
+            for word in words.sorted(by: { $0.offset < $1.offset }) {
+                let left = word.offset + originalOffset
+                let right = left + word.length
+                guard left < selectedEnd && right > selection.location else { continue }
+                let wordStart = max(start, word.start)
+                let wordEnd = min(end, word.end)
+                guard !hasLetters(left, selection.location), !hasLetters(selectedEnd, right),
+                      !hasLetters(covered, left), wordEnd > wordStart else { return nil }
+                first = min(first, wordStart)
+                last = max(last, wordEnd)
+                covered = max(covered, right)
+            }
+            guard first < last, !hasLetters(covered, selectedEnd) else { return nil }
+            return first..<last
         }
     }
     struct Metadata: Decodable {
@@ -206,6 +271,7 @@ enum SentencePlaybackMode: Int, CaseIterable {
 struct SentenceRepeatProgress {
     private(set) var index: Int
     private(set) var plays = 1
+    var start: TimeInterval? = nil
 
     mutating func finishPass(mode: SentencePlaybackMode, nextIndex: Int?) -> Bool {
         if mode.shouldRepeat(after: plays) {
@@ -216,6 +282,42 @@ struct SentenceRepeatProgress {
             return false
         }
         return true
+    }
+}
+
+private struct MarkPlayback {
+    static let leadIn: TimeInterval = 0.2
+    static let tail: TimeInterval = 0.3
+
+    struct Span {
+        var time: Range<Double>
+        let segment: Int
+    }
+
+    struct Entry {
+        let parts: [MarkPart]
+        let spans: [Span]
+    }
+
+    let entries: [Entry]
+    let count: Int
+    var index = 0
+    var span = 0
+    var iteration = 1
+
+    var current: Span { entries[index].spans[span] }
+
+    mutating func advance() -> Bool {
+        span += 1
+        if span == entries[index].spans.count {
+            span = 0
+            iteration += 1
+            if iteration > count {
+                iteration = 1
+                index += 1
+            }
+        }
+        return index < entries.count
     }
 }
 
@@ -281,6 +383,12 @@ struct SentenceRepeatProgress {
     private var importedJSON: (String, Data)?
     private var importedAudio: (URL, String)?
     private var sentenceRepeat: SentenceRepeatProgress?
+    @Published private var markPlayback: MarkPlayback?
+    @Published private(set) var markPlaybackNotice: String?
+    var activeMark: [MarkPart]? { markPlayback.map { $0.entries[$0.index].parts } }
+    var markPlaybackStatus: String? {
+        markPlayback.map { "标记 \($0.index + 1)/\($0.entries.count) · 第 \($0.iteration)/\($0.count) 遍" }
+    }
     private var cloudRefreshTask: Task<Void, Never>?
     private var cloudTranslationMigration: Task<Void, Never>?
     private var cachedListeningLibrary: ListeningLibrary?
@@ -296,6 +404,8 @@ struct SentenceRepeatProgress {
         guard let duration = audio?.duration, duration.isFinite, duration > 0 else { return nil }
         return duration
     }
+
+    var playbackPosition: TimeInterval { audio?.currentTime ?? 0 }
 
     private func nextRecord(after record: SavedRecord) -> SavedRecord? {
         let ordered = listeningLibrary.orderedRecordings()
@@ -687,7 +797,7 @@ struct SentenceRepeatProgress {
 
     private func startProgressTimer() {
         guard progressTimer == nil else { return }
-        let interval = sentencePlaybackMode == .continuous ? 0.15 : 0.05
+        let interval = markPlayback != nil ? 0.01 : (sentencePlaybackMode == .continuous ? 0.15 : 0.05)
         let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.refreshPlaybackPosition() }
         }
@@ -774,6 +884,8 @@ struct SentenceRepeatProgress {
         if currentSegment != nil { currentSegment = nil }
         if currentChapter != nil { currentChapter = nil }
         sentenceRepeat = nil
+        markPlayback = nil
+        markPlaybackNotice = nil
     }
 
     func saveListeningProgress(allowStart: Bool = false, sync: Bool = true) {
@@ -817,8 +929,13 @@ struct SentenceRepeatProgress {
 
     @Published private(set) var marks = TranscriptMarks() {
         didSet {
+            let previous = visibleMarks
             visibleMarks = marks.visible
             partsByTime = Dictionary(grouping: visibleMarks.flatMap { $0 }, by: \.time)
+            if visibleMarks != previous {
+                if markPlayback != nil { stopMarkPlayback() }
+                markPlaybackNotice = nil
+            }
         }
     }
     private(set) var visibleMarks: [[MarkPart]] = []
@@ -953,19 +1070,86 @@ struct SentenceRepeatProgress {
         } catch { self.error = "保存记录失败：\(error.localizedDescription)" }
     }
 
-    func playSegment(at index: Int, restart: Bool = false) {
+    func playAllMarks(count: Int) {
+        guard let audio, let segments = transcript?.segments else { return }
+        let indices = Dictionary(grouping: segments.indices, by: { markTime(segments[$0].start) })
+        let entries = visibleMarks.compactMap { parts -> MarkPlayback.Entry? in
+            let spans = parts.compactMap { part -> MarkPlayback.Span? in
+                let matches = (indices[part.time] ?? []).compactMap { index -> MarkPlayback.Span? in
+                    let segment = segments[index]
+                    guard let bounds = segment.markedAudioRange(part, translation: segment.translation ?? cachedTranslations[index]),
+                          bounds.lowerBound < audio.duration else { return nil }
+                    return .init(time: bounds.lowerBound..<min(bounds.upperBound, audio.duration), segment: index)
+                }
+                return matches.count == 1 ? matches.first : nil
+            }
+            guard spans.count == parts.count else { return nil }
+            var merged: [MarkPlayback.Span] = []
+            for span in spans.sorted(by: { $0.time.lowerBound < $1.time.lowerBound }) {
+                if let previous = merged.last,
+                   span.time.lowerBound - MarkPlayback.leadIn <= previous.time.upperBound + MarkPlayback.tail {
+                    merged[merged.count - 1].time = previous.time.lowerBound..<max(previous.time.upperBound, span.time.upperBound)
+                } else {
+                    merged.append(span)
+                }
+            }
+            return .init(parts: parts, spans: merged)
+        }.sorted { $0.spans[0].time.lowerBound < $1.spans[0].time.lowerBound }
+        let skipped = visibleMarks.count - entries.count
+        markPlaybackNotice = skipped > 0 ? "\(skipped) 条标记缺少精确的播放范围，已跳过。" : nil
+        guard !entries.isEmpty else { return }
+        sentenceRepeat = nil
+        markPlayback = MarkPlayback(entries: entries, count: min(99, max(1, count)))
+        stopProgressTimer()
+        playMarkSpan()
+    }
+
+    private func playMarkSpan() {
+        guard let audio, let span = markPlayback?.current else { return }
+        audio.currentTime = max(0, span.time.lowerBound - MarkPlayback.leadIn)
+        currentSegment = span.segment
+        updateCurrentChapter(at: audio.currentTime)
+        if !resumePlayback() { stopMarkPlayback() }
+    }
+
+    func stopMarkPlayback() {
+        guard markPlayback != nil else { return }
+        markPlayback = nil
+        pausePlayback()
+        startSentenceRepeat()
+    }
+
+    func playSegment(at index: Int, restart: Bool = false, textOffset: Int? = nil, textLength: Int = 1) {
         guard let audio else { error = "请先导入对应的音频文件"; return }
         guard let segments = transcript?.segments, segments.indices.contains(index) else { return }
-        if !restart && currentSegment == index && audio.isPlaying {
+        stopMarkPlayback()
+        let segment = segments[index]
+        let wordStart = textOffset.flatMap { segment.wordPlaybackStart(at: $0, length: textLength) }
+        if !restart && !segment.hasWordTimings && currentSegment == index && audio.isPlaying {
             pausePlayback()
             return
         }
-        audio.currentTime = segments[index].start
+        audio.currentTime = wordStart ?? segment.start
         updateCurrentChapter(at: audio.currentTime)
         audio.enableRate = true
         audio.rate = rate
-        startSentenceRepeat(selected: index)
+        startSentenceRepeat(selected: index, start: wordStart)
         if resumePlayback() { currentSegment = index }
+    }
+
+    func adjacentSentence(by step: Int) -> Int? {
+        guard let audio, let segments = transcript?.segments else { return nil }
+        let time = audio.currentTime
+        let playable = segments.indices.filter {
+            segments[$0].start >= 0 && min(segments[$0].end, audio.duration) > segments[$0].start
+        }
+        if step > 0 {
+            return playable.first { segments[$0].start > time }
+        }
+        guard let latest = playable.lastIndex(where: { segments[$0].start <= time }) else { return nil }
+        let index = playable[latest]
+        if time > segments[index].end { return index }
+        return latest > 0 ? playable[latest - 1] : nil
     }
 
     var playableChapters: [Transcript.Chapter] {
@@ -977,11 +1161,22 @@ struct SentenceRepeatProgress {
 
     @discardableResult
     func jump(to chapter: Transcript.Chapter) -> Int? {
-        guard let audio, let segments = transcript?.segments else { return nil }
-        audio.currentTime = chapter.start
+        seekPlayback(to: chapter.start)
+    }
+
+    @discardableResult
+    func seekPlayback(to time: TimeInterval) -> Int? {
+        guard let audio, let segments = transcript?.segments, time.isFinite else { return nil }
+        if markPlayback != nil {
+            markPlayback = nil
+            stopProgressTimer()
+            if audio.isPlaying { startProgressTimer() }
+        }
+        let position = min(max(0, time), max(0, audio.duration - 0.01))
+        audio.currentTime = position
         startSentenceRepeat()
-        updateCurrentChapter(at: chapter.start)
-        let target = segmentIndex(at: chapter.start, in: segments)
+        updateCurrentChapter(at: position)
+        let target = segmentIndex(at: position, in: segments)
         currentSegment = target
         saveListeningProgress(allowStart: true)
         updateNowPlayingInfo()
@@ -1059,9 +1254,10 @@ struct SentenceRepeatProgress {
         }
     }
 
-    private func startSentenceRepeat(selected: Int? = nil) {
+    private func startSentenceRepeat(selected: Int? = nil, start: TimeInterval? = nil) {
         sentenceRepeat = nil
-        guard sentencePlaybackMode != .continuous, let audio, let segments = transcript?.segments else { return }
+        guard markPlayback == nil, sentencePlaybackMode != .continuous,
+              let audio, let segments = transcript?.segments else { return }
         let time = audio.currentTime
         let playable = segments.indices.filter { min(segments[$0].end, audio.duration) > segments[$0].start }
         let index: Int?
@@ -1071,13 +1267,29 @@ struct SentenceRepeatProgress {
             index = playable.last { segments[$0].start <= time && time < segments[$0].end }
                 ?? playable.first { segments[$0].start >= time }
         }
-        if let index { sentenceRepeat = SentenceRepeatProgress(index: index) }
+        if let index { sentenceRepeat = SentenceRepeatProgress(index: index, start: start) }
     }
 
     private func refreshPlaybackPosition(reachedFileEnd: Bool = false) {
         guard let audio else { return }
         let isPlaying = audio.isPlaying
         let time = audio.currentTime
+        if var queue = markPlayback {
+            let end = min(queue.current.time.upperBound + MarkPlayback.tail, audio.duration)
+            if reachedFileEnd || (isPlaying && time >= end) {
+                audio.pause()
+                if queue.advance() {
+                    markPlayback = queue
+                    playMarkSpan()
+                } else {
+                    audio.currentTime = end
+                    stopMarkPlayback()
+                }
+            } else if !isPlaying {
+                pausePlayback()
+            }
+            return
+        }
         if var repeatProgress = sentenceRepeat, let segments = transcript?.segments,
            segments.indices.contains(repeatProgress.index) {
             let segment = segments[repeatProgress.index]
@@ -1085,14 +1297,14 @@ struct SentenceRepeatProgress {
                 let next = segments.indices.dropFirst(repeatProgress.index + 1)
                     .first { min(segments[$0].end, audio.duration) > segments[$0].start }
                 if repeatProgress.finishPass(mode: sentencePlaybackMode, nextIndex: next) {
-                    let target = segments[repeatProgress.index]
-                    audio.currentTime = target.start
+                    let start = repeatProgress.start ?? segments[repeatProgress.index].start
+                    audio.currentTime = start
                     if audio.isPlaying || audio.play() {
                         sentenceRepeat = repeatProgress
                         if !playing { playing = true }
                         startProgressTimer()
                         currentSegment = repeatProgress.index
-                        updateCurrentChapter(at: target.start)
+                        updateCurrentChapter(at: start)
                         updateNowPlayingInfo()
                         return
                     }
@@ -1146,7 +1358,6 @@ private enum LibraryTab: String, CaseIterable {
 
 struct ReaderView: View {
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var model = ReaderModel()
     @StateObject private var notes = NotesLibraryModel()
@@ -1155,15 +1366,16 @@ struct ReaderView: View {
     @State private var editingNote: LibraryNote?
     @State private var sidebarTab = LibraryTab.recordings
     @State private var showRecords = false
+    @State private var showWideSidebar = true
     @State private var showingNote = false
     @State private var drawerProgress: CGFloat = 0
 
     private var pageBackground: Color {
-        colorScheme == .dark ? Color(white: 0.08) : .white
+        Color(uiColor: .systemBackground)
     }
 
     private var drawerBackground: Color {
-        Color(white: colorScheme == .dark ? 0.12 : 0.97)
+        Color(uiColor: .secondarySystemBackground)
     }
 
     private var shouldLoadNotes: Bool {
@@ -1172,62 +1384,22 @@ struct ReaderView: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let width = min(360, geometry.size.width * 0.78)
-            let visibleWidth = width * drawerProgress
-            let corner = 32 * drawerProgress
-            let pageShape = UnevenRoundedRectangle(topLeadingRadius: corner, bottomLeadingRadius: corner)
-            ZStack(alignment: .leading) {
-                librarySidebar
-                .frame(width: width)
-                .background(drawerBackground.ignoresSafeArea(edges: .vertical))
-                .animation(nil, value: showRecords)
-                .allowsHitTesting(showRecords)
-                .accessibilityHidden(!showRecords)
-                .accessibilityAction(.escape) { setRecordsVisible(false) }
-
-                listeningHome
-                    .background(pageBackground.ignoresSafeArea())
-                    .allowsHitTesting(drawerProgress == 0)
-                    .accessibilityHidden(showRecords)
-                    .overlay {
-                        if showRecords || drawerProgress > 0 {
-                            Color.black.opacity(0.025 * Double(drawerProgress))
-                                .ignoresSafeArea()
-                                .contentShape(Rectangle())
-                                .onTapGesture { setRecordsVisible(false) }
-                                .gesture(drawerGesture(width: width, opening: false))
-                                .allowsHitTesting(showRecords)
-                                .accessibilityHidden(true)
-                        }
+            if UIDevice.current.userInterfaceIdiom == .pad && geometry.size.width >= 760 {
+                HStack(spacing: 0) {
+                    if showWideSidebar {
+                        librarySidebar(persistent: true)
+                            .frame(width: min(320, geometry.size.width * 0.34))
+                            .background(drawerBackground.ignoresSafeArea(edges: .vertical))
+                        Divider()
                     }
-                    .mask {
-                        pageShape.ignoresSafeArea(edges: .vertical)
-                    }
-                    .background {
-                        if drawerProgress > 0 {
-                            // Cast the shadow from the card shape, not the scrolling content.
-                            pageShape
-                                .fill(pageBackground)
-                                .shadow(color: .black.opacity(0.18 * Double(drawerProgress)),
-                                        radius: 16, x: -7, y: 0)
-                                .ignoresSafeArea(edges: .vertical)
-                                .allowsHitTesting(false)
-                                .accessibilityHidden(true)
-                        }
-                    }
-                    .offset(x: visibleWidth)
-            }
-            .overlay(alignment: .leading) {
-                if !showRecords {
-                    Color.clear
-                        .frame(width: 24)
-                        .frame(maxHeight: .infinity)
-                        .contentShape(Rectangle())
-                        .gesture(drawerGesture(width: width, opening: true))
-                        .accessibilityHidden(true)
+                    listeningHome(persistentSidebar: true)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(pageBackground)
                 }
+                .onAppear { setRecordsVisible(false) }
+            } else {
+                compactLayout(width: min(360, geometry.size.width * 0.78))
             }
-            .coordinateSpace(name: "readerDrawer")
         }
         .task(id: shouldLoadNotes) {
             if shouldLoadNotes { await notes.reload() }
@@ -1256,7 +1428,65 @@ struct ReaderView: View {
         }
     }
 
-    private var librarySidebar: some View {
+    private func compactLayout(width: CGFloat) -> some View {
+        let visibleWidth = width * drawerProgress
+        let corner = 32 * drawerProgress
+        let pageShape = UnevenRoundedRectangle(topLeadingRadius: corner, bottomLeadingRadius: corner)
+        return ZStack(alignment: .leading) {
+            librarySidebar()
+                .frame(width: width)
+                .background(drawerBackground.ignoresSafeArea(edges: .vertical))
+                .animation(nil, value: showRecords)
+                .allowsHitTesting(showRecords)
+                .accessibilityHidden(!showRecords)
+                .accessibilityAction(.escape) { setRecordsVisible(false) }
+
+            listeningHome()
+                .background(pageBackground.ignoresSafeArea())
+                .allowsHitTesting(drawerProgress == 0)
+                .accessibilityHidden(showRecords)
+                .overlay {
+                    if showRecords || drawerProgress > 0 {
+                        Color.black.opacity(0.025 * Double(drawerProgress))
+                            .ignoresSafeArea()
+                            .contentShape(Rectangle())
+                            .onTapGesture { setRecordsVisible(false) }
+                            .gesture(drawerGesture(width: width, opening: false))
+                            .allowsHitTesting(showRecords)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .mask {
+                    pageShape.ignoresSafeArea(edges: .vertical)
+                }
+                .background {
+                    if drawerProgress > 0 {
+                        // Cast the shadow from the card shape, not the scrolling content.
+                        pageShape
+                            .fill(pageBackground)
+                            .shadow(color: .black.opacity(0.18 * Double(drawerProgress)),
+                                    radius: 16, x: -7, y: 0)
+                            .ignoresSafeArea(edges: .vertical)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .offset(x: visibleWidth)
+        }
+        .overlay(alignment: .leading) {
+            if !showRecords {
+                Color.clear
+                    .frame(width: 24)
+                    .frame(maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .gesture(drawerGesture(width: width, opening: true))
+                    .accessibilityHidden(true)
+            }
+        }
+        .coordinateSpace(name: "readerDrawer")
+    }
+
+    private func librarySidebar(persistent: Bool = false) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Picker("资料类型", selection: $sidebarTab) {
@@ -1266,14 +1496,16 @@ struct ReaderView: View {
                 }
                 .pickerStyle(.segmented)
 
-                Button { setRecordsVisible(false) } label: {
-                    Image(systemName: "xmark")
-                        .font(.footnote.weight(.semibold))
-                        .frame(width: 44, height: 44)
-                        .background(.primary.opacity(0.07), in: Circle())
+                if !persistent {
+                    Button { setRecordsVisible(false) } label: {
+                        Image(systemName: "xmark")
+                            .font(.footnote.weight(.semibold))
+                            .frame(width: 44, height: 44)
+                            .background(.primary.opacity(0.07), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("关闭侧栏")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("关闭侧栏")
             }
             .padding(.horizontal, 14)
             .padding(.bottom, 8)
@@ -1293,7 +1525,7 @@ struct ReaderView: View {
 
                 ReadingLibrarySidebar(model: notes, selection: showingNote ? noteHistory.last : nil,
                                       selectedBookRowID: bookSelection?.rowID,
-                                      isActive: showRecords && sidebarTab == .notes) { target in
+                                      isActive: (persistent || showRecords) && sidebarTab == .notes) { target in
                     if noteHistory.last?.path != target.path { noteHistory = [target] }
                     model.yieldPlaybackToNarration()
                     bookSelection = nil
@@ -1313,13 +1545,16 @@ struct ReaderView: View {
                 .accessibilityHidden(sidebarTab != .notes)
             }
         }
+        .task(id: persistent && sidebarTab == .notes && scenePhase == .active) {
+            if persistent && sidebarTab == .notes && scenePhase == .active { await notes.reload() }
+        }
     }
 
-    private var listeningHome: some View {
+    private func listeningHome(persistentSidebar: Bool = false) -> some View {
         let selectedBook = bookSelection?.book
         return NavigationStack {
             ZStack {
-                transcriptHome
+                transcriptHome(persistentSidebar: persistentSidebar)
                     .opacity(showingNote || selectedBook != nil ? 0 : 1)
                     .allowsHitTesting(!showingNote && selectedBook == nil)
                     .accessibilityHidden(showingNote || selectedBook != nil)
@@ -1332,7 +1567,7 @@ struct ReaderView: View {
                         NotesPDFReader(book: book).id(book.snapshot)
                     }
                 } else if showingNote {
-                    noteHome
+                    noteHome(persistentSidebar: persistentSidebar)
                 }
             }
             .navigationTitle(selectedBook?.title ?? (showingNote ? "笔记" : "听读"))
@@ -1341,15 +1576,17 @@ struct ReaderView: View {
             .toolbarBackground(.visible, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button { setRecordsVisible(true) } label: {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Capsule().frame(width: 20, height: 2)
-                            Capsule().frame(width: 13, height: 2)
+                    Button {
+                        if persistentSidebar {
+                            withAnimation(reduceMotion ? nil : .default) { showWideSidebar.toggle() }
+                        } else {
+                            setRecordsVisible(true)
                         }
-                        .frame(width: 44, height: 44, alignment: .leading)
-                        .contentShape(Rectangle())
+                    } label: {
+                        Image(systemName: "sidebar.left")
+                            .frame(minWidth: 44, minHeight: 44)
                     }
-                    .accessibilityLabel("打开侧栏")
+                    .accessibilityLabel(persistentSidebar && showWideSidebar ? "关闭侧栏" : "打开侧栏")
                 }
                 if showingNote && noteHistory.count > 1 {
                     ToolbarItem(placement: .topBarTrailing) {
@@ -1370,7 +1607,7 @@ struct ReaderView: View {
         }
     }
 
-    private var transcriptHome: some View {
+    private func transcriptHome(persistentSidebar: Bool) -> some View {
         Group {
             if let selectedRecord = model.selectedRecord {
                 TranscriptReaderPage(record: selectedRecord, model: model)
@@ -1383,7 +1620,8 @@ struct ReaderView: View {
                 } actions: {
                     Button("选择转写记录") {
                         sidebarTab = .recordings
-                        setRecordsVisible(true)
+                        if persistentSidebar { showWideSidebar = true }
+                        else { setRecordsVisible(true) }
                     }
                     .buttonStyle(.borderedProminent)
                 }
@@ -1391,7 +1629,7 @@ struct ReaderView: View {
         }
     }
 
-    @ViewBuilder private var noteHome: some View {
+    @ViewBuilder private func noteHome(persistentSidebar: Bool) -> some View {
         if let current = noteHistory.last, let note = notes.note(at: current) {
             NoteReadingView(note: note, initialAnchor: current.anchor) { target in
                 guard notes.note(at: target) != nil else { return false }
@@ -1406,7 +1644,8 @@ struct ReaderView: View {
             } actions: {
                 Button("打开笔记列表") {
                     sidebarTab = .notes
-                    setRecordsVisible(true)
+                    if persistentSidebar { showWideSidebar = true }
+                    else { setRecordsVisible(true) }
                 }
                 .buttonStyle(.borderedProminent)
             }
@@ -1627,6 +1866,8 @@ private struct TranscriptReaderPage: View {
 
     let record: SavedRecord
     @ObservedObject var model: ReaderModel
+    @AppStorage("playFromClickedWord") private var playFromClickedWord = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var isLoading: Bool { model.loadingRecord }
     private var loadError: String? { model.recordLoadError }
     @State private var activeTextSelection: SelectableTranscriptText.Coordinator?
@@ -1656,55 +1897,27 @@ private struct TranscriptReaderPage: View {
     }
 
     var body: some View {
-        VStack(spacing: 10) {
-            HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(record.title)
-                        .font(.headline)
-                        .lineLimit(2)
-                    if !isLoading, loadError == nil, let duration = model.audioDuration {
-                        Label("时长 \(playbackClock(duration))", systemImage: "clock")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
+        VStack(spacing: 8) {
+            HStack(alignment: .top, spacing: 16) {
+                Text(record.title)
+                    .font(.title2.weight(.bold))
+                    .accessibilityAddTraits(.isHeader)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Button { showMarks = true } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "bookmark")
-                        Text(String(model.visibleMarks.count)).monospacedDigit()
-                    }
+                    Image(systemName: model.visibleMarks.isEmpty ? "bookmark" : "bookmark.fill")
+                        .font(.body.weight(.medium))
+                        .frame(minWidth: 44, minHeight: 44)
+                        .background(Color(uiColor: .secondarySystemBackground), in: Circle())
+                        .contentShape(Rectangle())
                 }
-                .accessibilityLabel("标记 \(model.visibleMarks.count)")
+                .buttonStyle(.plain)
+                .accessibilityLabel("标记")
+                .accessibilityValue("\(model.visibleMarks.count) 条")
                 .disabled(isLoading || loadError != nil)
-                Button { model.togglePlayback() } label: { Image(systemName: model.playing ? "pause.fill" : "play.fill") }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(isLoading || loadError != nil)
-                Menu {
-                    ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { v in Button("\(v, specifier: "%g")×") { model.rate = Float(v); model.setPlaybackRate(Float(v)) } }
-                } label: { Text("\(model.rate, specifier: "%g")×") }
-                Menu {
-                    Picker("单句播放次数", selection: $model.sentencePlaybackMode) {
-                        ForEach(SentencePlaybackMode.allCases, id: \.self) { mode in
-                            Text(mode.label).tag(mode)
-                        }
-                    }
-                    Divider()
-                    Toggle(isOn: $model.sequentialPlaybackEnabled) {
-                        Label("顺序播放下一条", systemImage: "forward.end.fill")
-                    }
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "repeat")
-                        Text(model.sentencePlaybackMode == .unlimited ? "∞" : String(model.sentencePlaybackMode.rawValue))
-                            .font(.caption.weight(.semibold).monospacedDigit())
-                    }
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("播放模式")
-                    .accessibilityValue(model.sentencePlaybackMode.label
-                        + (model.sequentialPlaybackEnabled ? "，顺序播放已开启" : "，顺序播放已关闭"))
-                }
-            }.padding(.horizontal).padding(.top, 8)
+            }
+            .padding(.horizontal, 22)
+            .padding(.top, 12)
+            .frame(maxWidth: 720)
             if isLoading {
                 ProgressView("正在打开音频…")
                     .frame(maxHeight: .infinity)
@@ -1766,33 +1979,37 @@ private struct TranscriptReaderPage: View {
                 }
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(spacing: 6) {
+                        LazyVStack(spacing: 4) {
                             ForEach(transcript.segments.indices, id: \.self) { index in
                                 let segment = transcript.segments[index]
-                                VStack(alignment: .leading, spacing: 6) {
-                                    selectableText(segment.text, at: index, time: markTime(segment.start))
-                                    if let translation = segment.translation ?? model.cachedTranslations[index] {
-                                        selectableText(translation, at: index, time: markTime(segment.start), isTranslation: true)
-                                    }
+                                VStack(alignment: .leading, spacing: 5) {
                                     Button {
                                         tapSegment(at: index)
                                     } label: {
-                                        HStack {
+                                        HStack(spacing: 5) {
+                                            Image(systemName: "play.fill")
+                                                .imageScale(.small)
                                             Text(playbackClock(segment.start))
-                                                .font(.caption.monospacedDigit())
-                                                .foregroundStyle(.secondary)
-                                            Spacer(minLength: 0)
+                                                .monospacedDigit()
                                         }
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(model.currentSegment == index ? Color.accentColor : .secondary)
+                                        .frame(minWidth: 44, minHeight: 44, alignment: .leading)
                                         .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
                                     .accessibilityLabel("从 \(playbackClock(segment.start)) 播放此句")
+                                    selectableText(segment.text, at: index, time: markTime(segment.start))
+                                    if let translation = segment.translation ?? model.cachedTranslations[index] {
+                                        selectableText(translation, at: index, time: markTime(segment.start), isTranslation: true)
+                                    }
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(12)
+                                .padding(.horizontal, 14)
+                                .padding(.bottom, 14)
                                 .background {
-                                    RoundedRectangle(cornerRadius: 10)
-                                        .fill(model.currentSegment == index ? Color.blue.opacity(0.14) : Color.clear)
+                                    RoundedRectangle(cornerRadius: 14)
+                                        .fill(model.currentSegment == index ? Color.accentColor.opacity(0.12) : Color.clear)
                                         .contentShape(Rectangle())
                                         .onTapGesture { tapSegment(at: index) }
                                         .accessibilityHidden(true)
@@ -1811,7 +2028,9 @@ private struct TranscriptReaderPage: View {
                                 .onDisappear { visibleSegments.remove(index) }
                             }
                         }
-                        .padding(.horizontal, 12)
+                        .padding(.horizontal, 8)
+                        .frame(maxWidth: 704)
+                        .frame(maxWidth: .infinity)
                         .background { TranscriptScrollProbe(interaction: scrollInteraction).allowsHitTesting(false) }
                         .onGeometryChange(for: CGFloat.self) { geometry in
                             return geometry.frame(in: .scrollView).minY
@@ -1835,7 +2054,7 @@ private struct TranscriptReaderPage: View {
                         guard let index = followedSegment else { return }
                         await Task.yield()
                         guard !Task.isCancelled, followedSegment == index else { return }
-                        withAnimation(.easeInOut(duration: 0.2)) { proxy.scrollTo(index, anchor: .center) }
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { proxy.scrollTo(index, anchor: .center) }
                     }
                     .task(id: followResumeRequest) {
                         guard let request = followResumeRequest else { return }
@@ -1865,12 +2084,15 @@ private struct TranscriptReaderPage: View {
                         }
                     }
                     .sheet(isPresented: $showMarks) {
-                        MarkList(model: model) { time in
+                        MarkList(model: model) { part in
                             showMarks = false
                             activeTextSelection?.dismissSelection()
-                            if let index = transcript.segments.firstIndex(where: { markTime($0.start) == time }) {
+                            if let index = transcript.segments.firstIndex(where: { markTime($0.start) == part.time }) {
+                                let selection = playFromClickedWord && part.type == .original
+                                    ? part.range(in: transcript.segments[index].text) : nil
                                 stationarySegment = index
-                                model.playSegment(at: index, restart: true)
+                                model.playSegment(at: index, restart: true, textOffset: selection?.location,
+                                                  textLength: selection?.length ?? 1)
                                 proxy.scrollTo(index, anchor: .center)
                             }
                         }
@@ -1882,7 +2104,7 @@ private struct TranscriptReaderPage: View {
                         activeTextSelection?.dismissSelection()
                         if let index = model.jump(to: chapter) {
                             stationarySegment = index
-                            withAnimation(.easeInOut(duration: 0.2)) { proxy.scrollTo(index, anchor: .center) }
+                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { proxy.scrollTo(index, anchor: .center) }
                         }
                     }) {
                         NavigationStack {
@@ -1921,6 +2143,9 @@ private struct TranscriptReaderPage: View {
                         }
                         .presentationDetents([.medium, .large])
                     }
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        playbackControls(using: proxy, hasSentences: !transcript.segments.isEmpty)
+                    }
                 }
             }
         }
@@ -1941,7 +2166,9 @@ private struct TranscriptReaderPage: View {
             },
             style: isTranslation ? .subheadline : .body,
             color: isTranslation ? .secondaryLabel : .label,
-            play: { tapSegment(at: index) },
+            play: { offset in
+                tapSegment(at: index, textOffset: playFromClickedWord && !isTranslation ? offset : nil)
+            },
             selectionChanged: { coordinator, isSelected in
                 if isSelected {
                     activeTextSelection = coordinator
@@ -1962,22 +2189,163 @@ private struct TranscriptReaderPage: View {
         )
     }
 
+    private func playbackControls(using proxy: ScrollViewProxy, hasSentences: Bool) -> some View {
+        VStack(spacing: 0) {
+            Divider()
+            VStack(spacing: 0) {
+                if let duration = model.audioDuration {
+                    TranscriptPlaybackProgress(model: model, duration: duration) { position in
+                        activeTextSelection?.dismissSelection()
+                        model.seekPlayback(to: position)
+                        resumeFollowing(using: proxy)
+                    }
+                }
+                if let status = model.markPlaybackStatus {
+                    Text(status)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                HStack(spacing: 4) {
+                    Menu {
+                        Picker("播放速度", selection: $model.rate) {
+                            ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 2], id: \.self) { rate in
+                                Text("\(rate, specifier: "%g")×").tag(rate)
+                            }
+                        }
+                    } label: {
+                        Text("\(model.rate, specifier: "%g")×")
+                            .font(.subheadline.weight(.semibold))
+                            .monospacedDigit()
+                            .frame(minWidth: 48, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("播放速度")
+                    .accessibilityValue(Text("\(model.rate, specifier: "%g") 倍"))
+                    .onChange(of: model.rate) { _, rate in model.setPlaybackRate(rate) }
+
+                    Spacer(minLength: 0)
+                    sentenceButton("上一句", icon: "backward.end.fill", step: -1,
+                                   using: proxy, enabled: hasSentences)
+                    Button {
+                        model.togglePlayback()
+                    } label: {
+                        Image(systemName: model.playing ? "pause.fill" : "play.fill")
+                            .font(.title3.weight(.semibold))
+                            .frame(width: 50, height: 50)
+                            .foregroundStyle(Color(uiColor: .systemBackground))
+                            .background(Color(uiColor: .label), in: Circle())
+                            .contentShape(Circle())
+                    }
+                    .accessibilityLabel(model.playing ? "暂停" : "播放")
+                    sentenceButton("下一句", icon: "forward.end.fill", step: 1,
+                                   using: proxy, enabled: hasSentences)
+                    Spacer(minLength: 0)
+
+                    Menu {
+                        Picker("单句播放次数", selection: $model.sentencePlaybackMode) {
+                            ForEach(SentencePlaybackMode.allCases, id: \.self) { mode in
+                                Text(mode.label).tag(mode)
+                            }
+                        }
+                        Divider()
+                        Toggle("点击单词从该词播放", isOn: $playFromClickedWord)
+                        Toggle("顺序播放下一条", isOn: $model.sequentialPlaybackEnabled)
+                    } label: {
+                        Image(systemName: "repeat")
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(model.sentencePlaybackMode == .continuous ? Color.primary : .accentColor)
+                            .frame(minWidth: 48, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("播放设置")
+                    .accessibilityValue(model.sentencePlaybackMode.label)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 2)
+            .padding(.bottom, 6)
+            .frame(maxWidth: 540)
+            .frame(maxWidth: .infinity)
+        }
+        .background(.bar)
+    }
+
+    private func sentenceButton(_ title: String, icon: String, step: Int,
+                                using proxy: ScrollViewProxy, enabled: Bool) -> some View {
+        Button {
+            stepSentence(by: step, using: proxy)
+        } label: {
+            Image(systemName: icon)
+                .font(.body.weight(.semibold))
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel(title)
+        .disabled(!enabled)
+    }
+
+    private func stepSentence(by step: Int, using proxy: ScrollViewProxy) {
+        guard let index = model.adjacentSentence(by: step) else { return }
+        activeTextSelection?.dismissSelection()
+        model.playSegment(at: index, restart: true)
+        resumeFollowing(using: proxy)
+    }
+
     private func resumeFollowing(using proxy: ScrollViewProxy) {
         stationarySegment = model.currentSegment
         followsPlayback = true
         if let index = model.currentSegment {
-            withAnimation(.easeInOut(duration: 0.2)) { proxy.scrollTo(index, anchor: .center) }
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { proxy.scrollTo(index, anchor: .center) }
         }
     }
 
-    private func tapSegment(at index: Int) {
+    private func tapSegment(at index: Int, textOffset: Int? = nil) {
         if let activeTextSelection {
             activeTextSelection.dismissSelection()
             return
         }
         followsPlayback = false
         scrollActivity += 1
-        model.playSegment(at: index)
+        model.playSegment(at: index, textOffset: textOffset)
+    }
+}
+
+private struct TranscriptPlaybackProgress: View {
+    @ObservedObject var model: ReaderModel
+    let duration: TimeInterval
+    let seek: (TimeInterval) -> Void
+    @State private var draftPosition: TimeInterval?
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 0.25, paused: !model.playing || draftPosition != nil)) { _ in
+            let position = draftPosition ?? model.playbackPosition
+            HStack(spacing: 10) {
+                Text(playbackClock(position))
+                    .accessibilityHidden(true)
+                Slider(value: Binding(
+                    get: { min(max(0, draftPosition ?? model.playbackPosition), duration) },
+                    set: { value in
+                        if draftPosition != nil { draftPosition = value }
+                        else { seek(value) }
+                    }
+                ), in: 0...duration) { editing in
+                    if editing {
+                        draftPosition = model.playbackPosition
+                    } else if let draftPosition {
+                        seek(draftPosition)
+                        self.draftPosition = nil
+                    }
+                }
+                .accessibilityLabel("播放进度")
+                .accessibilityValue("\(playbackClock(position)) / \(playbackClock(duration))")
+                Text(playbackClock(duration))
+                    .accessibilityHidden(true)
+            }
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(.secondary)
+            .frame(minHeight: 34)
+        }
     }
 }
 
@@ -2128,22 +2496,45 @@ private func markTime(_ seconds: Double) -> Int {
 
 private struct MarkList: View {
     @ObservedObject var model: ReaderModel
-    let jump: (Int) -> Void
+    let jump: (MarkPart) -> Void
     @Environment(\.dismiss) private var dismiss
+    @AppStorage("markRepeatCount") private var repeatCount = 3
 
     var body: some View {
         NavigationStack {
-            List(model.visibleMarks, id: \.self) { parts in
-                Button {
-                    jump(parts[0].time)
-                } label: {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(playbackClock(Double(parts[0].time) / 1000)).font(.caption.monospacedDigit())
-                        Text(parts.map(\.text).joined(separator: " ")).foregroundStyle(.primary)
+            List {
+                if !model.visibleMarks.isEmpty {
+                    Section {
+                        Stepper("每条标记 \(repeatCount) 遍", value: $repeatCount, in: 1...99)
+                            .disabled(model.activeMark != nil)
+                        if let status = model.markPlaybackStatus {
+                            Text(status)
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            Button(model.playing ? "暂停" : "继续播放") { model.togglePlayback() }
+                            Button("停止标记播放") { model.stopMarkPlayback() }
+                        } else {
+                            Button("播放所有标记", systemImage: "play.fill") { model.playAllMarks(count: repeatCount) }
+                                .disabled(model.audioDuration == nil)
+                        }
+                        if let notice = model.markPlaybackNotice {
+                            Text(notice).font(.footnote).foregroundStyle(.secondary)
+                        }
                     }
                 }
-                .swipeActions {
-                    Button("取消标记", role: .destructive) { model.editMarks { $0.remove(parts) } }
+                ForEach(model.visibleMarks, id: \.self) { parts in
+                    Button {
+                        jump(parts[0])
+                    } label: {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(playbackClock(Double(parts[0].time) / 1000)).font(.caption.monospacedDigit())
+                            Text(parts.map(\.text).joined(separator: " "))
+                                .foregroundStyle(model.activeMark == parts ? Color.accentColor : .primary)
+                        }
+                    }
+                    .swipeActions {
+                        Button("取消标记", role: .destructive) { model.editMarks { $0.remove(parts) } }
+                    }
                 }
             }
             .overlay {
@@ -2165,7 +2556,7 @@ private struct SelectableTranscriptText: UIViewRepresentable {
     let mark: (NSRange) -> Void
     let style: UIFont.TextStyle
     let color: UIColor
-    let play: () -> Void
+    let play: (Int?) -> Void
     let selectionChanged: (Coordinator, Bool) -> Void
     let selectionScrollChanged: (Coordinator, Bool) -> Void
 
@@ -2188,7 +2579,7 @@ private struct SelectableTranscriptText: UIViewRepresentable {
         view.delegate = context.coordinator
         context.coordinator.textView = view
 
-        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.playTapped))
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.playTapped(_:)))
         tap.delegate = context.coordinator
         tap.cancelsTouchesInView = false
         view.addGestureRecognizer(tap)
@@ -2247,11 +2638,11 @@ private struct SelectableTranscriptText: UIViewRepresentable {
         private weak var scrollPan: UIPanGestureRecognizer?
         private var scrolling = false
         private(set) var isSelected = false
-        var play: () -> Void
+        var play: (Int?) -> Void
         var selectionChanged: (Coordinator, Bool) -> Void
         var selectionScrollChanged: (Coordinator, Bool) -> Void
 
-        init(play: @escaping () -> Void, selectionChanged: @escaping (Coordinator, Bool) -> Void,
+        init(play: @escaping (Int?) -> Void, selectionChanged: @escaping (Coordinator, Bool) -> Void,
              selectionScrollChanged: @escaping (Coordinator, Bool) -> Void) {
             self.play = play
             self.selectionChanged = selectionChanged
@@ -2324,8 +2715,14 @@ private struct SelectableTranscriptText: UIViewRepresentable {
             otherGestureRecognizer.view === gestureRecognizer.view
         }
 
-        @objc func playTapped() {
-            if !isSelected { play() }
+        @objc func playTapped(_ tap: UITapGestureRecognizer) {
+            guard !isSelected, let view = textView else { return }
+            let point = tap.location(in: view)
+            let offset = view.characterRange(at: point).flatMap { range in
+                view.firstRect(for: range).contains(point)
+                    ? view.offset(from: view.beginningOfDocument, to: range.start) : nil
+            }
+            play(offset)
         }
     }
 }
