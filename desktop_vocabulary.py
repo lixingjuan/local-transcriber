@@ -843,6 +843,7 @@ class VocabularyWorkspace(SidebarSplitter):
     MAX_LOADED_WORDS = BATCH_SIZE * 3
     FILTER_DEBOUNCE_MS = 180
     BOOK_POSITION_ROLE = Qt.ItemDataRole.UserRole + 1
+    MASTERY_KEY_ROLE = Qt.ItemDataRole.UserRole + 2
 
     def __init__(self, context: VocabularyContext):
         super().__init__(Qt.Orientation.Horizontal)
@@ -957,6 +958,10 @@ class VocabularyWorkspace(SidebarSplitter):
         self.chapter_tree.itemClicked.connect(lambda item, _column: self._lookup_tree_word(item))
         self.words.currentTextChanged.connect(self._show_word)
         self.words.itemClicked.connect(lambda item: self._lookup_word(item.text()))
+        for view in (self.words, self.chapter_tree):
+            view.model().dataChanged.connect(
+                lambda index, _last, roles, view=view: self._mastery_changed(view, index, roles)
+            )
         self.words.installEventFilter(self)
         self.chapter_tree.installEventFilter(self)
         self.external_lookup.toggled.connect(self._change_lookup_mode)
@@ -1231,6 +1236,12 @@ class VocabularyWorkspace(SidebarSplitter):
                 chapters = self.store.chapter_words(dictionary_id)
             except (OSError, sqlite3.Error) as read_error:
                 error = read_error
+        mastered = None
+        if chapters:
+            try:
+                mastered = self.store.mastered_word_keys()
+            except (OSError, sqlite3.Error) as read_error:
+                self._show_mastery_error(f"无法读取掌握状态：{read_error}")
         order = "textbook" if book or (library is not None and library.has_chapters) else "alphabetical"
         if self.settings is not None:
             order = self.settings.value(self._chapter_order_key(), order)
@@ -1252,6 +1263,11 @@ class VocabularyWorkspace(SidebarSplitter):
                 word_positions = sorted(word_positions, key=lambda entry: entry[1].casefold())
             for position, word in word_positions:
                 item = QTreeWidgetItem(group, [word])
+                if mastered is not None:
+                    key = word_key(word)
+                    item.setData(0, self.MASTERY_KEY_ROLE, key)
+                    item.setCheckState(0, Qt.CheckState.Checked if key in mastered else Qt.CheckState.Unchecked)
+                    item.setToolTip(0, "勾选或取消掌握状态")
                 item.setData(0, Qt.ItemDataRole.UserRole, word)
                 item.setData(0, self.BOOK_POSITION_ROLE, position)
         self.chapter_tree.blockSignals(False)
@@ -1366,6 +1382,47 @@ class VocabularyWorkspace(SidebarSplitter):
     def _show_tree_word(self, item, _previous):
         self._show_word(item.text(0) if item is not None and item.parent() is not None else "")
 
+    def _insert_word_rows(self, row, words):
+        if not words:
+            return
+        mastered = self.store.mastered_word_keys()
+        for position, word in enumerate(words, row):
+            item = QListWidgetItem(word)
+            key = word_key(word)
+            item.setData(self.MASTERY_KEY_ROLE, key)
+            item.setCheckState(Qt.CheckState.Checked if key in mastered else Qt.CheckState.Unchecked)
+            item.setToolTip("勾选或取消掌握状态")
+            self.words.insertItem(position, item)
+
+    def _mastery_changed(self, view, index, roles):
+        role = Qt.ItemDataRole.CheckStateRole
+        if view.signalsBlocked() or role not in roles:
+            return
+        key = index.data(self.MASTERY_KEY_ROLE)
+        if not key:
+            return
+        model = view.model()
+        checked = index.data(role) == Qt.CheckState.Checked.value
+        with QSignalBlocker(view):
+            try:
+                self.store.set_mastered(key, checked)
+            except (OSError, sqlite3.Error) as error:
+                previous = Qt.CheckState.Unchecked if checked else Qt.CheckState.Checked
+                model.setData(index, previous.value, role)
+                self._show_mastery_error(f"无法保存掌握状态：{error}")
+                return
+            matches = model.match(
+                model.index(0, 0), self.MASTERY_KEY_ROLE, key, -1,
+                Qt.MatchFlag.MatchExactly | Qt.MatchFlag.MatchRecursive,
+            )
+            for match in matches:
+                if match != index:
+                    model.setData(match, index.data(role), role)
+
+    def _show_mastery_error(self, message):
+        self.lookup_status.setText(message)
+        self.lookup_status.show()
+
     def _append_words(self):
         dictionary_id = self.textbooks.currentData()
         if self._loading_words or dictionary_id is None or (self.words.count() and not self._has_next_words):
@@ -1390,8 +1447,8 @@ class VocabularyWorkspace(SidebarSplitter):
                 words = self.store.words(
                     dictionary_id, self.search.text().strip(), last.text() if last else "", self.BATCH_SIZE + 1,
                 )
+            self._insert_word_rows(self.words.count(), words[:self.BATCH_SIZE])
             self._has_next_words = len(words) > self.BATCH_SIZE
-            self.words.addItems(words[:self.BATCH_SIZE])
             overflow = self.words.count() - self.MAX_LOADED_WORDS
             if overflow > 0:
                 for _ in range(overflow):
@@ -1432,8 +1489,8 @@ class VocabularyWorkspace(SidebarSplitter):
                 words = self.store.words_before(
                     dictionary_id, self.search.text().strip(), first.text(), self.BATCH_SIZE + 1,
                 )
+            self._insert_word_rows(0, words[-self.BATCH_SIZE:])
             self._has_previous_words = len(words) > self.BATCH_SIZE
-            self.words.insertItems(0, words[-self.BATCH_SIZE:])
             overflow = self.words.count() - self.MAX_LOADED_WORDS
             if overflow > 0:
                 for _ in range(overflow):

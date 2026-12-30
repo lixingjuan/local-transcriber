@@ -13,7 +13,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QPoint, QProcess, QSettings, Qt, QTimer
 from PySide6.QtWidgets import (
-    QApplication, QDialogButtonBox, QLabel, QScrollArea, QVBoxLayout, QWidget,
+    QApplication, QDialogButtonBox, QLabel, QScrollArea, QStyle, QStyleOptionViewItem, QVBoxLayout, QWidget,
 )
 from PySide6.QtTest import QTest
 
@@ -462,6 +462,54 @@ class VocabularyPaginationTests(unittest.TestCase):
             self.assertTrue(workspace.chapter_order.isHidden())
             self.assertTrue(workspace.words.isVisible())
             self.assertEqual(workspace.words.count(), workspace.BATCH_SIZE)
+
+    def test_mastery_checkbox_shares_state_between_word_lists_and_chapters(self):
+        textbook = Path(self.temporary_directory.name) / "掌握状态.csv"
+        textbook.write_text(
+            "word,meaning,chapter\nword-0001,释义,第一章\nWORD-0001,释义,第二章\n",
+            encoding="utf-8",
+        )
+        textbook_id = self.store.import_file(textbook)
+
+        def click_checkbox(view, index):
+            option = QStyleOptionViewItem()
+            view.initViewItemOption(option)
+            view.itemDelegateForIndex(index).initStyleOption(option, index)
+            option.rect = view.visualRect(index)
+            indicator = view.style().subElementRect(QStyle.SubElement.SE_ItemViewItemCheckIndicator, option, view)
+            self.assertFalse(indicator.isEmpty())
+            QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=indicator.center())
+
+        with patch.object(WordDetail, "show_request"):
+            workspace = VocabularyWorkspace(self.context)
+            self.addCleanup(workspace.close)
+            workspace.resize(960, 600)
+            workspace.show()
+            workspace._refresh_textbooks(self.dictionary_id)
+            self.app.processEvents()
+            words = workspace.words
+            item = words.item(1)
+            self.assertEqual(item.checkState(), Qt.CheckState.Unchecked)
+            click_checkbox(words, words.indexFromItem(item))
+            self.assertEqual(item.checkState(), Qt.CheckState.Checked)
+            self.assertEqual(words.currentRow(), 0)
+            reopened_store = VocabularyStore(self.store.path)
+            self.assertEqual(reopened_store.mastered_word_keys(), {"word-0001"})
+
+            workspace.textbooks.setCurrentIndex(workspace.textbooks.findData(textbook_id))
+            tree = workspace.chapter_tree
+            tree.expandAll()
+            first = tree.topLevelItem(0).child(0)
+            second = tree.topLevelItem(1).child(0)
+            self.assertEqual(first.checkState(0), Qt.CheckState.Checked)
+            self.assertEqual(second.checkState(0), Qt.CheckState.Checked)
+            click_checkbox(tree, tree.indexFromItem(first))
+            self.assertEqual(first.checkState(0), Qt.CheckState.Unchecked)
+            self.assertEqual(second.checkState(0), Qt.CheckState.Unchecked)
+            self.assertEqual(reopened_store.mastered_word_keys(), set())
+
+            workspace.textbooks.setCurrentIndex(workspace.textbooks.findData(self.dictionary_id))
+            self.assertEqual(words.item(1).checkState(), Qt.CheckState.Unchecked)
 
     def test_chapter_order_is_saved_by_textbook_and_keeps_filtered_selection(self):
         root = Path(self.temporary_directory.name)

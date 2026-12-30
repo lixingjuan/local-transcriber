@@ -162,6 +162,9 @@ class VocabularyStore:
                     word TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 ) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS mastered_words (
+                    word_key TEXT PRIMARY KEY
+                ) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS word_notes (
                     word_key TEXT PRIMARY KEY,
                     headword TEXT NOT NULL,
@@ -289,6 +292,20 @@ class VocabularyStore:
             else:
                 db.execute("DELETE FROM favorite_words WHERE word_key = ?", (key,))
         return favorite
+
+    def mastered_word_keys(self) -> set[str]:
+        with closing(self.connect()) as db:
+            return {key for (key,) in db.execute("SELECT word_key FROM mastered_words")}
+
+    def set_mastered(self, word: str, mastered: bool) -> None:
+        key = word_key(word)
+        if not key:
+            return
+        with closing(self.connect()) as db, db:
+            if mastered:
+                db.execute("INSERT OR IGNORE INTO mastered_words VALUES (?)", (key,))
+            else:
+                db.execute("DELETE FROM mastered_words WHERE word_key = ?", (key,))
 
     def favorite_words(self, search: str, after: str, limit: int) -> list[str]:
         prefix = word_key(search).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"

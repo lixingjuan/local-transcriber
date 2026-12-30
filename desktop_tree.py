@@ -5,7 +5,7 @@ from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QPushButton, QSplitter, QSplitterHandle, QStyle, QStyledItemDelegate,
-    QStyleOptionButton, QTreeWidget, QTreeWidgetItem,
+    QStyleOptionButton, QStyleOptionViewItem, QTreeWidget, QTreeWidgetItem,
 )
 
 
@@ -171,6 +171,25 @@ class SidebarTree(QTreeWidget):
                            row.right() - 32 - text_depth * self.indentation() - row.left(), row.height())
         else:
             label = QRectF(text_leading, row.top(), row.right() - text_leading - 8, row.height())
+        if index.data(Qt.ItemDataRole.CheckStateRole) is not None:
+            check = QStyleOptionViewItem(option)
+            self.itemDelegateForIndex(index).initStyleOption(check, index)
+            check.rect = self.visualRect(index)
+            check.rect = self.style().subElementRect(
+                QStyle.SubElement.SE_ItemViewItemCheckIndicator, check, self,
+            )
+            check.state &= ~QStyle.StateFlag.State_HasFocus
+            check.state |= (
+                QStyle.StateFlag.State_On if check.checkState == Qt.CheckState.Checked
+                else QStyle.StateFlag.State_Off
+            )
+            self.style().drawPrimitive(
+                QStyle.PrimitiveElement.PE_IndicatorItemViewItemCheck, check, painter, self,
+            )
+            if rtl:
+                label.setRight(min(label.right(), check.rect.left() - 6))
+            else:
+                label.setLeft(max(label.left(), check.rect.right() + 6))
         font = QFont(option.font)
         font.setWeight(QFont.Weight.DemiBold if selected else QFont.Weight.Normal)
         painter.setFont(font)
