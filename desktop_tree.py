@@ -4,8 +4,8 @@ from PySide6.QtCore import QByteArray, QEasingCurve, QPointF, QRect, QRectF, QSi
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
-    QPushButton, QSplitter, QSplitterHandle, QStyle, QStyledItemDelegate,
-    QStyleOptionButton, QStyleOptionViewItem, QTreeWidget, QTreeWidgetItem,
+    QAbstractScrollArea, QPushButton, QSplitter, QSplitterHandle, QStyle, QStyledItemDelegate,
+    QStyleOptionButton, QStyleOptionViewItem, QTreeWidget, QTreeWidgetItem, QVBoxLayout,
 )
 
 
@@ -13,7 +13,7 @@ TREE_ANIMATION_MS = 220
 TREE_ROW_HEIGHT = 28
 SIDEBAR_LAYOUT_MARGINS = (12, 12, 12, 8)
 SIDEBAR_LAYOUT_SPACING = 7
-SIDEBAR_HANDLE_WIDTH = 9
+SIDEBAR_HANDLE_WIDTH = 1
 ROW_RADIUS = 10
 ROW_HOVER = QColor(0, 0, 0, 13)
 ROW_SELECTED = QColor(0, 0, 0, 20)
@@ -22,21 +22,37 @@ TEXT_PRIMARY = QColor("#303030")
 TEXT_SECONDARY = QColor("#5f6368")
 
 
+class SidebarLayout(QVBoxLayout):
+    """Inset controls and list content while letting scrollbars reach the divider."""
+
+    def __init__(self, parent) -> None:
+        super().__init__(parent)
+        _, top, _, bottom = SIDEBAR_LAYOUT_MARGINS
+        self.setContentsMargins(0, top, 0, bottom)
+        self.setSpacing(SIDEBAR_LAYOUT_SPACING)
+
+    def add_controls(self) -> QVBoxLayout:
+        left, _, right, _ = SIDEBAR_LAYOUT_MARGINS
+        controls = QVBoxLayout()
+        controls.setContentsMargins(left, 0, right, 0)
+        controls.setSpacing(self.spacing())
+        self.addLayout(controls)
+        return controls
+
+    def add_view(self, view: QAbstractScrollArea) -> None:
+        left, _, right, _ = SIDEBAR_LAYOUT_MARGINS
+        view.setViewportMargins(left, 0, right, 0)
+        self.addWidget(view, 1)
+
+
 class SidebarSplitterHandle(QSplitterHandle):
     """Keep the visible divider centered in its larger drag target."""
 
-    def enterEvent(self, event) -> None:  # type: ignore[no-untyped-def]
-        self.update()
-        super().enterEvent(event)
-
-    def leaveEvent(self, event) -> None:  # type: ignore[no-untyped-def]
-        self.update()
-        super().leaveEvent(event)
-
     def paintEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        if not self.splitter().draw_handle_divider:
+            return
         painter = QPainter(self)
-        color = QColor("#aeb7bd") if self.underMouse() else QColor("#cbd2d6")
-        painter.fillRect(self.width() // 2, 0, 1, self.height(), color)
+        painter.fillRect(self.width() // 2, 0, 1, self.height(), QColor("#cbd2d6"))
 
 
 class SidebarSplitter(QSplitter):
@@ -45,6 +61,7 @@ class SidebarSplitter(QSplitter):
     def __init__(self, orientation: Qt.Orientation, parent=None) -> None:
         super().__init__(orientation, parent)
         self.setHandleWidth(SIDEBAR_HANDLE_WIDTH)
+        self.draw_handle_divider = True
 
     def createHandle(self) -> QSplitterHandle:
         return SidebarSplitterHandle(self.orientation(), self)
@@ -130,6 +147,12 @@ class SidebarTree(QTreeWidget):
         self._animations: dict[int, QVariantAnimation] = {}
         self._target_expanded: dict[int, bool] = {}
         self._hovered_item: QTreeWidgetItem | None = None
+
+    def updateGeometries(self) -> None:
+        super().updateGeometries()
+        # QTreeView resets the viewport margins when it lays out its header.
+        left, _, right, _ = SIDEBAR_LAYOUT_MARGINS
+        self.setViewportMargins(left, 0, right, 0)
 
     def drawRow(self, painter, option, index):
         row = option.rect.adjusted(3, 1, -5, -1)

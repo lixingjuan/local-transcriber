@@ -6,11 +6,9 @@ import sqlite3
 
 from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QFont
-from PySide6.QtWidgets import (
-    QLabel, QLineEdit, QListWidget, QListWidgetItem, QVBoxLayout, QWidget,
-)
+from PySide6.QtWidgets import QLabel, QLineEdit, QListWidget, QListWidgetItem, QWidget
 
-from desktop_tree import SIDEBAR_LAYOUT_MARGINS, SIDEBAR_LAYOUT_SPACING, SidebarSplitter
+from desktop_tree import SidebarLayout, SidebarSplitter
 from desktop_vocabulary import VOCABULARY_STYLE, WordDetail
 from dictionary_search import WordSearchResult
 from vocabulary_context import VocabularyContext, WordDetailRequest
@@ -35,32 +33,31 @@ class DictionaryLookupWorkspace(SidebarSplitter):
         sidebar = QWidget()
         sidebar.setObjectName("vocabSidebar")
         sidebar.setMinimumWidth(240)
-        left = QVBoxLayout(sidebar)
-        left.setContentsMargins(*SIDEBAR_LAYOUT_MARGINS)
-        left.setSpacing(SIDEBAR_LAYOUT_SPACING)
+        left = SidebarLayout(sidebar)
+        controls = left.add_controls()
 
         heading = QLabel("全局查词")
         heading.setObjectName("vocabSectionHeading")
-        left.addWidget(heading)
+        controls.addWidget(heading)
 
         self.search = QLineEdit()
         self.search.setObjectName("vocabSearch")
         self.search.setAccessibleName("全局查词")
         self.search.setPlaceholderText("输入单词或词语搭配")
         self.search.setClearButtonEnabled(True)
-        left.addWidget(self.search)
+        controls.addWidget(self.search)
 
         self.status = QLabel()
         self.status.setObjectName("vocabSecondary")
         self.status.setWordWrap(True)
         self.status.hide()
-        left.addWidget(self.status)
+        controls.addWidget(self.status)
 
         self.results = QListWidget()
         self.results.setObjectName("vocabWords")
         self.results.setAccessibleName("生词本")
         self.results.setWordWrap(True)
-        left.addWidget(self.results, 1)
+        left.add_view(self.results)
         self.addWidget(sidebar)
 
         self.detail = WordDetail(context)

@@ -47,6 +47,7 @@ from PySide6.QtCore import (
     QStandardPaths,
     Qt,
     QThread,
+    QThreadPool,
     QTimer,
     QUrl,
     QVariantAnimation,
@@ -73,6 +74,8 @@ from PySide6.QtGui import (
 )
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QAbstractSpinBox,
     QApplication,
     QButtonGroup,
     QCheckBox,
@@ -101,9 +104,9 @@ from PySide6.QtWidgets import (
     QSlider,
     QSizePolicy,
     QSpinBox,
-    QSplitter,
     QStackedWidget,
     QStyle,
+    QStyleOptionButton,
     QStyleOptionComboBox,
     QStyledItemDelegate,
     QToolButton,
@@ -115,7 +118,7 @@ from desktop_notes import NotesWorkspace
 from desktop_dictionary import DictionaryLookupWorkspace
 from desktop_tree import (
     SIDEBAR_LAYOUT_MARGINS, SIDEBAR_LAYOUT_SPACING, TREE_ANIMATION_MS, SidebarSplitter,
-    TreeDisclosureButton, draw_tree_row_background,
+    SidebarSplitterHandle, TreeDisclosureButton, draw_disclosure_chevron, draw_tree_row_background,
 )
 from desktop_vocabulary import VocabularyWorkspace, WordDetailDialog
 from history_store import HistoryStore, TranscriptionRecord
@@ -377,25 +380,39 @@ class SoftBackground(QWidget):
 
 
 class SplitBackground(QWidget):
-    """Leave the sidebar open to the window material and paint the workspace white."""
+    """Paint the sidebar, workspace, and their dividers in window coordinates."""
 
     def __init__(self) -> None:
         super().__init__()
-        self._sidebar_width = 0
+        self._rail_width = 0
+        self._rail_top = 0
+        self._workspace_start: int | None = None
+        self._task_divider: int | None = None
 
-    def set_sidebar_width(self, width: int) -> None:
-        if width != self._sidebar_width:
-            self._sidebar_width = width
-            self.update()
+    def set_columns(
+        self, rail_width: int, rail_top: int, workspace_start: int | None,
+        task_divider: int | None,
+    ) -> None:
+        columns = (rail_width, rail_top, workspace_start, task_divider)
+        if columns == (self._rail_width, self._rail_top, self._workspace_start, self._task_divider):
+            return
+        self._rail_width, self._rail_top, self._workspace_start, self._task_divider = columns
+        self.update()
 
     def paintEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor(248, 250, 252, 45))
-        if self._sidebar_width < self.width():
-            workspace = self.rect().adjusted(self._sidebar_width, 0, 0, 0)
-            painter.fillRect(workspace, QColor("#ffffff"))
-            if self._sidebar_width:
-                painter.fillRect(self._sidebar_width, 0, 1, self.height(), QColor("#e9edf0"))
+        painter.fillRect(self.rect(), QColor("#fbfbfb"))
+        start = self._workspace_start
+        if start is not None and start < self.width():
+            painter.fillRect(self.rect().adjusted(start, 0, 0, 0), Qt.GlobalColor.white)
+        if self._task_divider is not None:
+            painter.fillRect(self.rect().adjusted(self._task_divider, 0, 0, 0), QColor("#fbfbfb"))
+        for divider in (start, self._task_divider):
+            if divider is not None and self._rail_width < divider < self.width():
+                painter.fillRect(divider, 0, 1, self.height(), QColor("#e6e6e6"))
+        if self._rail_width:
+            painter.fillRect(self._rail_width - 1, self._rail_top, 1,
+                             self.height() - self._rail_top, QColor("#eaeaea"))
 
 
 @lru_cache(maxsize=1)
@@ -436,34 +453,6 @@ def mac_title_bar_double_click_action() -> str:
 class _MacWindowFrame(ctypes.Structure):
     _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double),
                 ("width", ctypes.c_double), ("height", ctypes.c_double)]
-
-
-def _install_mac_sidebar_material(widget: QWidget) -> int | None:
-    objc = _mac_objc_runtime()
-    pointer = ctypes.c_void_p
-    register = objc.sel_registerName
-    send = ctypes.CFUNCTYPE(pointer, pointer, pointer)(("objc_msgSend", objc))
-    set_int = ctypes.CFUNCTYPE(None, pointer, pointer, ctypes.c_long)(("objc_msgSend", objc))
-    add_below = ctypes.CFUNCTYPE(None, pointer, pointer, pointer, ctypes.c_long,
-                                 pointer)(("objc_msgSend", objc))
-    init_frame = ctypes.CFUNCTYPE(pointer, pointer, pointer, _MacWindowFrame)(("objc_msgSend", objc))
-
-    content = int(widget.winId())
-    parent = send(content, register(b"superview"))
-    if not parent:
-        return None
-    material = send(objc.objc_getClass(b"NSVisualEffectView"), register(b"alloc"))
-    frame = _MacWindowFrame(0, 0, widget.width(), widget.height())
-    material = init_frame(material, register(b"initWithFrame:"), frame)
-    if not material:
-        return None
-    set_int(material, register(b"setMaterial:"), 7)  # NSVisualEffectMaterialSidebar
-    set_int(material, register(b"setBlendingMode:"), 0)  # BehindWindow
-    set_int(material, register(b"setAutoresizingMask:"), (1 << 1) | (1 << 4))  # Width, height
-    add_below(parent, register(b"addSubview:positioned:relativeTo:"), material, -1, content)
-    release = ctypes.CFUNCTYPE(None, pointer, pointer)(("objc_msgSend", objc))
-    release(material, register(b"release"))
-    return material
 
 
 def _set_mac_window_frame(widget: QWidget, target: QRect) -> None:
@@ -684,8 +673,13 @@ class PlayerPanel(QFrame):
 
     def _arrange_controls(self) -> None:
         groups = (self._timeline, self._transport, self._options)
-        required_width = sum(group.minimumSize().width() for group in groups) + 2 * self._controls.horizontalSpacing()
+        timeline_width, transport_width, options_width = (group.minimumSize().width() for group in groups)
+        spacing = self._controls.horizontalSpacing()
+        required_width = timeline_width + transport_width + options_width + 2 * spacing
         margins = self.layout().contentsMargins()
+        # Allow the splitter to shrink the player to its two-row layout.
+        self.setMinimumWidth(max(timeline_width, transport_width + options_width + spacing)
+                             + margins.left() + margins.right())
         stacked = self.contentsRect().width() - margins.left() - margins.right() < required_width
         if stacked == self._stacked:
             return
@@ -694,7 +688,7 @@ class PlayerPanel(QFrame):
             self._controls.removeItem(group)
         if stacked:
             self._controls.addLayout(self._timeline, 0, 0, 1, 3)
-            self._controls.addLayout(self._transport, 1, 1)
+            self._controls.addLayout(self._transport, 1, 0, 1, 2, Qt.AlignmentFlag.AlignRight)
             self._controls.addLayout(self._options, 1, 2)
         else:
             for column, group in enumerate(groups):
@@ -817,6 +811,57 @@ class ElidedLabel(QLabel):
             width,
         )
         super().setText(visible)
+
+
+class ReaderTitleButton(PointerButton):
+    """Keep the record title and its menu together as the reader narrows."""
+
+    _icon_spacing = 8
+
+    def fullText(self) -> str:
+        return self.text()
+
+    def setText(self, text: str) -> None:
+        super().setText(text)
+        self.setToolTip(text)
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(38, self.sizeHint().height())
+
+    def sizeHint(self) -> QSize:
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        width = option.fontMetrics.horizontalAdvance(option.text) + self._icon_spacing + option.iconSize.width()
+        return self.style().sizeFromContents(
+            QStyle.ContentsType.CT_PushButton, option,
+            QSize(width, max(option.fontMetrics.height(), option.iconSize.height())), self,
+        )
+
+    def paintEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        style = self.style()
+        contents = style.subElementRect(QStyle.SubElement.SE_PushButtonContents, option, self)
+        icon_width = option.iconSize.width()
+        label = option.fontMetrics.elidedText(
+            option.text, Qt.TextElideMode.ElideRight,
+            max(0, contents.width() - icon_width - self._icon_spacing),
+        )
+        label_width = option.fontMetrics.horizontalAdvance(label)
+        spacing = self._icon_spacing if label else 0
+        x = contents.x() + (contents.width() - label_width - spacing - icon_width) // 2
+        label_rect = QRect(x, contents.y(), label_width, contents.height())
+        icon_rect = QRect(x + label_width + spacing,
+                          contents.y() + (contents.height() - option.iconSize.height()) // 2,
+                          icon_width, option.iconSize.height())
+
+        option.text = ""
+        option.icon = QIcon()
+        painter = QPainter(self)
+        style.drawControl(QStyle.ControlElement.CE_PushButton, option, painter, self)
+        painter.setPen(option.palette.color(QPalette.ColorRole.ButtonText))
+        painter.drawText(label_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, label)
+        self.icon().paint(painter, icon_rect)
 
 
 class LinkMetadataWorker(QObject):
@@ -1534,7 +1579,8 @@ def sidebar_icon(*, integrated: bool = False) -> QIcon:
 
 def workspace_icon(workspace: str) -> QIcon:
     icon = QIcon()
-    for state, color in ((QIcon.State.Off, "#536270"), (QIcon.State.On, "#1c5883")):
+    active_color = "#303a45" if workspace == "tasks" else "#1c5883"
+    for state, color in ((QIcon.State.Off, "#536270"), (QIcon.State.On, active_color)):
         pixmap = QPixmap(40, 40)
         pixmap.setDevicePixelRatio(2)
         pixmap.fill(Qt.GlobalColor.transparent)
@@ -1554,6 +1600,10 @@ def workspace_icon(workspace: str) -> QIcon:
         elif workspace == "dictionary":
             painter.drawEllipse(QRectF(3, 3, 10.5, 10.5))
             painter.drawLine(QPointF(12, 12), QPointF(17, 17))
+        elif workspace == "tasks":
+            for y in (5, 10, 15):
+                painter.drawPoint(QPointF(4, y))
+                painter.drawLine(QPointF(8, y), QPointF(16, y))
         else:
             arch = QPainterPath(QPointF(3.5, 12))
             arch.cubicTo(3.5, 1.5, 16.5, 1.5, 16.5, 12)
@@ -1565,7 +1615,7 @@ def workspace_icon(workspace: str) -> QIcon:
     return icon
 
 
-def transport_icon(action: str) -> QIcon:
+def transport_icon(action: str, *, color: str | None = None) -> QIcon:
     pixmap = QPixmap(36, 36)
     pixmap.setDevicePixelRatio(2)
     pixmap.fill(Qt.GlobalColor.transparent)
@@ -1573,13 +1623,15 @@ def transport_icon(action: str) -> QIcon:
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.setPen(Qt.PenStyle.NoPen)
     primary = action in ("play", "pause")
-    painter.setBrush(QColor("#ffffff" if primary else "#34404d"))
+    painter.setBrush(QColor(color or ("#ffffff" if primary else "#34404d")))
     if action == "settings":
         for x in (4, 9, 14):
             painter.drawEllipse(QPointF(x, 9), 1.25, 1.25)
     elif action == "pause":
         for x in (4.5, 10.5):
             painter.drawRoundedRect(QRectF(x, 3.5, 3, 11), 0.8, 0.8)
+    elif action == "stop":
+        painter.drawRoundedRect(QRectF(4.5, 4.5, 9, 9), 1.2, 1.2)
     else:
         if action == "previous":
             painter.translate(18, 0)
@@ -1724,6 +1776,28 @@ class InteractiveHistoryList(QListWidget):
         super().leaveEvent(event)
 
 
+def show_when_scrolled(view: QListWidget, decoration: QWidget) -> None:
+    scrollbar = view.verticalScrollBar()
+
+    def update_visibility() -> None:
+        decoration.setVisible(scrollbar.value() > scrollbar.minimum())
+
+    scrollbar.valueChanged.connect(update_visibility)
+    scrollbar.rangeChanged.connect(update_visibility)
+    update_visibility()
+
+
+def scroll_top_separator(view: QListWidget) -> QFrame:
+    separator = QFrame()
+    separator.setObjectName("scrollTopSeparator")
+    separator.setFixedHeight(1)
+    policy = separator.sizePolicy()
+    policy.setRetainSizeWhenHidden(True)
+    separator.setSizePolicy(policy)
+    show_when_scrolled(view, separator)
+    return separator
+
+
 class HistoryLibrary(QWidget):
     open_requested = Signal(str)
     retranscribe_requested = Signal(str)
@@ -1742,8 +1816,13 @@ class HistoryLibrary(QWidget):
         self._mark_counts: dict[str, int] = {}
         self._records: list[TranscriptionRecord] = []
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(*SIDEBAR_LAYOUT_MARGINS)
-        layout.setSpacing(SIDEBAR_LAYOUT_SPACING)
+        left, top, right, bottom = SIDEBAR_LAYOUT_MARGINS
+        layout.setContentsMargins(0, top, 0, bottom)
+        layout.setSpacing(0)
+        history_controls = QVBoxLayout()
+        history_controls.setContentsMargins(left, 0, right, SIDEBAR_LAYOUT_SPACING - 1)
+        history_controls.setSpacing(SIDEBAR_LAYOUT_SPACING)
+        layout.addLayout(history_controls)
         title = QLabel("转写记录")
         title.setObjectName("historyHeading")
         self.new_transcription_button = PointerButton("新建转写")
@@ -1765,7 +1844,7 @@ class HistoryLibrary(QWidget):
         heading.addWidget(title)
         heading.addStretch()
         heading.addWidget(self.new_transcription_button)
-        layout.addLayout(heading)
+        history_controls.addLayout(heading)
         self._records: list[TranscriptionRecord] = []
         self._cloud_folders: dict[str, Path] = {}
         self._folders: set[tuple[str, ...]] = set()
@@ -1775,7 +1854,7 @@ class HistoryLibrary(QWidget):
         self.search.setPlaceholderText("搜索节目或文件")
         self.search.setAccessibleName("搜索转写记录")
         self.search.textChanged.connect(self._search_changed)
-        layout.addWidget(self.search)
+        history_controls.addWidget(self.search)
         self.source_filter = CleanComboBox()
         self.source_filter.setObjectName("historyFilter")
         self.source_filter.setAccessibleName("按节目筛选")
@@ -1784,10 +1863,11 @@ class HistoryLibrary(QWidget):
             self.source_filter.addItem(f"BBC · {programme.title}", programme.slug)
         self.source_filter.addItem("其他转写", "other")
         self.source_filter.currentIndexChanged.connect(self._filter_records)
-        layout.addWidget(self.source_filter)
+        history_controls.addWidget(self.source_filter)
 
         self.record_list = InteractiveHistoryList()
         self.record_list.setObjectName("historyList")
+        self.record_list.setViewportMargins(left, 0, 12, 0)
         self.record_list.setAlternatingRowColors(False)
         self.record_list.setMouseTracking(True)
         self.record_list.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
@@ -1797,6 +1877,7 @@ class HistoryLibrary(QWidget):
         self.record_list.itemActivated.connect(self._open_item)
         self.record_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.record_list.customContextMenuRequested.connect(self._record_menu)
+        layout.addWidget(scroll_top_separator(self.record_list))
         layout.addWidget(self.record_list, 1)
         self.set_records(records)
 
@@ -2254,7 +2335,6 @@ class MainWindow(QMainWindow):
             self.setAttribute(Qt.WidgetAttribute.WA_ContentsMarginsRespectsSafeArea, False)
             self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
             self.setProperty("macSplitBackground", True)
-            self._mac_sidebar_material = None
         icon_path = (
             Path(__file__).resolve().parent / "macos" / "assets" / "AppIcon.png"
         )
@@ -2331,8 +2411,12 @@ class MainWindow(QMainWindow):
         self.new_transcription_button = self.library.new_transcription_button
         self.new_transcription_button.clicked.connect(self._show_new_transcription)
         self.task_button = PointerButton("转写任务")
-        self.task_button.setObjectName("softButton")
-        self.task_button.setEnabled(False)
+        self.task_button.setObjectName("taskToggle")
+        self.task_button.setAccessibleName("转写任务")
+        self.task_button.setToolTip("转写任务")
+        self.task_button.setIcon(workspace_icon("tasks"))
+        self.task_button.setIconSize(QSize(16, 16))
+        self.task_button.setFixedHeight(28)
         self.task_button.setCheckable(True)
         self.task_button.clicked.connect(self._set_details_visible)
         self.header_title = ElidedLabel()
@@ -2353,17 +2437,18 @@ class MainWindow(QMainWindow):
             navigation.addWidget(self._header_title_inset)
             self.header_title.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
             outer.insertWidget(0, header)
-            self.main_area.installEventFilter(self)
         else:
             navigation.setContentsMargins(0, 0, 16, 0)
             main_layout.addLayout(navigation)
         navigation.addWidget(self.header_title, 1)
+        if self._integrated_mac_title_bar:
+            navigation.addStretch(0)
         navigation.addWidget(self.task_button)
         self._build_workspace_navigation(outer)
 
         self.page_stack = QStackedWidget()
         self.page_stack.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
-        self.task_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.task_splitter = SidebarSplitter(Qt.Orientation.Horizontal)
         self.task_splitter.setChildrenCollapsible(False)
         content_column = QWidget()
         content_layout = QVBoxLayout(content_column)
@@ -2537,6 +2622,7 @@ class MainWindow(QMainWindow):
         self.auto_speakers.setChecked(True)
         self.auto_speakers.toggled.connect(self._toggle_speaker_count)
         self.speaker_count = QSpinBox()
+        self.speaker_count.setObjectName("speakerCount")
         self.speaker_count.setAccessibleName("说话人数")
         speaker_label.setBuddy(self.speaker_count)
         self.speaker_count.setRange(1, 20)
@@ -2612,10 +2698,12 @@ class MainWindow(QMainWindow):
         self.cancel_setup_button.clicked.connect(self._clear_source)
 
         self.cancel_button = PointerButton("停止转写")
+        self.cancel_button.setObjectName("taskAction")
         self.cancel_button.setVisible(False)
         self.cancel_button.clicked.connect(self.cancel_transcription)
 
         self.progress = QProgressBar()
+        self.progress.setFixedHeight(5)
         self.progress.setRange(0, 0)
         self.progress.setVisible(False)
 
@@ -2638,85 +2726,100 @@ class MainWindow(QMainWindow):
         workspace_layout.addStretch()
 
         self.open_output_button = PointerButton("在 Finder 中显示")
-        self.open_output_button.setObjectName("softButton")
+        self.open_output_button.setObjectName("taskAction")
         self.open_output_button.setVisible(False)
         self.open_output_button.clicked.connect(self.open_output_dir)
 
-        self.activity_page = QWidget()
-        activity_layout = QVBoxLayout(self.activity_page)
-        activity_layout.setContentsMargins(0, 4, 0, 0)
-        activity_layout.setSpacing(14)
-        stage_title = QLabel("处理进度")
-        stage_title.setObjectName("sectionTitle")
         self.stage_timeline = QLabel()
         self.stage_timeline.setObjectName("stageTimeline")
         self.stage_timeline.setWordWrap(True)
-        activity_layout.addWidget(stage_title)
-        activity_layout.addWidget(self.stage_timeline)
-
-        log_title = QLabel("处理记录")
-        log_title.setObjectName("sectionTitle")
-        activity_layout.addWidget(log_title)
-
         self.log_edit = QPlainTextEdit()
+        self.log_edit.setObjectName("taskLog")
         self.log_edit.setReadOnly(True)
         self.log_edit.setPlaceholderText("开始后将在这里显示处理状态…")
-        activity_layout.addWidget(self.log_edit, 1)
         self.page_stack.addWidget(self.workspace_page)
 
-        # Running/completed state: use the full window for progress and results.
         self.execution_page = QFrame()
         self.execution_page.setObjectName("executionPanel")
-        execution_layout = QVBoxLayout(self.execution_page)
-        execution_layout.setContentsMargins(14, 16, 14, 16)
-        execution_layout.setSpacing(16)
+        panel_layout = QVBoxLayout(self.execution_page)
+        panel_layout.setContentsMargins(0, 0, 0, 0)
+        panel_layout.setSpacing(0)
+        panel_heading = QLabel("转写任务")
+        panel_heading.setObjectName("taskPanelHeading")
+        panel_layout.addWidget(panel_heading)
+        self.task_pages = QStackedWidget()
+        panel_layout.addWidget(self.task_pages, 1)
+        self.empty_task_page = QLabel("暂无转写任务")
+        self.empty_task_page.setObjectName("taskEmpty")
+        self.empty_task_page.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.task_pages.addWidget(self.empty_task_page)
+        self.task_details = QWidget()
+        execution_layout = QVBoxLayout(self.task_details)
+        execution_layout.setContentsMargins(16, 12, 16, 12)
+        execution_layout.setSpacing(9)
 
-        execution_header = QHBoxLayout()
-        execution_heading_box = QVBoxLayout()
+        self.execution_source_name = QLabel()
+        self.execution_source_name.setObjectName("sourceName")
+        self.execution_source_name.setTextFormat(Qt.TextFormat.PlainText)
+        self.execution_source_name.setWordWrap(True)
         self.execution_title = QLabel("正在准备")
-        self.execution_title.setObjectName("workspaceHeading")
+        self.execution_title.setObjectName("sectionTitle")
+        self.execution_title.setWordWrap(True)
         self.execution_description = QLabel("请保持应用运行；所有语音识别均在本机完成。")
         self.execution_description.setObjectName("secondaryText")
+        self.execution_description.setTextFormat(Qt.TextFormat.PlainText)
         self.execution_description.setWordWrap(True)
-        execution_heading_box.addWidget(self.execution_title)
-        execution_heading_box.addWidget(self.execution_description)
-        execution_header.addLayout(execution_heading_box, 1)
+        self.execution_config_summary = QLabel()
+        self.execution_config_summary.setObjectName("tertiaryText")
+        self.execution_config_summary.setTextFormat(Qt.TextFormat.PlainText)
+        self.execution_config_summary.setWordWrap(True)
+        execution_layout.addWidget(self.execution_source_name)
+        execution_layout.addWidget(self.execution_title)
+        execution_layout.addWidget(self.execution_description)
+        execution_layout.addWidget(self.execution_config_summary)
+        execution_layout.addWidget(self.progress)
+        execution_layout.addWidget(self.stage_timeline)
 
         self.back_to_settings_button = PointerButton("调整设置")
-        self.back_to_settings_button.setObjectName("softButton")
+        self.back_to_settings_button.setObjectName("taskAction")
         self.back_to_settings_button.setVisible(False)
         self.back_to_settings_button.clicked.connect(self._return_to_settings)
         self.new_task_button = PointerButton("转写其他文件")
-        self.new_task_button.setObjectName("softButton")
+        self.new_task_button.setObjectName("taskAction")
         self.new_task_button.setVisible(False)
         self.new_task_button.clicked.connect(self._show_new_transcription)
-        execution_layout.addLayout(execution_header)
         execution_actions = QGridLayout()
-        execution_actions.addWidget(self.cancel_button, 0, 0, 1, 2)
-        execution_actions.addWidget(self.back_to_settings_button, 0, 0)
-        execution_actions.addWidget(self.new_task_button, 0, 1)
-        execution_actions.addWidget(self.open_output_button, 1, 0, 1, 2)
+        execution_actions.setSpacing(6)
+        left_aligned = Qt.AlignmentFlag.AlignLeft
+        execution_actions.addWidget(self.cancel_button, 0, 0, 1, 2, left_aligned)
+        execution_actions.addWidget(self.back_to_settings_button, 0, 0, alignment=left_aligned)
+        execution_actions.addWidget(self.new_task_button, 0, 1, alignment=left_aligned)
+        execution_actions.addWidget(self.open_output_button, 1, 0, 1, 2, left_aligned)
+        execution_actions.setColumnStretch(2, 1)
         execution_layout.addLayout(execution_actions)
 
-        task_summary = QFrame()
-        task_summary.setObjectName("taskSummary")
-        task_summary_layout = QVBoxLayout(task_summary)
-        task_summary_layout.setContentsMargins(14, 11, 14, 11)
-        self.execution_source_name = QLabel()
-        self.execution_source_name.setObjectName("sourceName")
-        self.execution_source_name.setWordWrap(True)
-        self.execution_config_summary = QLabel()
-        self.execution_config_summary.setObjectName("secondaryText")
-        self.execution_config_summary.setAlignment(Qt.AlignmentFlag.AlignRight)
-        self.execution_config_summary.setWordWrap(True)
-        task_summary_layout.addWidget(self.execution_source_name)
-        task_summary_layout.addWidget(self.execution_config_summary)
-        execution_layout.addWidget(task_summary)
-        execution_layout.addWidget(self.progress)
-        execution_layout.addWidget(self.activity_page, 1)
+        self.task_queue_heading = QLabel("排队中")
+        self.task_queue_heading.setObjectName("taskSectionHeading")
+        self.task_queue_heading.hide()
+        execution_layout.addWidget(self.task_queue_heading)
+        self.task_queue = QListWidget()
+        self.task_queue.setObjectName("taskQueue")
+        self.task_queue.setAccessibleName("排队中的转写任务")
+        self.task_queue.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.task_queue.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.task_queue.hide()
+        execution_layout.addWidget(self.task_queue)
+
+        log_title = QLabel("处理记录")
+        log_title.setObjectName("taskSectionHeading")
+        execution_layout.addWidget(log_title)
+        execution_layout.addWidget(self.log_edit, 1)
+        self.task_pages.addWidget(self.task_details)
         self.task_splitter.addWidget(self.execution_page)
         self.task_splitter.setStretchFactor(0, 1)
         self.execution_page.hide()
+        if self._integrated_mac_title_bar:
+            self._register_mac_divider(self.task_splitter)
 
         # Completed state: read the transcript and navigate the original audio.
         self.reader_page = QFrame()
@@ -2732,19 +2835,24 @@ class MainWindow(QMainWindow):
         self.reader_content.setObjectName("readerContent")
         self.reader_stack.addWidget(self.reader_content)
         reader_layout = QVBoxLayout(self.reader_content)
-        reader_layout.setContentsMargins(22, 18, 22, 8)
-        reader_layout.setSpacing(9)
+        reader_layout.setContentsMargins(0, 18, 0, 8)
+        reader_layout.setSpacing(0)
+        reader_controls = QVBoxLayout()
+        reader_controls.setContentsMargins(22, 0, 22, 8)
+        reader_controls.setSpacing(9)
+        reader_layout.addLayout(reader_controls)
 
-        self.reader_title = ElidedLabel("转写结果")
+        self.reader_title = ReaderTitleButton("转写结果")
         self.reader_title.setObjectName("readerTitle")
         self.reader_description = QLabel()
         self.reader_description.setObjectName("secondaryText")
         self.reader_description.setWordWrap(True)
         self.reader_description.hide()
         reader_heading = QHBoxLayout()
-        reader_heading.addWidget(self.reader_title, 1)
-        reader_layout.addLayout(reader_heading)
-        reader_layout.addWidget(self.reader_description)
+        reader_heading.addWidget(self.reader_title)
+        reader_heading.addStretch(1)
+        reader_controls.addLayout(reader_heading)
+        reader_controls.addWidget(self.reader_description)
 
         self.reader_play_button = PointerButton("播放此记录")
         self.reader_play_button.setObjectName("readerPlayButton")
@@ -2755,10 +2863,17 @@ class MainWindow(QMainWindow):
         self.translation_button.clicked.connect(self._translate_preview)
         self.translation_button.hide()
         reader_actions.addWidget(self.translation_button)
-        self.reader_more_button = PointerButton("更多")
-        self.reader_more_button.setObjectName("readerAction")
-        reader_more_menu = QMenu(self.reader_more_button)
-        self.reader_more_button.setMenu(reader_more_menu)
+        chevron = QPixmap(20, 20)
+        chevron.setDevicePixelRatio(2)
+        chevron.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(chevron)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        draw_disclosure_chevron(painter, QPointF(5, 5), expanded=True)
+        painter.end()
+        self.reader_title.setIcon(QIcon(chevron))
+        self.reader_title.setIconSize(QSize(10, 10))
+        reader_more_menu = QMenu(self.reader_title)
+        self.reader_title.setMenu(reader_more_menu)
         self.bbc_resource_actions = {}
         for key, label in (
             ("worksheet_url", "BBC 练习题"), ("transcript_url", "英文原稿"),
@@ -2774,15 +2889,16 @@ class MainWindow(QMainWindow):
         self.reader_resource_separator.setVisible(False)
         self.reader_output_action = reader_more_menu.addAction("在 Finder 中显示", self._open_reader_output_dir)
         self.reader_output_action.setEnabled(False)
-        reader_layout.addLayout(reader_actions)
+        reader_controls.addLayout(reader_actions)
         self.translation_status = QLabel()
         self.translation_status.setObjectName("secondaryText")
         self.translation_status.setWordWrap(True)
         self.translation_status.hide()
-        reader_layout.addWidget(self.translation_status)
+        reader_controls.addWidget(self.translation_status)
 
         self.transcript_list = SelectableSubtitles()
         self.transcript_list.setObjectName("transcriptList")
+        self.transcript_list.setViewportMargins(22, 0, 12, 0)
         self.transcript_list.setWordWrap(True)
         self.transcript_list.setSelectionMode(
             QListWidget.SelectionMode.SingleSelection
@@ -2801,33 +2917,55 @@ class MainWindow(QMainWindow):
         self.marks_button.setObjectName("readerAction")
         self.marks_button.setCheckable(True)
         reader_heading.addWidget(self.marks_button)
-        reader_heading.addWidget(self.reader_more_button)
         self.return_to_playback_button = PointerButton("回到播放位置")
-        self.return_to_playback_button.setObjectName("readerAction")
+        self.return_to_playback_button.setObjectName("returnToPlayback")
         self.return_to_playback_button.clicked.connect(self._return_to_playback)
         self.return_to_playback_button.hide()
-        reader_actions.addWidget(self.return_to_playback_button)
         self.marks_panel = QFrame()
-        self.marks_panel.setMinimumWidth(210)
+        self.marks_panel.setMinimumWidth(244)
         self.marks_panel.setMaximumWidth(300)
         marks_layout = QVBoxLayout(self.marks_panel)
         marks_layout.setContentsMargins(0, 0, 0, 0)
-        self.play_marks_button = PointerButton("播放所有标记")
-        self.play_marks_button.setEnabled(False)
-        self.play_marks_button.clicked.connect(self._toggle_mark_playback)
-        marks_layout.addWidget(self.play_marks_button)
+        marks_layout.setSpacing(8)
         mark_options = QHBoxLayout()
-        mark_count_label = QLabel("每条标记")
+        mark_options.setSpacing(6)
+        mark_count_label = QLabel("单句播放次数")
+        mark_count_label.setObjectName("secondaryText")
+        repeat_field = QFrame()
+        repeat_field.setObjectName("markRepeatField")
+        repeat_field.setFixedSize(44, 28)
+        repeat_layout = QHBoxLayout(repeat_field)
+        repeat_layout.setContentsMargins(2, 1, 2, 1)
         self.mark_repeat_count = QSpinBox()
+        self.mark_repeat_count.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.mark_repeat_count.setFrame(False)
+        repeat_editor = self.mark_repeat_count.lineEdit()
+        repeat_editor.setFrame(False)
+        repeat_editor.setStyleSheet("""
+            QLineEdit {
+                color: #30343a; background: transparent; border: none; padding: 0; font-size: 12px;
+            }
+            QLineEdit:disabled { color: #858991; }
+        """)
+        self.mark_repeat_count.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.mark_repeat_count.setRange(1, 99)
         self.mark_repeat_count.setValue(self.settings.value("markRepeatCount", 3, type=int))
-        self.mark_repeat_count.setSuffix(" 遍")
-        self.mark_repeat_count.setAccessibleName("每条标记播放次数")
+        self.mark_repeat_count.setAccessibleName(mark_count_label.text())
+        self.mark_repeat_count.setToolTip("输入 1 到 99，也可用上下方向键调整")
         self.mark_repeat_count.valueChanged.connect(lambda count: self.settings.setValue("markRepeatCount", count))
+        repeat_layout.addWidget(self.mark_repeat_count)
         mark_count_label.setBuddy(self.mark_repeat_count)
+        self.play_marks_button = PointerButton("播放所有标记")
+        self.play_marks_button.setObjectName("playMarksButton")
+        self.play_marks_button.setIcon(transport_icon("play", color="#34404d"))
+        self.play_marks_button.setIconSize(QSize(14, 14))
+        self.play_marks_button.setFixedHeight(28)
+        self.play_marks_button.setEnabled(False)
+        self.play_marks_button.clicked.connect(self._toggle_mark_playback)
         mark_options.addWidget(mark_count_label)
-        mark_options.addWidget(self.mark_repeat_count)
-        mark_options.addStretch()
+        mark_options.addWidget(repeat_field)
+        mark_options.addWidget(self.play_marks_button)
+        mark_options.addStretch(1)
         marks_layout.addLayout(mark_options)
         self.mark_playback_notice = QLabel()
         self.mark_playback_notice.setObjectName("secondaryText")
@@ -2848,9 +2986,28 @@ class MainWindow(QMainWindow):
         marks_layout.addWidget(self.marks_list, 1)
         self.marks_panel.hide()
         self.marks_button.toggled.connect(self.marks_panel.setVisible)
+        transcript_pane = QGridLayout()
+        transcript_pane.addWidget(self.transcript_list, 0, 0)
+        scroll_fade = QFrame()
+        scroll_fade.setObjectName("transcriptScrollFade")
+        scroll_fade.setFixedHeight(25)
+        scroll_fade.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        fade_overlay = QVBoxLayout()
+        fade_overlay.setContentsMargins(0, 0, 8, 0)
+        fade_overlay.addWidget(scroll_fade)
+        fade_overlay.addStretch()
+        transcript_pane.addLayout(fade_overlay, 0, 0)
+        show_when_scrolled(self.transcript_list, scroll_fade)
+        # Overlay the follow control so showing it leaves both columns in place.
+        transcript_pane.addWidget(self.return_to_playback_button, 0, 0,
+                                  Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignRight)
         subtitles_layout = QHBoxLayout()
-        subtitles_layout.addWidget(self.transcript_list, 1)
+        subtitles_layout.setSpacing(5)
+        subtitles_layout.addLayout(transcript_pane, 1)
         subtitles_layout.addWidget(self.marks_panel)
+        self.marks_button.toggled.connect(
+            lambda visible: subtitles_layout.setContentsMargins(0, 0, 22 if visible else 0, 0)
+        )
         reader_layout.addLayout(subtitles_layout, 1)
 
         self.playing_title = ElidedLabel("未载入音频")
@@ -2946,6 +3103,12 @@ class MainWindow(QMainWindow):
         )
         self.play_pause_shortcut.setAutoRepeat(False)
         self.play_pause_shortcut.activated.connect(self._toggle_playback)
+        self.history_play_pause_shortcut = QShortcut(
+            QKeySequence(Qt.Key.Key_Space), self.library.record_list
+        )
+        self.history_play_pause_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+        self.history_play_pause_shortcut.setAutoRepeat(False)
+        self.history_play_pause_shortcut.activated.connect(self._toggle_playback)
         self.page_stack.addWidget(self.reader_page)
         self.page_stack.setCurrentWidget(self.reader_page)
         self.page_stack.currentChanged.connect(self._update_reader_playback_context)
@@ -2958,9 +3121,6 @@ class MainWindow(QMainWindow):
             QMainWindow[macSplitBackground="true"] { background: transparent; }
             QWidget#macTitleBar QPushButton#sidebarToggle { background: transparent; }
             QWidget#macTitleBar QPushButton#sidebarToggle:hover { background: #e6f0f8; }
-            QWidget#macTitleBar QPushButton#softButton:disabled {
-                color: #64707b; background: transparent; border-color: transparent;
-            }
             QToolButton#workspaceButton {
                 background: transparent; color: #536270; border: 1px solid transparent;
                 border-radius: 9px; font-size: 11px; padding: 3px 0;
@@ -2969,6 +3129,7 @@ class MainWindow(QMainWindow):
             QToolButton#workspaceButton:checked { background: rgba(45, 114, 160, 28); color: #1c5883; }
             QToolButton#workspaceButton:focus { border-color: #7daed6; }
             QWidget#workspaceRail { border-right: 1px solid rgba(43, 58, 68, 20); }
+            QMainWindow[macSplitBackground="true"] QWidget#workspaceRail { border: none; }
             QLabel#notesHeading { color: #202831; font-size: 17px; font-weight: 600; padding: 0 3px 3px; }
             QPushButton#notesRefresh {
                 background: transparent; color: #626262; border: 1px solid transparent;
@@ -3009,30 +3170,55 @@ class MainWindow(QMainWindow):
             QLabel#selectedIcon { font-size: 22px; }
             QLabel#sourceName { color: #1d1d1f; font-size: 14px; font-weight: 600; }
             QLabel#stageTimeline {
-                color: #3f444a; background: #f7f9fb; border-radius: 10px;
-                padding: 13px 15px; font-size: 13px;
+                color: #555b62; font-size: 12px;
             }
             QLabel#outputSummary {
                 color: #55575c; background: #f7f9fb; border-radius: 8px;
                 padding: 7px 10px;
             }
-            QFrame#controlPanel, QFrame#executionPanel {
+            QFrame#controlPanel {
                 background: rgba(255,255,255,0.88); border: 1px solid #e6ebef;
                 border-radius: 16px;
             }
-            QFrame#sourceCard {
-                background: #f7f9fb; border: 1px solid #e8edf1; border-radius: 10px;
+            QFrame#executionPanel { background: #fbfbfb; border: none; }
+            QLabel#taskPanelHeading {
+                color: #202831; font-size: 16px; font-weight: 600;
+                padding: 12px 16px 9px; border-bottom: 1px solid #e6e6e6;
             }
-            QFrame#taskSummary {
+            QLabel#taskEmpty { color: #696c72; font-size: 12px; padding: 13px 16px; }
+            QLabel#taskSectionHeading {
+                color: #4a5057; font-size: 12px; font-weight: 600;
+                padding-top: 6px; border-top: 1px solid #e6e6e6;
+            }
+            QListWidget#taskQueue { color: #30343a; background: transparent; border: none; }
+            QListWidget#taskQueue::item { padding: 4px 2px; min-height: 17px; }
+            QPlainTextEdit#taskLog {
+                color: #535960; background: transparent; border: 1px solid transparent;
+                border-radius: 5px; padding: 0 2px; font-size: 12px;
+            }
+            QPlainTextEdit#taskLog:focus { border-color: #b7c1cc; }
+            QFrame#sourceCard {
                 background: #f7f9fb; border: 1px solid #e8edf1; border-radius: 10px;
             }
             QFrame#playerPanel, QFrame#playerPanelEdge {
                 background: #f7f8fa; border: none; border-top: 1px solid #e1e5ea;
             }
             QFrame#readerContent { background: #fff; border: none; }
-            QLabel#readerTitle { color: #202325; font-size: 24px; font-weight: 600; }
+            QPushButton#readerTitle {
+                color: #202325; background: transparent; border: 1px solid transparent;
+                border-radius: 6px; padding: 3px 8px; font-size: 18px; font-weight: 600;
+            }
+            QPushButton#readerTitle:hover, QPushButton#readerTitle:pressed { background: #f0f1f2; }
+            QPushButton#readerTitle:focus { border-color: #9cabb8; }
+            QPushButton#readerTitle::menu-indicator { image: none; width: 0; height: 0; }
             QListWidget#transcriptList {
                 color: #25272a; background: transparent; border: none; outline: none;
+            }
+            QFrame#transcriptScrollFade {
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                    stop:0 rgba(255,255,255,245), stop:0.45 rgba(255,255,255,165),
+                    stop:1 rgba(255,255,255,0));
+                border: none;
             }
             QListWidget#transcriptMarksList {
                 color: #25272a; background: rgba(255,255,255,0.82);
@@ -3063,14 +3249,20 @@ class MainWindow(QMainWindow):
             }
             QLineEdit#historySearch, QComboBox#historyFilter { font-size: 12px; padding-top: 5px; padding-bottom: 5px; }
             QListWidget#historyList { background: transparent; border: none; outline: none; }
-            QListWidget#historyList QScrollBar:vertical { width: 8px; background: transparent; margin: 2px 0; }
-            QListWidget#historyList QScrollBar::handle:vertical {
-                background: #a6b2be; min-height: 24px; margin: 0 1px; border-radius: 3px;
+            QFrame#scrollTopSeparator { background: #e6e6e6; border: none; }
+            QScrollBar { background: transparent; }
+            QScrollBar:vertical { width: 8px; margin: 2px 0; }
+            QScrollBar:horizontal { height: 8px; margin: 0 2px; }
+            QScrollBar::handle { background: #dedfe0; border-radius: 3px; }
+            QScrollBar::handle:vertical { min-height: 24px; margin: 0 1px; }
+            QScrollBar::handle:horizontal { min-width: 24px; margin: 1px 0; }
+            QScrollBar::handle:hover { background: #b7babd; }
+            QScrollBar::handle:pressed { background: #a6aaae; }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+            QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
+            QScrollBar::add-page, QScrollBar::sub-page, QAbstractScrollArea::corner {
+                background: transparent;
             }
-            QListWidget#historyList QScrollBar::add-line:vertical,
-            QListWidget#historyList QScrollBar::sub-line:vertical { height: 0; }
-            QListWidget#historyList QScrollBar::add-page:vertical,
-            QListWidget#historyList QScrollBar::sub-page:vertical { background: transparent; }
             QLabel#playerTime { color: #55616e; font-size: 11px; }
             QLabel#repeatStatus {
                 color: #42586e; background: #e9eef4; border-radius: 5px;
@@ -3124,7 +3316,7 @@ class MainWindow(QMainWindow):
                 margin-top: 8px; padding-top: 7px; font-weight: 600;
             }
             QGroupBox::title { subcontrol-origin: margin; left: 13px; padding: 0 5px; }
-            QLineEdit, QComboBox, QSpinBox, QPlainTextEdit {
+            QLineEdit, QComboBox, QSpinBox#speakerCount, QPlainTextEdit {
                 color: #1d1d1f; background: #fbfcfd; border: 1px solid #dce2e7;
                 border-radius: 8px; padding: 6px 8px; selection-background-color: #2787e3;
             }
@@ -3156,8 +3348,24 @@ class MainWindow(QMainWindow):
                 color: #34363a; background: transparent;
                 font-size: 18px; font-weight: 600;
             }
-            QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border: 1px solid #2787e3; }
-            QSpinBox:disabled { color: #9a9da3; background: #f1f3f5; }
+            QLineEdit:focus, QComboBox:focus, QSpinBox#speakerCount:focus { border: 1px solid #2787e3; }
+            QSpinBox#speakerCount:disabled { color: #9a9da3; background: #f1f3f5; }
+            QFrame#markRepeatField {
+                background: #f7f8f9; border: 1px solid #e1e5e9; border-radius: 6px;
+            }
+            QPushButton#playMarksButton, QPushButton#returnToPlayback {
+                color: #41474e; background: #edf0f2; border: 1px solid transparent;
+                border-radius: 6px; padding: 0 8px; font-size: 12px;
+            }
+            QPushButton#returnToPlayback {
+                padding: 5px 9px; margin: 0 16px 8px 0; border-color: #dce2e7;
+            }
+            QPushButton#playMarksButton:hover:enabled, QPushButton#returnToPlayback:hover {
+                background: #e4e9ed;
+            }
+            QPushButton#playMarksButton:pressed, QPushButton#returnToPlayback:pressed { background: #dde4ea; }
+            QPushButton#playMarksButton:focus, QPushButton#returnToPlayback:focus { border-color: #9cabb8; }
+            QPushButton#playMarksButton:disabled { color: #858991; background: #f4f4f5; }
             QPushButton { color: #1d1d1f; }
             QPushButton#softButton {
                 color: #176fbd; background: #f3f9fe; border: 1px solid #bddcf5;
@@ -3170,6 +3378,15 @@ class MainWindow(QMainWindow):
             QPushButton#sidebarToggle:checked { background: #e6f0f8; }
             QPushButton#sidebarToggle:hover { background: #dceaf5; }
             QPushButton#sidebarToggle:focus { border-color: #7daed6; }
+            QPushButton#taskToggle, QPushButton#taskAction {
+                color: #41474e; background: transparent; border: 1px solid transparent;
+                border-radius: 6px; padding: 3px 8px; font-size: 12px;
+            }
+            QPushButton#taskToggle:hover, QPushButton#taskAction:hover { background: #efeff0; }
+            QPushButton#taskToggle:checked { background: #e8eaec; color: #303a45; }
+            QPushButton#taskToggle:focus, QPushButton#taskAction:focus { border-color: #a4afbb; }
+            QPushButton#taskAction { background: #f2f3f4; }
+            QPushButton#taskAction:disabled { color: #858991; }
             QPushButton#homePrimaryButton {
                 color: white; background: #2787e3; border: none;
                 border-radius: 9px; padding: 8px 18px; font-weight: 600;
@@ -3228,8 +3445,8 @@ class MainWindow(QMainWindow):
                 background: #b5cde2; border-color: #b5cde2; color: #f5f8fa;
             }
             QPushButton:flat { color: #2787e3; }
-            QProgressBar { border: none; background: #dfe7ee; border-radius: 3px; height: 6px; }
-            QProgressBar::chunk { background: #2787e3; border-radius: 3px; }
+            QProgressBar { border: none; background: #e6eaee; border-radius: 2px; }
+            QProgressBar::chunk { background: #597795; border-radius: 2px; }
             QLabel#dialogTitle { color: #1d1d1f; font-size: 19px; font-weight: 600; }
             QLabel#dialogNote {
                 color: #4a6578; background: #edf6fc; border-radius: 8px;
@@ -3275,6 +3492,8 @@ class MainWindow(QMainWindow):
         ):
             if page is None:
                 continue
+            if self._integrated_mac_title_bar:
+                self._register_mac_divider(page)
             self._workspace_stack.addWidget(page)
             button = QToolButton()
             button.setObjectName("workspaceButton")
@@ -3299,17 +3518,13 @@ class MainWindow(QMainWindow):
         outer.addLayout(workspaces, 1)
         self._workspace_buttons.idClicked.connect(self._workspace_stack.setCurrentIndex)
         self._workspace_stack.currentChanged.connect(self._workspace_changed)
-        if self._notes_workspace is not None:
-            self._notes_workspace.detail.installEventFilter(self)
-        self.vocabulary_workspace.detail.installEventFilter(self)
-        self.dictionary_workspace.detail.installEventFilter(self)
         self._workspace_stack.setCurrentWidget(self.library_splitter)
         self._workspace_buttons.button(self._workspace_stack.currentIndex()).setChecked(True)
 
     def _set_workspace_margins(self, *, listening: bool) -> None:
         left, top = (0, 0) if self._integrated_mac_title_bar else (16, 14)
-        right, bottom = (0, 0) if listening else (16, 14)
-        self.centralWidget().layout().setContentsMargins(left, top, right, bottom)
+        bottom = 0 if listening else 14
+        self.centralWidget().layout().setContentsMargins(left, top, 0, bottom)
 
     def _workspace_changed(self, index: int) -> None:
         self._workspace_buttons.button(index).setChecked(True)
@@ -3402,22 +3617,20 @@ class MainWindow(QMainWindow):
         if QApplication.platformName() == "cocoa":
             self._hide_mac_title_bar_separator()
             if self._integrated_mac_title_bar:
-                if self._mac_sidebar_material is None:
-                    self._mac_sidebar_material = _install_mac_sidebar_material(self)
-                QTimer.singleShot(0, self, self._resize_mac_sidebar_material)
+                self._align_mac_title()
         self._update_home_layout()
 
+    def _register_mac_divider(self, splitter: SidebarSplitter) -> None:
+        splitter.draw_handle_divider = False
+        splitter.handle(1).installEventFilter(self)
+        splitter.splitterMoved.connect(self._align_mac_title)
+
     def eventFilter(self, watched, event) -> bool:
-        if (
-            event.type() == QEvent.Type.Move
-            and getattr(self, "_integrated_mac_title_bar", False)
-            and hasattr(self, "_notes_workspace")
+        # Sample the handle after Qt applies its new geometry.
+        if isinstance(watched, SidebarSplitterHandle) and event.type() in (
+            QEvent.Type.Move, QEvent.Type.Show, QEvent.Type.Hide,
         ):
-            if watched in (
-                self.main_area, self._notes_workspace.detail, self.vocabulary_workspace.detail,
-                self.dictionary_workspace.detail,
-            ):
-                self._align_mac_title()
+            QTimer.singleShot(0, self, self._align_mac_title)
         return super().eventFilter(watched, event)
 
     def _align_mac_title(self) -> None:
@@ -3426,13 +3639,29 @@ class MainWindow(QMainWindow):
         central = self.centralWidget()
         page = self._workspace_stack.currentWidget()
         listening = page is self.library_splitter
-        detail = self.main_area if listening else page.detail
+        rail_width = self._workspace_rail.width()
+        rail_top = self._workspace_rail.mapTo(central, QPoint()).y()
         if self._compact_vocabulary:
-            sidebar_width = central.width()
+            workspace_start = None
+        elif listening and self.library.isHidden():
+            workspace_start = rail_width
         else:
-            sidebar_width = page.mapTo(central, QPoint(page.divider_position(), 0)).x()
-        self._header_title_inset.setFixedWidth(max(10, sidebar_width - toggle_end) if listening else 0)
-        central.set_sidebar_width(sidebar_width)
+            workspace_start = page.mapTo(central, QPoint(page.divider_position(), 0)).x()
+        task_divider = None
+        execution_page = getattr(self, "execution_page", None)
+        if listening and execution_page is not None and not execution_page.isHidden():
+            task_divider = self.task_splitter.mapTo(
+                central, QPoint(self.task_splitter.divider_position(), 0),
+            ).x()
+        title_start = self.main_area.mapTo(central, QPoint()).x() if listening else 0
+        title_inset = max(10, title_start - toggle_end) if listening else 0
+        self._header_title_inset.setFixedWidth(title_inset)
+        title_width = (
+            max(0, task_divider - toggle_end - title_inset - 12) if task_divider is not None
+            else 16777215
+        )
+        self.header_title.setMaximumWidth(title_width)
+        central.set_columns(rail_width, rail_top, workspace_start, task_divider)
 
     def _hide_mac_title_bar_separator(self) -> None:
         objc = _mac_objc_runtime()
@@ -3448,21 +3677,8 @@ class MainWindow(QMainWindow):
 
     def resizeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         super().resizeEvent(event)
-        self._resize_mac_sidebar_material()
-        if getattr(self, "_compact_vocabulary", False) and self._integrated_mac_title_bar:
-            self.centralWidget().set_sidebar_width(self.centralWidget().width())
         if hasattr(self, "control_panel"):
             self._update_home_layout()
-
-    def _resize_mac_sidebar_material(self) -> None:
-        material = getattr(self, "_mac_sidebar_material", None)
-        if material is None:
-            return
-        objc = _mac_objc_runtime()
-        pointer = ctypes.c_void_p
-        set_frame = ctypes.CFUNCTYPE(None, pointer, pointer, _MacWindowFrame)(("objc_msgSend", objc))
-        frame = _MacWindowFrame(0, 0, self.width(), self.height())
-        set_frame(material, objc.sel_registerName(b"setFrame:"), frame)
 
     def _update_home_layout(self) -> None:
         available_width = self.page_stack.contentsRect().width()
@@ -3651,8 +3867,6 @@ class MainWindow(QMainWindow):
         self.start_button.setEnabled(False)
         self._reset_task_feedback()
         self._set_details_visible(False)
-        self.task_button.setEnabled(False)
-        self._update_task_button()
         self.show_history()
 
     @Slot()
@@ -3680,6 +3894,7 @@ class MainWindow(QMainWindow):
         self.open_output_button.setVisible(False)
         self.back_to_settings_button.setVisible(False)
         self.new_task_button.setVisible(False)
+        self._update_task_button()
 
     @Slot()
     def _show_link_dialog(self) -> None:
@@ -4439,6 +4654,8 @@ class MainWindow(QMainWindow):
         if visible:
             width = self.task_splitter.width()
             self.task_splitter.setSizes([max(1, width - 340), 340])
+        if self._integrated_mac_title_bar:
+            self._align_mac_title()
         self._update_home_layout()
 
     @Slot()
@@ -4476,9 +4693,9 @@ class MainWindow(QMainWindow):
         }
         preparing, transcribing, writing = markers.get(state, markers["ready"])
         self.stage_timeline.setText(
-            f"{preparing}  准备素材\n\n"
-            f"{transcribing}  识别语音\n\n"
-            f"{writing}  生成结果"
+            f"{preparing}\u00a0准备  ·  "
+            f"{transcribing}\u00a0识别  ·  "
+            f"{writing}\u00a0生成"
         )
 
     @Slot(str)
@@ -4567,7 +4784,6 @@ class MainWindow(QMainWindow):
         self.back_to_settings_button.setVisible(False)
         self.new_task_button.setVisible(False)
         self._set_stage_state("preparing")
-        self.task_button.setEnabled(True)
         self.new_transcription_button.setEnabled(False)
         if not continuing_batch and not queued_retranscription:
             self.show_history()
@@ -4654,9 +4870,33 @@ class MainWindow(QMainWindow):
             label = {"complete": "任务已完成", "failed": "任务失败", "cancelled": "任务已停止"}.get(
                 self._task_outcome, "转写任务"
             )
-        if self._retranscription_queue:
-            label += f" · 排队 {len(self._retranscription_queue)}"
-        self.task_button.setText(label)
+        titles = [
+            record.title if (record := self._history_record(record_id)) else "重新转写"
+            for record_id in self._retranscription_queue
+        ]
+        if self._bbc_batch and not self._bbc_batch.stopping:
+            titles[:0] = [episode.title for episode in self._bbc_batch.remaining]
+        queued = len(titles)
+        active = self.thread is not None or self._bbc_batch is not None
+        count = queued + int(active)
+        self.task_button.setText(f"转写任务  {count}" if count else "转写任务")
+        status = f"{label} · 排队 {queued}" if queued else label
+        self.task_button.setToolTip(status)
+        self.task_button.setAccessibleDescription(status if status != "转写任务" else "")
+        self.task_queue_heading.setVisible(bool(queued))
+        self.task_queue.setVisible(bool(queued))
+        if titles != [self.task_queue.item(row).text() for row in range(self.task_queue.count())]:
+            self.task_queue.clear()
+            for title in titles:
+                item = QListWidgetItem(title)
+                item.setToolTip(title)
+                self.task_queue.addItem(item)
+            if queued:
+                self.task_queue.setFixedHeight(
+                    self.task_queue.sizeHintForRow(0) * min(queued, 3)
+                )
+        has_tasks = active or self._task_outcome is not None or queued
+        self.task_pages.setCurrentWidget(self.task_details if has_tasks else self.empty_task_page)
 
     def _clear_bbc_batch(self) -> None:
         self._bbc_progress_timer.stop()
@@ -5028,6 +5268,7 @@ class MainWindow(QMainWindow):
         self._load_preview_audio(restore_position=False)
         self._mark_playback = MarkPlayback(entries, self.mark_repeat_count.value())
         self.play_marks_button.setText("停止标记播放")
+        self.play_marks_button.setIcon(transport_icon("stop"))
         self.mark_repeat_count.setEnabled(False)
         self._play_mark_span()
 
@@ -5051,6 +5292,7 @@ class MainWindow(QMainWindow):
         self._pending_seek_position = None
         self._play_after_pending_seek = False
         self.play_marks_button.setText("播放所有标记")
+        self.play_marks_button.setIcon(transport_icon("play", color="#34404d"))
         self.mark_repeat_count.setEnabled(True)
         self.marks_list.setCurrentRow(-1)
         self._update_repeat_status()
@@ -5343,9 +5585,10 @@ class MainWindow(QMainWindow):
         self.header_title.setText(title)
 
     def _update_reader_playback_context(self) -> None:
+        showing_reader = self.page_stack.currentWidget() is self.reader_page
+        self.history_play_pause_shortcut.setEnabled(showing_reader)
         showing_transcript = (
-            self.page_stack.currentWidget() is self.reader_page
-            and self.reader_stack.currentWidget() is self.reader_content
+            showing_reader and self.reader_stack.currentWidget() is self.reader_content
         )
         self.header_title.setVisible(
             self._workspace_stack.currentWidget() is self.library_splitter and not showing_transcript
@@ -5866,11 +6109,8 @@ class MainWindow(QMainWindow):
         if batch.failures:
             self.log_edit.appendPlainText("\n需要处理的节目\n" + "\n".join(batch.failures))
         self._task_outcome = "cancelled" if stopped else "complete"
-        self.task_button.setEnabled(True)
         self.new_transcription_button.setEnabled(True)
         self._update_task_button()
-        if not stopped:
-            self.task_button.setText(f"导入结束 · {batch.completed}/{batch.total}")
         if self._retranscription_queue:
             self._start_next_retranscription()
 

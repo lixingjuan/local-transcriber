@@ -18,7 +18,7 @@ from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication, QDialog, QDialogButtonBox, QFrame, QLabel, QLineEdit, QMenu,
-    QMessageBox, QPushButton, QStyle, QStyleOptionComboBox, QWidget,
+    QMessageBox, QPushButton, QStyle, QStyleOptionComboBox, QTreeWidgetItem, QWidget,
 )
 
 from bbc_learning import REAL_EASY_ENGLISH, Episode
@@ -29,6 +29,7 @@ from desktop_app import (
     DESKTOP_LANGUAGE,
     ElidedLabel,
     HistoryLibrary,
+    HistoryRowDelegate,
     INTERNAL_APP_NAME,
     LinkImportDialog,
     MainWindow,
@@ -40,6 +41,7 @@ from desktop_notes import NotesPreview, NotesWorkspace, _quote_frames
 from desktop_tree import (
     SIDEBAR_HANDLE_WIDTH, SIDEBAR_LAYOUT_MARGINS, TREE_ANIMATION_MS, SidebarSplitter,
 )
+from desktop_vocabulary import WordDetailDialog
 from desktop_word_notes import WordNoteDialog
 from history_store import HistoryStore
 from mac_translation import TranslationCache
@@ -108,7 +110,10 @@ class DesktopAppTests(unittest.TestCase):
         self.app.processEvents()
 
         handle = splitter.handle(1)
-        self.assertEqual(handle.width(), SIDEBAR_HANDLE_WIDTH)
+        self.assertEqual(
+            splitter.widget(1).geometry().left() - splitter.widget(0).geometry().right() - 1,
+            SIDEBAR_HANDLE_WIDTH,
+        )
         self.assertEqual(
             splitter.divider_position(), handle.geometry().x() + handle.width() // 2,
         )
@@ -287,7 +292,7 @@ class DesktopAppTests(unittest.TestCase):
                 worksheet_action = window.bbc_resource_actions["worksheet_url"]
                 self.assertEqual(worksheet_action.data(), QUrl(worksheet))
                 self.assertTrue(worksheet_action.isVisible())
-                self.assertIn(worksheet_action, window.reader_more_button.menu().actions())
+                self.assertIn(worksheet_action, window.reader_title.menu().actions())
                 self.assertFalse(window.bbc_resource_actions["video_url"].isVisible())
                 self.assertEqual(len(window.history_store.list_records()), 1)
 
@@ -339,7 +344,12 @@ class DesktopAppTests(unittest.TestCase):
                         window.library.retranscribe_requested.emit(record.id)
                     self.assertEqual(confirm.call_count, 2)
                     self.assertEqual(transcribe.call_count, 1)
-                    self.assertIn("排队 2", window.task_button.text())
+                    self.assertEqual(window.task_button.text(), "转写任务  3")
+                    self.assertIn("排队 2", window.task_button.toolTip())
+                    self.assertEqual(
+                        [window.task_queue.item(i).text() for i in range(window.task_queue.count())],
+                        [records[1].title, records[2].title],
+                    )
                 finally:
                     release_first.set()
                     for _ in range(500):
@@ -350,7 +360,8 @@ class DesktopAppTests(unittest.TestCase):
 
                 self.assertIsNone(window.thread)
                 self.assertEqual([call.kwargs["media_path"] for call in transcribe.call_args_list], sources)
-                self.assertNotIn("排队", window.task_button.text())
+                self.assertEqual(window.task_button.text(), "转写任务")
+                self.assertEqual(window.task_queue.count(), 0)
                 self.assertIn("Test failure", window.log_edit.toPlainText())
                 for record, expected in zip(records, ("Old", "New", "New")):
                     payload = json.loads(Path(record.result_path).read_text(encoding="utf-8"))
@@ -954,6 +965,8 @@ class DesktopAppTests(unittest.TestCase):
                     stop.reset_mock()
                     window.task_button.click()
                     self.assertFalse(window.execution_page.isHidden())
+                    self.assertIs(window.task_pages.currentWidget(), window.task_details)
+                    self.assertEqual(window.task_queue.item(0).text(), episodes[1].title)
                     window.task_button.click()
                 finally:
                     release_download.set()
@@ -968,7 +981,9 @@ class DesktopAppTests(unittest.TestCase):
                 self.assertEqual(window.media_player.source().toLocalFile(), saved[1].media_path)
                 self.assertEqual(window._transcript_items[0]["text"], saved[1].title)
                 self.assertEqual(window.source_edit.text(), episodes[1].url)
-                self.assertIn("2/2", window.task_button.text())
+                self.assertEqual(window.task_button.text(), "转写任务")
+                self.assertIn("2 / 2", window.execution_description.text())
+                self.assertIs(window.task_pages.currentWidget(), window.task_details)
                 stop.assert_not_called()
                 pause.assert_not_called()
                 window.library.search.clear()
@@ -1075,6 +1090,52 @@ class DesktopAppTests(unittest.TestCase):
         self.assertTrue(window.library.isHidden())
         self.assertGreater(window.header_title.geometry().left(),
                            window.library_toggle.geometry().right())
+
+    def test_mac_sidebar_dividers_keep_their_appearance_on_hover(self):
+        if self.app.platformName() != "cocoa" or not hasattr(Qt.WindowType, "ExpandedClientAreaHint"):
+            self.skipTest("requires expanded Cocoa window chrome")
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
+        window = MainWindow(HistoryStore(root / "history.json"), settings=settings)
+        self.addCleanup(window.close)
+        window.show()
+        QTest.qWait(20)
+        central = window.centralWidget()
+
+        def divider_pixels(splitter):
+            grab = central.grab()
+            handle = splitter.handle(1)
+            x = splitter.mapTo(central, QPoint(splitter.divider_position(), 0)).x()
+            body_y = handle.mapTo(central, QPoint()).y() + 10
+            image = grab.toImage()
+            scale = grab.devicePixelRatio()
+            return [image.pixelColor(round(x * scale), round(y * scale))
+                    for y in (16, body_y, central.height() - 3)]
+
+        for panel, splitter in (("library", window.library_splitter), ("tasks", window.task_splitter)):
+            with self.subTest(panel=panel):
+                if panel == "tasks":
+                    window.task_button.click()
+                    QTest.qWait(20)
+                    self.assertTrue(window.execution_page.isVisible())
+                idle = divider_pixels(splitter)
+                self.assertEqual(idle, [idle[0]] * 3)
+                self.assertNotEqual(idle[0], Qt.GlobalColor.white)
+
+                handle = splitter.handle(1)
+                handle.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, True)
+                self.app.sendEvent(handle, QEvent(QEvent.Type.Enter))
+                self.app.processEvents()
+                self.assertEqual(divider_pixels(splitter), idle)
+
+                handle.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, False)
+                self.app.sendEvent(handle, QEvent(QEvent.Type.Leave))
+                self.app.processEvents()
+                self.assertEqual(divider_pixels(splitter), idle)
+
+        window.task_button.click()
+        QTest.qWait(20)
+        self.assertEqual(divider_pixels(window.task_splitter)[0], Qt.GlobalColor.white)
 
     def test_mac_switches_between_listening_and_shared_notes(self):
         if self.app.platformName() != "cocoa":
@@ -1204,11 +1265,16 @@ class DesktopAppTests(unittest.TestCase):
     def test_notes_workspace_groups_files_in_a_directory_tree(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "首页.md").write_text("# 首页", encoding="utf-8")
+            (root / "Z 首页.md").write_text("# 首页", encoding="utf-8")
+            (root / "a 首页.md").write_text("# 首页", encoding="utf-8")
             nested = root / "课程" / "第一周"
             nested.mkdir(parents=True)
             (nested / "听写.md").write_text("# 听写\n\n今天的例句。", encoding="utf-8")
             (root / "课程" / "讲义.pdf").write_bytes(b"not a real PDF")
+            (root / "课程" / "a.md").write_text("# 课程", encoding="utf-8")
+            for folder in (root / "课程" / "第二周", root / "资料"):
+                folder.mkdir()
+                (folder / "a.md").write_text("# 笔记", encoding="utf-8")
             workspace = NotesWorkspace(root)
             workspace.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
             self.addCleanup(QCoreApplication.sendPostedEvents, None, QEvent.Type.DeferredDelete)
@@ -1216,12 +1282,16 @@ class DesktopAppTests(unittest.TestCase):
 
             workspace.refresh()
 
-            self.assertEqual(workspace.list.count(), 3)
-            self.assertEqual(workspace.list.topLevelItemCount(), 2)
+            self.assertEqual(workspace.list.count(), 7)
+            self.assertEqual(
+                [workspace.list.topLevelItem(i).text(0) for i in range(workspace.list.topLevelItemCount())],
+                ["课程", "资料", "a 首页", "Z 首页"],
+            )
             course = workspace.list.topLevelItem(0)
-            self.assertEqual(course.text(0), "课程")
-            self.assertEqual(course.childCount(), 2)
-            self.assertEqual(course.child(0).text(0), "第一周")
+            self.assertEqual(
+                [course.child(i).text(0) for i in range(course.childCount())],
+                ["第一周", "第二周", "a", "讲义 · PDF"],
+            )
             self.assertEqual(course.child(0).child(0).text(0), "听写")
 
             workspace.resize(700, 400)
@@ -1491,8 +1561,31 @@ class DesktopAppTests(unittest.TestCase):
             self.assertEqual(window.media_player.playbackState(), QMediaPlayer.PlaybackState.PausedState)
             self.assertEqual(window.media_player.position(), 3200)
 
-            window.library.open_requested.emit(records[1].id)
+            window.show()
+            self.app.processEvents()
+            record_list = window.library.record_list
+            second_item = next(
+                record_list.item(row) for row in range(record_list.count())
+                if record_list.item(row).data(Qt.ItemDataRole.UserRole) == records[1].id
+            )
+            QTest.mouseClick(
+                record_list.viewport(), Qt.MouseButton.LeftButton,
+                pos=record_list.visualItemRect(second_item).center(),
+            )
             self.assertEqual(window.media_player.source().toLocalFile(), records[1].media_path)
+            wait_until(lambda: window.media_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState)
+            self.assertIs(self.app.focusWidget(), record_list)
+            QTest.keyClick(record_list, Qt.Key.Key_Space)
+            self.assertEqual(window.media_player.playbackState(), QMediaPlayer.PlaybackState.PausedState)
+            QTest.keyClick(record_list, Qt.Key.Key_Space)
+            self.assertEqual(window.media_player.playbackState(), QMediaPlayer.PlaybackState.PlayingState)
+
+            search = window.library.search
+            search.setFocus()
+            QTest.keyClick(search, Qt.Key.Key_Space)
+            self.assertEqual(search.text(), " ")
+            self.assertEqual(window.media_player.playbackState(), QMediaPlayer.PlaybackState.PlayingState)
+
             window.library.open_requested.emit(records[0].id)
             wait_until(lambda: window.media_player.isSeekable() and window.media_player.position() >= 3200)
             self.assertEqual(window.header_title.fullText(), records[0].title)
@@ -1826,7 +1919,7 @@ class DesktopAppTests(unittest.TestCase):
         self.assertIs(window.page_stack.currentWidget(), window.reader_page)
         self.assertFalse(window.execution_page.isHidden())
         self.assertEqual(window.execution_title.text(), "正在识别语音")
-        self.assertIn("●  识别语音", window.stage_timeline.text())
+        self.assertIn("●\u00a0识别", window.stage_timeline.text())
         self.assertIn("标准（small，推荐）", window.execution_config_summary.text())
 
     def test_cancelled_task_keeps_library_visible(self):
@@ -1857,6 +1950,9 @@ class DesktopAppTests(unittest.TestCase):
         self.assertIsNone(window.last_output_dir)
         self.assertTrue(window.open_output_button.isHidden())
         self.assertIs(window.page_stack.currentWidget(), window.reader_page)
+        window.task_button.click()
+        self.assertFalse(window.execution_page.isHidden())
+        self.assertIs(window.task_pages.currentWidget(), window.empty_task_page)
 
     def test_pre_cancelled_worker_emits_cancelled(self):
         worker = TranscriptionWorker(
@@ -1943,15 +2039,23 @@ class DesktopAppTests(unittest.TestCase):
         self.addCleanup(window.close)
         window.resize(900, 620)
         window.show()
-        window._set_details_visible(True)
+        window.task_button.click()
+        self.assertTrue(window.task_button.isChecked())
+        self.assertTrue(window.empty_task_page.isVisibleTo(window))
+        self.assertEqual(window.empty_task_page.text(), "暂无转写任务")
         player = window.findChild(QFrame, "playerPanel")
         for width in (900, 1440):
             window.resize(width, 620)
-            QTest.qWait(20)
+            QTest.qWait(120)
             self.assertIs(player.parentWidget(), window.page_stack.parentWidget())
             self.assertEqual(player.geometry().left(), window.page_stack.geometry().left())
             self.assertEqual(player.width(), window.page_stack.width())
             self.assertEqual(player.y(), window.page_stack.geometry().bottom() + 1)
+            self.assertEqual(
+                window.execution_page.x()
+                - player.mapTo(window.task_splitter, player.rect().topRight()).x(),
+                2,
+            )
             self.assertEqual(
                 player.mapTo(window.centralWidget(), player.rect().bottomLeft()).y(),
                 window.centralWidget().rect().bottom(),
@@ -1977,8 +2081,10 @@ class DesktopAppTests(unittest.TestCase):
                         control.geometry().center().y(), row[0].geometry().center().y(), delta=1,
                     )
             self.assertTrue(window.execution_page.isVisibleTo(window))
-        window._set_details_visible(False)
+        window.task_button.click()
         QTest.qWait(20)
+        self.assertFalse(window.task_button.isChecked())
+        self.assertTrue(window.execution_page.isHidden())
         central = window.centralWidget()
         self.assertEqual(player.mapTo(central, player.rect().topRight()).x(), central.rect().right())
         edge = window.findChild(QFrame, "playerPanelEdge")
@@ -2024,7 +2130,7 @@ class DesktopAppTests(unittest.TestCase):
             finally:
                 combo.hidePopup()
 
-    def test_reader_more_menu_opens_available_bbc_resources_and_finder(self):
+    def test_reader_title_menu_opens_available_bbc_resources_and_finder(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
         window = MainWindow(HistoryStore(root / "history.json"), settings=settings)
@@ -2041,8 +2147,8 @@ class DesktopAppTests(unittest.TestCase):
         items = [{"start": 0.0, "end": 1.0, "text": "First."}]
         window._show_record_preview(root / "first.json", str(root / "first.mp3"), items, {"bbc_episode": resources})
         self.app.processEvents()
-        self.assertTrue(window.reader_more_button.isVisibleTo(window))
-        menu = window.reader_more_button.menu()
+        self.assertTrue(window.reader_title.isVisibleTo(window))
+        menu = window.reader_title.menu()
         actions = [action for action in menu.actions() if action.isVisible() and not action.isSeparator()]
         self.assertEqual([action.text() for action in actions], [
             "BBC 练习题", "英文原稿", "BBC 单集页面", "在 Finder 中显示",
@@ -2703,6 +2809,236 @@ print(json.dumps({{"done": True}}), flush=True)
         self.assertEqual(window._transcript_marks, [outer])
         self.assertEqual(window.saved, 2)
 
+    def test_scrollbar_dimensions_are_shared_across_workspaces(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
+        window = MainWindow(HistoryStore(root / "history.json"), settings=settings)
+        self.addCleanup(window.close)
+        notes = window._notes_workspace
+        if notes is None:
+            notes = NotesWorkspace(root)
+            window._workspace_stack.addWidget(notes)
+            self.addCleanup(notes.mac_translation.close)
+        catalog = BbcCatalogDialog(window, lambda _: False)
+        self.addCleanup(catalog.close)
+
+        for view in (
+            window.library.record_list, window.transcript_list, window.marks_list,
+            notes.list, notes.preview, notes.contents_tree, notes.excerpts_list,
+            window.vocabulary_workspace.words, window.vocabulary_workspace.chapter_tree,
+            window.dictionary_workspace.results, window.task_queue, window.log_edit, catalog.list,
+        ):
+            with self.subTest(view=view.objectName() or view.accessibleName()):
+                vertical = view.verticalScrollBar()
+                horizontal = view.horizontalScrollBar()
+                vertical.ensurePolished()
+                horizontal.ensurePolished()
+                self.assertEqual(vertical.sizeHint().width(), 8)
+                self.assertEqual(horizontal.sizeHint().height(), 8)
+
+    def test_detail_scroll_areas_reach_the_window_edge(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
+        window = MainWindow(HistoryStore(root / "history.json"), settings=settings)
+        self.addCleanup(window.close)
+        notes = window._notes_workspace
+        if notes is None:
+            notes = window._notes_workspace = NotesWorkspace(root)
+            index = window._workspace_stack.addWidget(notes)
+            button = QPushButton(window)
+            button.setCheckable(True)
+            button.hide()
+            window._workspace_buttons.addButton(button, index)
+        window.show()
+
+        for workspace in (window.vocabulary_workspace, window.dictionary_workspace):
+            with self.subTest(workspace=type(workspace).__name__):
+                window._workspace_stack.setCurrentWidget(workspace)
+                self.app.processEvents()
+                body = workspace.detail.body
+                self.assertEqual(body.mapTo(window, QPoint(body.width(), 0)).x(), window.width())
+                self.assertGreater(workspace.detail.detail_layout.contentsMargins().right(), 0)
+
+        window._workspace_stack.setCurrentWidget(notes)
+        notes.root.mkdir(parents=True, exist_ok=True)
+        (notes.root / "sample.md").write_text("\n\n".join(f"Line {row}" for row in range(150)))
+        notes.refresh()
+        notes.list.setCurrentRow(0)
+        self.app.processEvents()
+        bar = notes.preview.verticalScrollBar()
+        self.assertTrue(bar.isVisible())
+        self.assertEqual(bar.mapTo(window, QPoint(bar.width(), 0)).x(), window.width())
+        self.assertLess(notes.more_button.mapTo(window, QPoint(notes.more_button.width(), 0)).x(),
+                        window.width())
+
+        dialog = WordDetailDialog(window.vocabulary_context, window)
+        self.addCleanup(dialog.close)
+        dialog.show()
+        self.app.processEvents()
+        body = dialog.detail.body
+        self.assertEqual(body.mapTo(dialog, QPoint(body.width(), 0)).x(), dialog.width())
+
+    def test_sidebar_scrollbars_match_the_listening_divider_gap(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
+        store = HistoryStore(root / "fixtures.json")
+        for row in range(60):
+            store.upsert(title=f"Record {row}", result_path=root / f"{row}.json",
+                         media_path=root / f"{row}.mp3")
+        window = MainWindow(HistoryStore(root / "history.json"), settings=settings)
+        self.addCleanup(window.close)
+        window.show()
+        self.app.processEvents()
+        window.library.set_records(store.list_records())
+        self.app.processEvents()
+
+        def divider_gap(splitter, view):
+            bar = view.verticalScrollBar()
+            self.assertTrue(bar.isVisible())
+            self.assertGreater(bar.maximum(), 0)
+            return splitter.divider_position() - bar.mapTo(splitter, QPoint(bar.width(), 0)).x()
+
+        expected_gap = divider_gap(window.library_splitter, window.library.record_list)
+        vocabulary = window.vocabulary_workspace
+        dictionary = window.dictionary_workspace
+        notes = window._notes_workspace
+        if notes is None:
+            notes = NotesWorkspace(root)
+            notes.setStyleSheet(window.styleSheet())
+            notes.resize(window.size())
+            self.addCleanup(notes.mac_translation.close)
+            self.addCleanup(notes.close)
+
+        for splitter, view, search in (
+            (vocabulary, vocabulary.words, vocabulary.search),
+            (vocabulary, vocabulary.chapter_tree, vocabulary.search),
+            (dictionary, dictionary.results, dictionary.search),
+            (notes, notes.list, notes.search),
+        ):
+            with self.subTest(workspace=type(splitter).__name__, view=view.objectName()):
+                if splitter is notes and window._notes_workspace is None:
+                    notes.show()
+                else:
+                    window._workspace_stack.setCurrentWidget(splitter)
+                if splitter is vocabulary:
+                    vocabulary.words.setVisible(view is vocabulary.words)
+                    vocabulary.chapter_tree.setVisible(view is vocabulary.chapter_tree)
+                if view in (vocabulary.chapter_tree, notes.list):
+                    view.addTopLevelItems([QTreeWidgetItem([f"Row {row}"]) for row in range(80)])
+                else:
+                    view.addItems([f"Row {row}" for row in range(80)])
+                for sidebar_width in (260, 310):
+                    splitter.setSizes([sidebar_width, splitter.width() - sidebar_width])
+                    self.app.processEvents()
+                    self.assertEqual(divider_gap(splitter, view), expected_gap)
+                    self.assertEqual(view.viewport().mapTo(splitter, QPoint()).x(),
+                                     search.mapTo(splitter, QPoint()).x())
+                    bar = view.verticalScrollBar()
+                    viewport = view.viewport()
+                    viewport_right = viewport.mapTo(splitter, QPoint(viewport.width(), 0)).x()
+                    self.assertEqual(
+                        bar.mapTo(splitter, QPoint()).x() - viewport_right,
+                        SIDEBAR_LAYOUT_MARGINS[2],
+                    )
+
+        contents = notes.contents_tree
+        contents.addTopLevelItems([QTreeWidgetItem([f"Chapter {row}"]) for row in range(80)])
+        contents.show()
+        self.app.processEvents()
+        self.assertEqual(divider_gap(contents.parentWidget(), contents), expected_gap)
+
+    def test_listening_scroll_edges_appear_without_moving_content(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
+        store = HistoryStore(root / "history.json")
+        for row in range(40):
+            store.upsert(title=f"Record {row}", result_path=root / f"{row}.json",
+                         media_path=root / f"{row}.mp3")
+        window = MainWindow(store, settings=settings)
+        self.addCleanup(window.close)
+        window.show()
+        with patch.object(window, "_load_preview_audio"):
+            window._show_transcript_result(str(root / "sample.mp3"), [
+                {"start": row, "end": row + 1, "text": f"Sentence {row}."}
+                for row in range(60)
+            ])
+        QTest.qWait(20)
+        for view, edge_name in (
+            (window.library.record_list, "scrollTopSeparator"),
+            (window.transcript_list, "transcriptScrollFade"),
+        ):
+            with self.subTest(view=view.objectName()):
+                edge = view.parentWidget().findChild(QFrame, edge_name)
+                scrollbar = view.verticalScrollBar()
+                bounds = view.geometry()
+                self.assertGreater(scrollbar.maximum(), scrollbar.minimum())
+                self.assertTrue(edge.isHidden())
+                scrollbar.setValue(scrollbar.maximum())
+                self.app.processEvents()
+                self.assertTrue(edge.isVisible())
+                self.assertEqual(view.geometry(), bounds)
+                scrollbar.setValue(scrollbar.minimum())
+                self.app.processEvents()
+                self.assertTrue(edge.isHidden())
+                self.assertEqual(view.geometry(), bounds)
+
+    def test_marks_panel_stays_in_place_when_return_to_playback_appears(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
+        window = MainWindow(HistoryStore(root / "history.json"), settings=settings)
+        self.addCleanup(window.close)
+        window.show()
+        items = [{"start": row, "end": row + 1, "text": f"Sentence {row}."} for row in range(60)]
+        with patch.object(window, "_load_preview_audio"):
+            window._show_transcript_result(str(root / "first.mp3"), items)
+            window.marks_button.click()
+            window._show_transcript_result(str(root / "second.mp3"), items)
+        QTest.qWait(20)
+
+        view = window.transcript_list
+        window._highlight_transcript_row(0)
+        original_marks = window.marks_panel.geometry()
+        original_transcript = view.geometry()
+        self.assertTrue(window.marks_panel.isVisible())
+        self.assertTrue(window.return_to_playback_button.isHidden())
+        scrollbar = view.verticalScrollBar()
+        scrollbar.setValue(scrollbar.maximum())
+        view.manual_scroll.emit()
+        self.app.processEvents()
+        self.assertTrue(window.return_to_playback_button.isVisible())
+        self.assertEqual(window.marks_panel.geometry(), original_marks)
+        self.assertEqual(view.geometry(), original_transcript)
+
+        QTest.mouseClick(window.return_to_playback_button, Qt.MouseButton.LeftButton)
+        self.app.processEvents()
+        self.assertTrue(window.return_to_playback_button.isHidden())
+        self.assertTrue(view.playback_row_is_visible(0))
+        self.assertEqual(window.marks_panel.geometry(), original_marks)
+
+    def test_mark_repeat_field_displays_default_and_saved_count(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
+        for saved, expected in ((None, 3), (12, 12)):
+            with self.subTest(saved=saved):
+                if saved is not None:
+                    settings.setValue("markRepeatCount", saved)
+                window = MainWindow(HistoryStore(root / "history.json"), settings=settings)
+                try:
+                    window.show()
+                    window._show_transcript_result(str(root / "sample.mp3"), [
+                        {"start": 0.0, "end": 1.0, "text": "Sample."},
+                    ])
+                    window.marks_button.click()
+                    QTest.qWait(20)
+                    editor = window.mark_repeat_count.lineEdit()
+                    self.assertTrue(editor.isVisible())
+                    self.assertEqual(editor.text(), str(expected))
+                    self.assertEqual(window.mark_repeat_count.accessibleName(), "单句播放次数")
+                    self.assertTrue(window.marks_panel.rect().contains(window.play_marks_button.geometry()))
+                    self.assertGreater(editor.width(), editor.fontMetrics().horizontalAdvance(editor.text()))
+                finally:
+                    window.close()
+
     def test_mark_queue_repeats_resolved_ranges_with_context_in_time_order(self):
         class FakePlayer:
             def __init__(self):
@@ -2766,7 +3102,10 @@ print(json.dumps({{"done": True}}), flush=True)
             window.media_player = player
             window._player_duration = player.duration()
             self.assertEqual(window.mark_repeat_count.value(), 3)
+            self.assertFalse(window.play_marks_button.icon().isNull())
+            play_icon = window.play_marks_button.icon().cacheKey()
             window.play_marks_button.click()
+            self.assertNotEqual(window.play_marks_button.icon().cacheKey(), play_icon)
             self.assertIn("1 条标记", window.mark_playback_notice.text())
 
             for boundary in [700] * 3 + [2600, 5650] * 3 + [5650] * 3:

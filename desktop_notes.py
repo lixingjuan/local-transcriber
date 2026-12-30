@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
 
 from desktop_epub import EPUBBook, EPUBError, read_epub
 from desktop_pdf import PDFPreview
-from desktop_tree import SIDEBAR_LAYOUT_MARGINS, SIDEBAR_LAYOUT_SPACING, SidebarSplitter, SidebarTree
+from desktop_tree import SidebarLayout, SidebarSplitter, SidebarTree
 from epub_excerpt_store import EPUBExcerpt, EPUBExcerptStore
 from mac_translation import MacTranslation, TranslationCache, supported as mac_translation_supported
 from transcript_marks import utf16_length
@@ -662,9 +662,8 @@ class NotesWorkspace(SidebarSplitter):
 
         sidebar = QWidget()
         sidebar.setMinimumWidth(180)
-        sidebar_layout = QVBoxLayout(sidebar)
-        sidebar_layout.setContentsMargins(*SIDEBAR_LAYOUT_MARGINS)
-        sidebar_layout.setSpacing(SIDEBAR_LAYOUT_SPACING)
+        sidebar_layout = SidebarLayout(sidebar)
+        controls = sidebar_layout.add_controls()
         heading = QLabel("笔记")
         heading.setObjectName("notesHeading")
         refresh = QPushButton("刷新")
@@ -673,27 +672,30 @@ class NotesWorkspace(SidebarSplitter):
         toolbar = QHBoxLayout()
         toolbar.addWidget(heading, 1)
         toolbar.addWidget(refresh)
-        sidebar_layout.addLayout(toolbar)
+        controls.addLayout(toolbar)
         self.search = QLineEdit(placeholderText="搜索笔记和电子书")
         self.search.setObjectName("notesSearch")
         self.search.textChanged.connect(self._show_matches)
-        sidebar_layout.addWidget(self.search)
+        controls.addWidget(self.search)
         self.list = NotesTree()
         self.list.setObjectName("notesList")
         self.list.currentItemChanged.connect(self._select)
         if sys.platform == "darwin":
             self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             self.list.customContextMenuRequested.connect(self._show_note_menu)
-        sidebar_layout.addWidget(self.list, 1)
+        sidebar_layout.add_view(self.list)
         self.status = QLabel()
         self.status.setObjectName("secondaryText")
         self.status.setWordWrap(True)
-        sidebar_layout.addWidget(self.status)
+        sidebar_layout.add_controls().addWidget(self.status)
         self.addWidget(sidebar)
 
         self.detail = QWidget()
         detail_layout = QVBoxLayout(self.detail)
-        detail_layout.setContentsMargins(20, 10, 4, 0)
+        detail_layout.setContentsMargins(20, 10, 0, 0)
+        header_layout = QVBoxLayout()
+        header_layout.setContentsMargins(0, 0, 20, 0)
+        detail_layout.addLayout(header_layout)
         self.title = QLabel("笔记")
         self.title.setObjectName("workspaceHeading")
         self.title.setTextFormat(Qt.TextFormat.PlainText)
@@ -738,12 +740,12 @@ class NotesWorkspace(SidebarSplitter):
         top = QHBoxLayout()
         top.addWidget(self.title, 1)
         top.addWidget(actions, alignment=Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
-        detail_layout.addLayout(top)
+        header_layout.addLayout(top)
         self.translation_status = QLabel()
         self.translation_status.setObjectName("secondaryText")
         self.translation_status.setWordWrap(True)
         self.translation_status.setVisible(False)
-        detail_layout.addWidget(self.translation_status)
+        header_layout.addWidget(self.translation_status)
         self.preview = NotesPreview(self.root)
         self.preview.setObjectName("notesPreview")
         self.preview.word_lookup_requested.connect(self.word_lookup_requested)
@@ -752,7 +754,7 @@ class NotesWorkspace(SidebarSplitter):
         self._readers = QStackedWidget()
         self._readers.addWidget(self.preview)
         self.find_bar = self._create_find_bar()
-        detail_layout.addWidget(self.find_bar, alignment=Qt.AlignmentFlag.AlignRight)
+        header_layout.addWidget(self.find_bar, alignment=Qt.AlignmentFlag.AlignRight)
         QShortcut(find_key, self, self._open_find, context=Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self.contents_tree = QTreeWidget()
         self.contents_tree.setObjectName("notesContents")
@@ -1061,13 +1063,21 @@ class NotesWorkspace(SidebarSplitter):
             self.refresh()
 
     def refresh(self) -> None:
+        def tree_order(path: Path) -> tuple[tuple[bool, str, str], ...]:
+            parts = path.relative_to(self.root).parts
+            # Compare siblings by type before comparing their names.
+            return tuple(
+                (index == len(parts) - 1, name.casefold(), name)
+                for index, name in enumerate(parts)
+            )
+
         self._paths = []
         if self.root.is_dir():
             self._paths = sorted(
                 (path for path in self.root.rglob("*") if path.suffix.casefold() in self.FORMATS
                  and not any(part.startswith(".") for part in path.relative_to(self.root).parts)
                  and path.is_file() and path.resolve().is_relative_to(self.root)),
-                key=lambda path: (path.stem.casefold(), str(path).casefold()),
+                key=tree_order,
             )
         self._show_matches()
 

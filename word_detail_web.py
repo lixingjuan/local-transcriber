@@ -18,6 +18,18 @@ from word_note_examples import HAN_CHARACTER, display_note
 from word_utils import word_key
 
 STYLE = """
+:root::-webkit-scrollbar { width: 8px; height: 8px; background: transparent; }
+:root::-webkit-scrollbar-track:vertical { margin: 2px 0; }
+:root::-webkit-scrollbar-track:horizontal { margin: 0 2px; }
+:root::-webkit-scrollbar-thumb {
+  background: #dedfe0; border: 1px solid transparent;
+  background-clip: padding-box; border-radius: 4px;
+}
+:root::-webkit-scrollbar-thumb:vertical { min-height: 24px; }
+:root::-webkit-scrollbar-thumb:horizontal { min-width: 24px; }
+:root::-webkit-scrollbar-thumb:hover { background-color: #b7babd; }
+:root::-webkit-scrollbar-thumb:active { background-color: #a6aaae; }
+:root::-webkit-scrollbar-corner { background: transparent; }
 body {
   margin: 0; color: #303136; background: white;
   font: 14px/1.45 -apple-system, BlinkMacSystemFont, sans-serif;
