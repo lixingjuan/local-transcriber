@@ -1958,41 +1958,51 @@ private struct TranscriptReaderPage<SidebarButton: View>: View {
             sidebarButton
                 .buttonStyle(.plain)
 
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 0) {
                 Text(record.title)
                     .font(.title2.weight(.bold))
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(minHeight: 44, alignment: .leading)
                     .accessibilityAddTraits(.isHeader)
 
-                ScrollView(.horizontal) {
-                    HStack(spacing: 8) {
-                        if worksheet != nil {
-                            Button { showWorksheet = true } label: {
-                                headerActionLabel { Text("BBC 练习题") }
-                            }
-                        }
-                        if !links.isEmpty {
-                            Menu {
-                                ForEach(links, id: \.label) { resource in
-                                    Link(resource.label, destination: resource.url)
+                HStack(spacing: 8) {
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 12) {
+                            if worksheet != nil {
+                                Button { showWorksheet = true } label: {
+                                    bbcActionLabel("BBC 练习题")
                                 }
-                            } label: {
-                                headerActionLabel { Text("BBC 资料") }
+                            }
+                            if !links.isEmpty {
+                                Menu {
+                                    ForEach(links, id: \.label) { resource in
+                                        Link(resource.label, destination: resource.url)
+                                    }
+                                } label: {
+                                    bbcActionLabel("BBC 资料")
+                                }
                             }
                         }
-                        Button { showMarks = true } label: {
-                            headerActionLabel {
-                                Label("标记", systemImage: model.visibleMarks.isEmpty ? "bookmark" : "bookmark.fill")
-                            }
-                        }
-                        .accessibilityValue("\(model.visibleMarks.count) 条")
-                        .disabled(isLoading || loadError != nil)
                     }
-                    .buttonStyle(.plain)
+                    .scrollIndicators(.hidden)
+                    .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Button { showMarks = true } label: {
+                        Label("标记", systemImage: model.visibleMarks.isEmpty ? "bookmark" : "bookmark.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.accentColor)
+                            .fixedSize()
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.accentColor.opacity(0.10), in: Capsule())
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityValue("\(model.visibleMarks.count) 条")
+                    .disabled(isLoading || loadError != nil)
                 }
-                .scrollIndicators(.hidden)
-                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+                .buttonStyle(.plain)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -2006,13 +2016,12 @@ private struct TranscriptReaderPage<SidebarButton: View>: View {
         }
     }
 
-    private func headerActionLabel<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        content()
-            .font(.subheadline.weight(.medium))
+    private func bbcActionLabel(_ title: LocalizedStringKey) -> some View {
+        Text(title)
+            .font(.caption)
+            .foregroundStyle(.secondary)
             .fixedSize()
-            .padding(.horizontal, 10)
-            .frame(minWidth: 44, minHeight: 44)
-            .background(Color(uiColor: .secondarySystemBackground), in: Capsule())
+            .frame(minWidth: 44, minHeight: 44, alignment: .leading)
             .contentShape(Rectangle())
     }
 
