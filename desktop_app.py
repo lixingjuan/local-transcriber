@@ -124,7 +124,7 @@ from desktop_vocabulary import VocabularyWorkspace, WordDetailDialog
 from history_store import HistoryStore, TranscriptionRecord
 from listening_library import MEDIA_EXTENSIONS, cloud_package_dirs, cloud_tree
 from vocabulary_context import VocabularyContext
-from vocabulary_store import VocabularyStore
+from vocabulary_store import FavoriteSource, VocabularyStore
 import cloud_marks
 from transcript_marks import SelectableSubtitles, SubtitleDelegate, subtitle_excerpt, utf16_length
 from mac_translation import CloudTranslationSync, MacTranslation, TranslationCache, supported as mac_translation_supported
@@ -2906,7 +2906,7 @@ class MainWindow(QMainWindow):
         self.transcript_list.itemClicked.connect(self._on_transcript_item_clicked)
         self.transcript_list.text_clicked.connect(self._on_transcript_text_clicked)
         self.transcript_list.mark_requested.connect(self._mark_selection)
-        self.transcript_list.word_lookup_requested.connect(self._open_reader_word)
+        self.transcript_list.word_lookup_requested.connect(self._open_transcript_word)
         self.transcript_list.selection_finished.connect(self._on_transcript_selection_finished)
         self.transcript_list.manual_scroll.connect(self._pause_transcript_follow)
         self.transcript_list.scroll_finished.connect(self._schedule_transcript_follow)
@@ -3475,7 +3475,7 @@ class MainWindow(QMainWindow):
         self.dictionary_workspace.play_requested.connect(self.media_player.pause)
         self.reader_word_dialog: WordDetailDialog | None = None
         if self._notes_workspace is not None:
-            self._notes_workspace.word_lookup_requested.connect(self._open_reader_word)
+            self._notes_workspace.word_lookup_requested.connect(self._open_note_word)
             self.vocabulary_workspace.favorite_changed.connect(self._notes_workspace.refresh_favorite_highlights)
         self._workspace_buttons = QButtonGroup(self)
         rail = self._workspace_rail = QWidget()
@@ -3557,15 +3557,29 @@ class MainWindow(QMainWindow):
         if self._integrated_mac_title_bar:
             self._align_mac_title()
 
-    def _open_reader_word(self, word: str, position: QPoint, sentence: str | None = None) -> None:
+    def _open_transcript_word(self, word: str, position: QPoint, sentence: str, timestamp_ms: int) -> None:
+        source: FavoriteSource = {"kind": "transcript", "title": self.reader_title.fullText()}
+        if self._preview_key:
+            source["path"] = self._preview_key
+        if timestamp_ms >= 0:
+            source["timestamp_ms"] = timestamp_ms
+        if url := self.bbc_resource_actions["url"].data():
+            source["url"] = url.toString()
+        self._open_reader_word(word, position, sentence, source=source)
+
+    def _open_note_word(self, word: str, position: QPoint) -> None:
+        source = self._notes_workspace.lookup_source(word) if self._notes_workspace is not None else None
+        self._open_reader_word(word, position, source.get("sentence", "") if source else "", source=source)
+
+    def _open_reader_word(
+        self, word: str, position: QPoint, sentence: str = "", *, source: FavoriteSource | None = None,
+    ) -> None:
         if self.reader_word_dialog is None:
             self.reader_word_dialog = WordDetailDialog(self.vocabulary_context, self)
             self.vocabulary_workspace.register_detail(self.reader_word_dialog.detail)
             self.reader_word_dialog.detail.play_requested.connect(self.media_player.pause)
         dialog = self.reader_word_dialog
-        if sentence is None:
-            sentence = self._notes_workspace.lookup_sentence(word) if self._notes_workspace is not None else ""
-        dialog.open_word(word, None, None, None, sentence=sentence)
+        dialog.open_word(word, None, None, None, sentence=sentence, favorite_source=source)
         screen = QApplication.screenAt(position) or QApplication.primaryScreen()
         if screen is None:
             dialog.move(position + QPoint(12, 12))

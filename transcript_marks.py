@@ -98,7 +98,7 @@ class SubtitleDelegate(QStyledItemDelegate):
 class SelectableSubtitles(QListWidget):
     text_clicked = Signal(QListWidgetItem, int)
     mark_requested = Signal(list)
-    word_lookup_requested = Signal(str, QPoint, str)
+    word_lookup_requested = Signal(str, QPoint, str, int)
     selection_finished = Signal()
     manual_scroll = Signal()
     scroll_finished = Signal()
@@ -235,9 +235,10 @@ class SelectableSubtitles(QListWidget):
             if len(context) <= 1200:
                 sentence = context
         position = self._menu.pos()
+        timestamp = self.item(min(self.selection)).data(Qt.ItemDataRole.UserRole) if word else None
         self.cancel_selection()
         if word:
-            self.word_lookup_requested.emit(word, position, sentence)
+            self.word_lookup_requested.emit(word, position, sentence, timestamp if timestamp is not None else -1)
 
     def _text_position(self, point, *, exact: bool = False, character: bool = False):
         item = self.itemAt(point)

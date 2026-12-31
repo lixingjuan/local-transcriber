@@ -28,7 +28,8 @@ from eudic_etymology import EtymologyDictionary
 from eudic_wordmap import EudicWordMap
 from vocabulary_context import VocabularyContext, WordDetailRequest
 from vocabulary_store import (
-    DATA, Textbook, VocabularyStore, local_recordings, pronunciation_credit, wiktionary_pronunciations,
+    DATA, FavoriteSource, Textbook, VocabularyStore, local_recordings, pronunciation_credit,
+    wiktionary_pronunciations,
 )
 from word_detail_web import WordDetailWeb
 from word_utils import word_key
@@ -354,6 +355,8 @@ class WordDetail(QWidget):
         self.hidden_extensions = set()
         self.collapsed_sections = set()
         self.current_word = ""
+        self.current_favorite_source = None
+        self.is_current_favorite = False
         self.current_note = None
         self.context.note_events.changed.connect(self._refresh_word_note)
         self.definition_entries = []
@@ -403,19 +406,48 @@ class WordDetail(QWidget):
             favorite = self.store.is_favorite(word)
             if favorite and not toggle:
                 return
-            favorite = self.store.set_favorite(word, not favorite)
+            source = self._collection_source() if not favorite else None
+            favorite = self.store.set_favorite(word, not favorite, source=source)
         except (OSError, sqlite3.Error) as error:
             self._set_status(f"无法更新生词本：{error}")
             return
         self.set_favorite_state(word, favorite)
         self.favorite_changed.emit(word, favorite)
 
-    def set_favorite_state(self, word: str, favorite: bool) -> None:
+    def _collection_source(self) -> FavoriteSource:
+        request = self.current_request
+        if request.favorite_source is not None:
+            source = request.favorite_source.copy()
+        elif isinstance(request.source, Textbook):
+            source = {"kind": "textbook", "title": request.source.title}
+        elif isinstance(request.source, int):
+            names = {key: title for key, title, _ in self.store.dictionaries()}
+            source = {"kind": "dictionary"}
+            if title := names.get(request.source):
+                source["title"] = title
+        else:
+            source = {"kind": "lookup"}
+        if request.chapter and source["kind"] in {"textbook", "dictionary"}:
+            source["chapter"] = request.chapter
+        if request.sentence:
+            source["sentence"] = request.sentence
+        return source
+
+    def set_favorite_state(self, word: str, favorite: bool, *, render: bool = True) -> None:
         if word_key(word) != word_key(self.current_word):
             return
         self.favorite_button.setText("★ 已加入" if favorite else "☆ 加入生词本")
         self.favorite_button.setToolTip("移出生词本" if favorite else "加入生词本")
         self.favorite_button.setAccessibleName("移出生词本" if favorite else "加入生词本")
+        try:
+            source = self.store.favorite_source(word) if favorite else None
+        except (OSError, sqlite3.Error, ValueError):
+            source = None
+        changed = favorite != self.is_current_favorite or source != self.current_favorite_source
+        self.current_favorite_source = source
+        self.is_current_favorite = favorite
+        if changed and render:
+            self._render_body()
 
     def add_extension(self, book):
         self.extensions[book.path] = book, book.assets()
@@ -486,6 +518,7 @@ class WordDetail(QWidget):
                 ordered_sections.append((key, title, key not in self.collapsed_sections, content, assets))
         self.body.show_content(
             self.definition_entries, ordered_sections, word=self.current_word, note=self.current_note,
+            favorite=self.is_current_favorite, favorite_source=self.current_favorite_source,
         )
 
     def _read_word_note(self):
@@ -537,6 +570,10 @@ class WordDetail(QWidget):
                     self.collapsed_sections.add(key)
         elif action == "edit-note":
             self._edit_word_note()
+        elif action == "open-favorite-source" and self.current_favorite_source:
+            url = QUrl(self.current_favorite_source.get("url", ""))
+            if url.scheme() in {"http", "https"} and url.host():
+                QDesktopServices.openUrl(url)
 
     def show_request(self, request: WordDetailRequest):
         self.current_request = request
@@ -554,11 +591,11 @@ class WordDetail(QWidget):
         self.word_map.set_word(word, request.sense_id)
         self.heading.set_word(word)
         self.favorite_button.setVisible(bool(word))
-        if word:
-            try:
-                self.set_favorite_state(word, self.store.is_favorite(word))
-            except (OSError, sqlite3.Error):
-                self.set_favorite_state(word, False)
+        try:
+            favorite = self.store.is_favorite(word) if word else False
+        except (OSError, sqlite3.Error):
+            favorite = False
+        self.set_favorite_state(word, favorite, render=False)
         self.dictionary_button.setVisible(bool(word) and platform == "darwin")
         self.accent_indices.clear()
         for button in self.accent_buttons.values():
@@ -796,11 +833,14 @@ class WordDetailDialog(QDialog):
         self.finished.connect(self.detail.stop_playback)
         self.history = []
 
-    def open_word(self, word: str, sense_id: str, source, chapter, *, sentence=""):
+    def open_word(
+        self, word: str, sense_id: str, source, chapter, *,
+        sentence="", favorite_source: FavoriteSource | None = None,
+    ):
         self.history.clear()
         self._show_request(WordDetailRequest(
             word=word, source=source, chapter=chapter, sense_id=sense_id,
-            fallback_to_global=True, autoplay=True, sentence=sentence,
+            fallback_to_global=True, autoplay=True, sentence=sentence, favorite_source=favorite_source,
         ), save_to_favorites=True)
         self.show()
         self.raise_()
@@ -817,10 +857,14 @@ class WordDetailDialog(QDialog):
         self._navigate(WordDetailRequest(
             word=word, source=current.source, chapter=current.chapter, sense_id=sense_id,
             fallback_to_global=True,
+            favorite_source={"kind": "wordmap", "title": current.word},
         ))
 
     def _follow_lemma(self, word: str):
-        self._navigate(WordDetailRequest(word=word, autoplay=True))
+        self._navigate(WordDetailRequest(
+            word=word, autoplay=True,
+            favorite_source={"kind": "lemma", "title": self.detail.current_word},
+        ))
 
     def _navigate(self, request: WordDetailRequest):
         current = self.detail.current_request
@@ -1539,15 +1583,28 @@ class VocabularyWorkspace(SidebarSplitter):
     def _show_word(self, word: str, *, autoplay: bool = True):
         if self.uses_external_lookup():
             return
+        selected = self.textbooks.currentData()
+        book = self._selected_book()
+        chapter = self._selected_chapter()
         if self.context.primary_library is not None:
-            self.detail.show_request(WordDetailRequest(word=word, autoplay=autoplay))
+            source: FavoriteSource | None = None
+            library = self._selected_library()
+            if book is not None:
+                source = {"kind": "textbook", "title": book.title}
+            elif library is not None:
+                source = {"kind": "dictionary", "title": library.title}
+            elif isinstance(selected, int):
+                source = {"kind": "dictionary", "title": self.textbooks.currentData(Qt.ItemDataRole.ToolTipRole)}
+            if source is not None and chapter:
+                source["chapter"] = chapter
+            self.detail.show_request(WordDetailRequest(
+                word=word, autoplay=autoplay, favorite_source=source,
+            ))
             return
-        if self.textbooks.currentData() == FAVORITES_SOURCE:
+        if selected == FAVORITES_SOURCE:
             self.detail.show_request(WordDetailRequest(word=word, autoplay=autoplay))
             return
         sense_id = None
-        book = self._selected_book()
-        chapter = self._selected_chapter()
         if book:
             item = self.chapter_tree.currentItem()
             entry = None
@@ -1559,7 +1616,7 @@ class VocabularyWorkspace(SidebarSplitter):
             ))
         else:
             self.detail.show_request(WordDetailRequest(
-                word=word, source=self.textbooks.currentData(), chapter=chapter,
+                word=word, source=selected, chapter=chapter,
                 sense_id=sense_id, autoplay=autoplay,
             ))
 
@@ -1583,13 +1640,16 @@ class VocabularyWorkspace(SidebarSplitter):
         self.detail.stop_playback()
         source = request.source if request is not None else self._selected_book() or self.textbooks.currentData()
         chapter = request.chapter if request is not None else self._selected_chapter()
-        self._open_word_dialog(word, sense_id, None if source == FAVORITES_SOURCE else source, chapter)
+        self._open_word_dialog(
+            word, sense_id, None if source == FAVORITES_SOURCE else source, chapter,
+            favorite_source={"kind": "wordmap", "title": request.word if request else self.detail.current_word},
+        )
 
     def _open_lemma(self, word: str, origin: WordDetail):
         origin.stop_playback()
-        self._open_word_dialog(word, None, None, None)
+        self._open_word_dialog(word, None, None, None, favorite_source={"kind": "lemma", "title": origin.current_word})
 
-    def _open_word_dialog(self, word, sense_id, source, chapter):
+    def _open_word_dialog(self, word, sense_id, source, chapter, *, favorite_source=None):
         if self.word_dialog is None:
             self.word_dialog = WordDetailDialog(self.context, self.window())
             self._attach_extension_menu(self.word_dialog.detail)
@@ -1602,7 +1662,7 @@ class VocabularyWorkspace(SidebarSplitter):
             self.word_dialog.detail.play_requested.connect(self.detail.stop_playback)
             self.detail.play_requested.connect(self.word_dialog.detail.stop_playback)
             self.word_dialog.detail.favorite_changed.connect(self._favorite_changed)
-        self.word_dialog.open_word(word, sense_id, source, chapter)
+        self.word_dialog.open_word(word, sense_id, source, chapter, favorite_source=favorite_source)
 
     def stop_playback(self):
         for detail in self._details():

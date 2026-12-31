@@ -12,6 +12,7 @@ from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import NotRequired, TypedDict
 from urllib.parse import quote, unquote, urlsplit
 
 from word_utils import word_key
@@ -24,6 +25,16 @@ AUDIO_PACKS = {
     "eng-wcp-us": ("美音", "Wikimedia Commons", ""),
 }
 WIKTIONARY_AUDIO_DB = DATA / "local" / "pronunciation" / "wiktionary.sqlite3"
+
+
+class FavoriteSource(TypedDict):
+    kind: str
+    title: NotRequired[str]
+    path: NotRequired[str]
+    url: NotRequired[str]
+    chapter: NotRequired[str]
+    sentence: NotRequired[str]
+    timestamp_ms: NotRequired[int]
 
 
 class Textbook:
@@ -160,7 +171,8 @@ class VocabularyStore:
                 CREATE TABLE IF NOT EXISTS favorite_words (
                     word_key TEXT PRIMARY KEY,
                     word TEXT NOT NULL,
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    source TEXT
                 ) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS mastered_words (
                     word_key TEXT PRIMARY KEY
@@ -175,12 +187,16 @@ class VocabularyStore:
                     note_key TEXT NOT NULL
                 ) WITHOUT ROWID;
             """)
-            chapter_column = "SELECT 1 FROM pragma_table_info('entries') WHERE name = 'chapter'"
-            if not db.execute(chapter_column).fetchone():
-                with db:
-                    db.execute("BEGIN IMMEDIATE")
-                    if not db.execute(chapter_column).fetchone():
-                        db.execute("ALTER TABLE entries ADD COLUMN chapter TEXT NOT NULL DEFAULT ''")
+            for table, column, declaration in (
+                ("entries", "chapter", "TEXT NOT NULL DEFAULT ''"),
+                ("favorite_words", "source", "TEXT"),
+            ):
+                column_exists = "SELECT 1 FROM pragma_table_info(?) WHERE name = ?"
+                if not db.execute(column_exists, (table, column)).fetchone():
+                    with db:
+                        db.execute("BEGIN IMMEDIATE")
+                        if not db.execute(column_exists, (table, column)).fetchone():
+                            db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
         except sqlite3.Error:
             db.close()
             raise
@@ -277,7 +293,14 @@ class VocabularyStore:
                 "SELECT 1 FROM favorite_words WHERE word_key = ?", (key,)
             ).fetchone() is not None
 
-    def set_favorite(self, word: str, favorite: bool) -> bool:
+    def favorite_source(self, word: str) -> FavoriteSource | None:
+        with closing(self.connect()) as db:
+            row = db.execute(
+                "SELECT source FROM favorite_words WHERE word_key = ?", (word_key(word),)
+            ).fetchone()
+        return json.loads(row[0]) if row and row[0] is not None else None
+
+    def set_favorite(self, word: str, favorite: bool, *, source: FavoriteSource | None = None) -> bool:
         """Persist *word* as a favorite and return its resulting state."""
         display = " ".join(word.split())
         key = word_key(display)
@@ -286,8 +309,10 @@ class VocabularyStore:
         with closing(self.connect()) as db, db:
             if favorite:
                 db.execute(
-                    "INSERT OR IGNORE INTO favorite_words(word_key, word, created_at) VALUES (?, ?, ?)",
-                    (key, display, datetime.now().astimezone().isoformat(timespec="microseconds")),
+                    """INSERT INTO favorite_words(word_key, word, created_at, source) VALUES (?, ?, ?, ?)
+                       ON CONFLICT(word_key) DO NOTHING""",
+                    (key, display, datetime.now().astimezone().isoformat(timespec="microseconds"),
+                     json.dumps(source, ensure_ascii=False) if source is not None else None),
                 )
             else:
                 db.execute("DELETE FROM favorite_words WHERE word_key = ?", (key,))

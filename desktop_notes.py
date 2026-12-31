@@ -26,6 +26,7 @@ from epub_excerpt_store import EPUBExcerpt, EPUBExcerptStore
 from mac_translation import MacTranslation, TranslationCache, supported as mac_translation_supported
 from transcript_marks import utf16_length
 from vocabulary_context import VocabularyContext
+from vocabulary_store import FavoriteSource
 
 
 MARKDOWN_READER_WIDTH = 1000
@@ -1014,6 +1015,26 @@ class NotesWorkspace(SidebarSplitter):
         if self._readers.currentWidget() is self.preview:
             return self.preview.lookup_sentence(word)
         return ""
+
+    def lookup_source(self, word: str) -> FavoriteSource | None:
+        path = self._selected
+        if path is None:
+            return None
+        source: FavoriteSource = {
+            "kind": path.suffix.casefold().lstrip("."), "title": self.title.text(), "path": str(path),
+        }
+        if sentence := self.lookup_sentence(word):
+            source["sentence"] = sentence
+        if self._book is not None and self._readers.currentWidget() is self.preview:
+            cursor = self.preview.textCursor()
+            if cursor.selectedText() == word:
+                cursor.setPosition(cursor.selectionStart())
+                for block, chapter in self.preview._source_blocks():
+                    if block == cursor.block():
+                        if chapter:
+                            source["chapter"] = chapter
+                        break
+        return source
 
     def _toggle_favorite_highlights(self, enabled: bool) -> None:
         if self.vocabulary is not None and self.vocabulary.settings is not None:

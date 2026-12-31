@@ -85,6 +85,21 @@ class DesktopEPUBTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
+    def test_epub_word_source_identifies_the_open_book_and_chapter(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "book.epub"
+            write_epub(path)
+            workspace = NotesWorkspace(path.parent)
+            self.addCleanup(workspace.close)
+            workspace.refresh()
+            workspace.list.setCurrentRow(0)
+            cursor = workspace.preview.document().find("reader", options=QTextDocument.FindFlag.FindCaseSensitively)
+            workspace.preview.setTextCursor(cursor)
+            self.assertEqual(workspace.lookup_source("reader"), {
+                "kind": "epub", "title": "Continuous Reader", "path": str(path.resolve()),
+                "chapter": "Chapter One", "sentence": "Hello reader.",
+            })
+
     def test_book_excerpt_returns_to_the_saved_occurrence_after_reopening(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

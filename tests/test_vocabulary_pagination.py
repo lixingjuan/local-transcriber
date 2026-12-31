@@ -50,6 +50,26 @@ class VocabularyPaginationTests(unittest.TestCase):
             )
         self.dictionary_id = dictionary_id
 
+    def test_favorite_source_migration_keeps_the_first_collection(self):
+        legacy = VocabularyStore(self.store.path.with_name("legacy.sqlite3"))
+        with closing(sqlite3.connect(legacy.path)) as db, db:
+            db.execute("""
+                CREATE TABLE favorite_words (
+                    word_key TEXT PRIMARY KEY, word TEXT NOT NULL, created_at TEXT NOT NULL
+                ) WITHOUT ROWID
+            """)
+            db.execute("INSERT INTO favorite_words VALUES (?, ?, ?)", ("old", "Old", "2025-01-01"))
+
+        first = {"kind": "transcript", "title": "第一期", "timestamp_ms": 0, "sentence": "A first encounter."}
+        second = {"kind": "epub", "title": "第二个来源"}
+        legacy.set_favorite("Old", True, source=first)
+        self.assertTrue(legacy.is_favorite("old"))
+        self.assertIsNone(legacy.favorite_source("old"))
+        legacy.set_favorite("New", True, source=first)
+        legacy.set_favorite("new", True, source=second)
+        self.assertEqual(legacy.favorite_source("NEW"), first)
+        self.assertEqual(legacy.favorite_count(), 2)
+
     def test_dictionary_article_is_fully_expanded_without_nested_scrolling(self):
         source_style = b".nameBox { display:flex; transform:rotate(30deg) }"
         document = article_document(
@@ -226,6 +246,7 @@ class VocabularyPaginationTests(unittest.TestCase):
         workspace.chapter_tree.setCurrentItem(first)
         self.assertEqual(workspace.detail.current_request, WordDetailRequest(
             word="atmosphere", autoplay=True,
+            favorite_source={"kind": "textbook", "title": "雅思词汇真经", "chapter": "Chapter 1 自然地理"},
         ))
         self.assertIn("ECDICT 基础版", workspace.detail.meaning.text())
         self.assertIn("大气", workspace.detail.meaning.text())

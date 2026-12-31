@@ -48,7 +48,14 @@ main, .definition { display: flow-root; }
 }
 .definition .word-forms + p:not(.word-forms) { margin-top: 8px; }
 .definition .english { font-size: 13px; color: #4b4c53; }
-.word-note { border-top: 1px solid #ececef; padding: 10px 0 12px; }
+.word-note, .favorite-source { border-top: 1px solid #ececef; padding: 10px 0 12px; }
+.favorite-source h2 { margin: 0; font-size: 17px; }
+.favorite-source p { margin: 4px 0 0; }
+.favorite-source .source-label { color: #666871; }
+.favorite-source button {
+  border: 0; padding: 0; background: transparent; color: #175a9f;
+  font: inherit; text-decoration: underline; cursor: pointer;
+}
 .word-note header { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 .word-note header h2 { margin: 0; font-size: 17px; }
 .word-note header button {
@@ -290,7 +297,29 @@ def script_json(value):
     return json.dumps(value, ensure_ascii=False).replace("<", r"\u003c")
 
 
-def detail_document(entries, sections, token, *, word="", note=None):
+def _favorite_source_html(source):
+    source = source or {}
+    kinds = {
+        "lookup": "手动查词", "transcript": "转写稿", "epub": "EPUB", "pdf": "PDF",
+        "md": "Markdown", "markdown": "Markdown", "textbook": "教材",
+        "dictionary": "词库", "wordmap": "联想图谱", "lemma": "原形查词",
+    }
+    labels = [kinds.get(source.get("kind"), "未记录来源"), source.get("title"), source.get("chapter")]
+    if (timestamp := source.get("timestamp_ms")) is not None:
+        hours, remainder = divmod(timestamp // 1000, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        labels.append(f"{hours:02d}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes:02d}:{seconds:02d}")
+    parts = ['<section class="favorite-source"><h2>首次收录来源</h2>',
+             f'<p class="source-label">{escape(" · ".join(filter(None, labels)))}</p>']
+    if sentence := source.get("sentence"):
+        parts.append(f'<p>{escape(sentence)}</p>')
+    if source.get("url"):
+        parts.append('<p><button type="button" data-action="open-favorite-source">打开来源网页</button></p>')
+    parts.append("</section>")
+    return "".join(parts)
+
+
+def detail_document(entries, sections, token, *, word="", note=None, favorite=False, favorite_source=None):
     articles = []
     markup = [definition_html(entries, word=word)]
     if word:
@@ -305,6 +334,8 @@ def detail_document(entries, sections, token, *, word="", note=None):
                 markup.append(f'<p class="headword">归入 {escape(headword)}</p>')
             markup.append(f'<div class="word-note-content">{_word_note_html(markdown, word, headword)}</div>')
         markup.append("</section>")
+        if favorite:
+            markup.append(_favorite_source_html(favorite_source))
     for key, title, expanded, content, assets in sections:
         if assets is not None:
             article = parse_article(content, assets)
@@ -349,10 +380,13 @@ class WordDetailWeb(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(NativeWebViewHost(self.web, self, interactive=True))
 
-    def show_content(self, entries, sections, *, word="", note=None):
+    def show_content(self, entries, sections, *, word="", note=None, favorite=False, favorite_source=None):
         self.token = token_urlsafe(18)
         if self.web is not None:
-            self.web.loadHtml(detail_document(entries, sections, self.token, word=word, note=note))
+            self.web.loadHtml(detail_document(
+                entries, sections, self.token, word=word, note=note,
+                favorite=favorite, favorite_source=favorite_source,
+            ))
 
     def update_graph(self, markup):
         if self.web is not None:

@@ -206,6 +206,31 @@ class DesktopAppTests(unittest.TestCase):
             window.close()
             self.assertFalse(dialog.isVisible())
 
+    def test_transcript_lookup_preserves_the_first_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
+            window = MainWindow(HistoryStore(root / "history.json"), settings=settings)
+            self.addCleanup(window.close)
+            transcript = window.transcript_list
+            word = "takeaway"
+            items = [{"start": 42.5, "end": 45, "text": "Here is the takeaway."}]
+            first = str(root / "first.json")
+            second = str(root / "second.json")
+            with patch.object(window, "_load_preview_audio"), patch("desktop_vocabulary.WordDetail.play_pronunciations"):
+                for title, record in (("First episode", first), ("Second episode", second)):
+                    window.reader_title.setText(title)
+                    window._show_transcript_result(str(root / "audio.wav"), items, record_key=record)
+                    start = transcript.item(0).text().index(word)
+                    transcript.selection = {0: (start, start + len(word))}
+                    transcript._lookup_selection()
+            source = window.vocabulary_context.store.favorite_source(word)
+            self.assertEqual(source, {
+                "kind": "transcript", "title": "First episode", "path": first,
+                "timestamp_ms": 42500, "sentence": "Here is the takeaway.",
+            })
+            self.assertEqual(window.reader_word_dialog.detail.current_favorite_source, source)
+
     def test_restores_maximized_window_state(self):
         with tempfile.TemporaryDirectory() as directory:
             settings_path = str(Path(directory) / "settings.ini")

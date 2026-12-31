@@ -9,7 +9,7 @@ from PySide6.QtCore import QObject, QSettings, Signal
 
 from dictionary_library import DictionaryLibrary
 from dictionary_search import DictionarySearchService
-from vocabulary_store import VocabularyStore
+from vocabulary_store import FavoriteSource, Textbook, VocabularyStore
 
 
 @dataclass(frozen=True)
@@ -24,6 +24,7 @@ class WordDetailRequest:
     fallback_to_global: bool = False
     autoplay: bool = False
     sentence: str = ""
+    favorite_source: FavoriteSource | None = None
 
     @property
     def is_lookup(self) -> bool:
