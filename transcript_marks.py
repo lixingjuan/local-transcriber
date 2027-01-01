@@ -46,6 +46,15 @@ class SubtitleDelegate(QStyledItemDelegate):
         row = index.row()
         rect = option.rect
         document = self.document(index.data(), rect.width())
+        if ranges := view.favorite_ranges.get(row):
+            underline = QTextCharFormat()
+            underline.setUnderlineStyle(QTextCharFormat.UnderlineStyle.DashUnderline)
+            underline.setUnderlineColor(QColor("#518473"))
+            cursor = QTextCursor(document)
+            for start, end in ranges:
+                cursor.setPosition(start)
+                cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+                cursor.mergeCharFormat(underline)
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
         hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
         context = QAbstractTextDocumentLayout.PaintContext()
@@ -98,6 +107,7 @@ class SubtitleDelegate(QStyledItemDelegate):
 class SelectableSubtitles(QListWidget):
     text_clicked = Signal(QListWidgetItem, int)
     mark_requested = Signal(list)
+    favorite_requested = Signal(list)
     word_lookup_requested = Signal(str, QPoint, str, int)
     selection_finished = Signal()
     manual_scroll = Signal()
@@ -106,6 +116,7 @@ class SelectableSubtitles(QListWidget):
     def __init__(self) -> None:
         super().__init__()
         self.marked_ranges = defaultdict(list)
+        self.favorite_ranges = defaultdict(list)
         self.selection: dict[int, tuple[int, int]] = {}
         self._press = None
         self._anchor = None
@@ -114,6 +125,8 @@ class SelectableSubtitles(QListWidget):
         self._menu = QMenu(self)
         self._menu.addAction("标记", self._save_selection)
         self._menu.addAction("查词", self._lookup_selection)
+        self._menu.addAction("复制", self._copy_selection)
+        self._menu.addAction("收藏所选文字", self._favorite_selection)
         self._menu.aboutToHide.connect(self._selection_menu_closed)
         self.setItemDelegate(SubtitleDelegate(self))
         self.setResizeMode(QListWidget.ResizeMode.Adjust)
@@ -200,7 +213,16 @@ class SelectableSubtitles(QListWidget):
         # A menu may hide before its action is emitted.
         QTimer.singleShot(0, self, finish)
 
-    def _save_selection(self) -> None:
+    def _copy_selection(self) -> None:
+        if self.selection:
+            text = "\n".join(
+                subtitle_excerpt(self.item(row).text(), start, end)
+                for row, (start, end) in self.selection.items()
+            )
+            QApplication.clipboard().setText(text)
+        self.cancel_selection()
+
+    def _selected_parts(self) -> list[dict]:
         parts = []
         for row, (start, end) in self.selection.items():
             item = self.item(row)
@@ -210,12 +232,21 @@ class SelectableSubtitles(QListWidget):
             if trimmed:
                 start += utf16_length(excerpt) - utf16_length(excerpt.lstrip())
                 parts.append({
+                    "row": row,
                     "time": item.data(Qt.ItemDataRole.UserRole),
                     "start": start,
                     "text": trimmed,
                 })
-        if parts:
+        return parts
+
+    def _save_selection(self) -> None:
+        if parts := self._selected_parts():
             self.mark_requested.emit(parts)
+        self.cancel_selection()
+
+    def _favorite_selection(self) -> None:
+        if parts := self._selected_parts():
+            self.favorite_requested.emit(parts)
         self.cancel_selection()
 
     def _lookup_selection(self) -> None:

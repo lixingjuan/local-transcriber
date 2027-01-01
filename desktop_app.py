@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import shutil
+import sqlite3
 import sys
 import threading
 import traceback
@@ -123,6 +124,7 @@ from desktop_tree import (
 )
 from desktop_vocabulary import VocabularyWorkspace, WordDetailDialog
 from history_store import HistoryStore, TranscriptionRecord
+from listening_favorite_store import ListeningFavoriteStore
 from listening_library import MEDIA_EXTENSIONS, cloud_package_dirs, cloud_tree
 from vocabulary_context import VocabularyContext
 from vocabulary_store import FavoriteSource, VocabularyStore
@@ -1870,9 +1872,12 @@ class HistoryLibrary(QWidget):
         self.review_filter = QCheckBox("待复习")
         self.review_filter.setAccessibleName("只显示待复习的记录")
         self.review_filter.toggled.connect(self._filter_records)
+        self.all_favorites_button = PointerButton("全部收藏")
+        self.all_favorites_button.setObjectName("historyNewButton")
         filters = QHBoxLayout()
         filters.addWidget(self.source_filter, 1)
         filters.addWidget(self.review_filter)
+        filters.addWidget(self.all_favorites_button)
         history_controls.addLayout(filters)
 
         self.record_list = InteractiveHistoryList()
@@ -2330,6 +2335,7 @@ class MainWindow(QMainWindow):
             history_root / "transcription_history.json"
         )
         self.translation_cache = TranslationCache(self.history_store.path.parent / "Translations")
+        self.listening_favorite_store = ListeningFavoriteStore(self.history_store.path.parent / "listening-favorites.sqlite3")
         self._learning_entries: dict[str, listening_status.StatusEntry] = {}
         self._learning_sync_running = False
         self._learning_sync_again = False
@@ -2428,6 +2434,7 @@ class MainWindow(QMainWindow):
         self.library.retranscribe_requested.connect(self._request_retranscription)
         self.library.rename_requested.connect(self._rename_history_record)
         self.library.remove_requested.connect(self._remove_history_record)
+        self.library.all_favorites_button.clicked.connect(self._show_all_listening_favorites)
         self.library_splitter.addWidget(self.library)
         self.main_area = QWidget()
         main_layout = QVBoxLayout(self.main_area)
@@ -2913,6 +2920,10 @@ class MainWindow(QMainWindow):
         self.translation_button.clicked.connect(self._translate_preview)
         self.translation_button.hide()
         reader_actions.addWidget(self.translation_button)
+        self.favorites_button = PointerButton("本篇收藏 (0)")
+        self.favorites_button.setObjectName("readerAction")
+        self.favorites_button.setCheckable(True)
+        reader_actions.addWidget(self.favorites_button)
         chevron = QPixmap(20, 20)
         chevron.setDevicePixelRatio(2)
         chevron.fill(Qt.GlobalColor.transparent)
@@ -2956,12 +2967,14 @@ class MainWindow(QMainWindow):
         self.transcript_list.itemClicked.connect(self._on_transcript_item_clicked)
         self.transcript_list.text_clicked.connect(self._on_transcript_text_clicked)
         self.transcript_list.mark_requested.connect(self._mark_selection)
+        self.transcript_list.favorite_requested.connect(self._favorite_selection)
         self.transcript_list.word_lookup_requested.connect(self._open_transcript_word)
         self.transcript_list.selection_finished.connect(self._on_transcript_selection_finished)
         self.transcript_list.manual_scroll.connect(self._pause_transcript_follow)
         self.transcript_list.scroll_finished.connect(self._schedule_transcript_follow)
         self._transcript_marks: list[list[dict[str, object]]] = []
         self._displayed_transcript_marks: list[list[dict[str, object]]] | None = None
+        self._transcript_favorites: list[list[dict]] = []
 
         self.marks_button = PointerButton("标记 (0)")
         self.marks_button.setObjectName("readerAction")
@@ -3062,9 +3075,23 @@ class MainWindow(QMainWindow):
         subtitles_layout.setSpacing(5)
         subtitles_layout.addLayout(transcript_pane, 1)
         subtitles_layout.addWidget(self.marks_panel)
+        self.favorites_panel = self._create_listening_favorites_panel()
+        subtitles_layout.addWidget(self.favorites_panel)
+        self.favorites_panel.hide()
+        self.favorites_button.toggled.connect(self.favorites_panel.setVisible)
+
+        def update_panel_margin() -> None:
+            panel_open = self.marks_button.isChecked() or self.favorites_button.isChecked()
+            subtitles_layout.setContentsMargins(0, 0, 22 if panel_open else 0, 0)
+
         self.marks_button.toggled.connect(
-            lambda visible: subtitles_layout.setContentsMargins(0, 0, 22 if visible else 0, 0)
+            lambda visible: visible and self.favorites_button.setChecked(False)
         )
+        self.favorites_button.toggled.connect(
+            lambda visible: visible and self.marks_button.setChecked(False)
+        )
+        self.marks_button.toggled.connect(update_panel_margin)
+        self.favorites_button.toggled.connect(update_panel_margin)
         reader_layout.addLayout(subtitles_layout, 1)
 
         self.playing_title = ElidedLabel("未载入音频")
@@ -3167,6 +3194,8 @@ class MainWindow(QMainWindow):
         self.history_play_pause_shortcut.setAutoRepeat(False)
         self.history_play_pause_shortcut.activated.connect(self._toggle_playback)
         self.page_stack.addWidget(self.reader_page)
+        self.all_favorites_page = self._create_all_listening_favorites_page()
+        self.page_stack.addWidget(self.all_favorites_page)
         self.page_stack.setCurrentWidget(self.reader_page)
         self.page_stack.currentChanged.connect(self._update_reader_playback_context)
 
@@ -3277,17 +3306,19 @@ class MainWindow(QMainWindow):
                     stop:1 rgba(255,255,255,0));
                 border: none;
             }
-            QListWidget#transcriptMarksList {
+            QListWidget#transcriptMarksList, QListWidget#transcriptFavoritesList {
                 color: #25272a; background: rgba(255,255,255,0.82);
                 border: 1px solid #e3e9ee; border-radius: 12px;
                 padding: 6px; outline: none;
             }
-            QListWidget#transcriptMarksList::item {
+            QListWidget#transcriptMarksList::item, QListWidget#transcriptFavoritesList::item {
                 border: none; border-radius: 9px; padding: 12px 14px;
                 margin: 2px 1px; font-size: 14px;
             }
-            QListWidget#transcriptMarksList::item:hover { background: #f2f7fb; }
-            QListWidget#transcriptMarksList::item:selected {
+            QListWidget#transcriptMarksList::item:hover, QListWidget#transcriptFavoritesList::item:hover {
+                background: #f2f7fb;
+            }
+            QListWidget#transcriptMarksList::item:selected, QListWidget#transcriptFavoritesList::item:selected {
                 color: #155d9c; background: #e3f1fc;
             }
             QLabel#historyHeading { color: #202831; font-size: 17px; font-weight: 600; padding: 0 3px 3px; }
@@ -5299,6 +5330,7 @@ class MainWindow(QMainWindow):
                     self.settings.setValue(migrated_key, True)
         self._show_mark_state()
         self._sync_marks()
+        self._refresh_listening_favorites()
 
         self._set_reader_status()
         self.reader_stack.setCurrentWidget(self.reader_content)
@@ -5345,7 +5377,8 @@ class MainWindow(QMainWindow):
         # Qt offsets include the timestamp, padding and (for translations) original.
         result = []
         for part in selection:
-            for item in items:
+            row = part.get("row")
+            for item in items if row is None else items[row:row + 1]:
                 if round(float(item["start"]) * 1000) != part["time"]:
                     continue
                 prefix = len(format_clock(float(item["start"]))) + 4
@@ -5355,18 +5388,179 @@ class MainWindow(QMainWindow):
                 if offset < boundary:
                     original = subtitle_excerpt(text, 0, boundary - offset).rstrip()
                     if original:
-                        result.append(dict(part, type="original", text=original, start=offset))
+                        result.append(dict(time=part["time"], type="original", text=original, start=offset))
                 if offset + utf16_length(text) > boundary + 1:
                     tail = subtitle_excerpt(text, max(0, boundary + 1 - offset), utf16_length(text))
                     if tail.strip():
                         start = max(0, offset - boundary - 1) + utf16_length(tail) - utf16_length(tail.lstrip())
-                        result.append(dict(part, type="translation", text=tail.strip(), start=start))
+                        result.append(dict(time=part["time"], type="translation", text=tail.strip(), start=start))
                 break
         return result
 
     def _mark_selection(self, selection):
         if parts := self._relative_parts(selection):
             self._add_transcript_mark(parts)
+
+    def _create_listening_favorites_panel(self) -> QFrame:
+        panel = QFrame()
+        panel.setMinimumWidth(244)
+        panel.setMaximumWidth(300)
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.favorites_status = QLabel()
+        self.favorites_status.setObjectName("secondaryText")
+        self.favorites_status.setWordWrap(True)
+        layout.addWidget(self.favorites_status)
+        self.favorites_list = QListWidget()
+        self.favorites_list.setObjectName("transcriptFavoritesList")
+        self.favorites_list.setAccessibleName("本篇收藏")
+        self.favorites_list.setWordWrap(True)
+        self.favorites_list.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self.favorites_list.setTextElideMode(Qt.TextElideMode.ElideNone)
+        self.favorites_list.itemClicked.connect(self._jump_to_listening_favorite)
+        self.favorites_list.itemActivated.connect(self._jump_to_listening_favorite)
+        layout.addWidget(self.favorites_list, 1)
+        self.remove_favorite_button = PointerButton("取消收藏")
+        self.remove_favorite_button.setObjectName("readerAction")
+        self.remove_favorite_button.setEnabled(False)
+        self.remove_favorite_button.clicked.connect(self._remove_listening_favorite)
+        self.favorites_list.currentItemChanged.connect(
+            lambda item, _previous: self.remove_favorite_button.setEnabled(item is not None)
+        )
+        layout.addWidget(self.remove_favorite_button, alignment=Qt.AlignmentFlag.AlignRight)
+        return panel
+
+    def _refresh_listening_favorites(self) -> None:
+        self.favorites_list.clear()
+        self._transcript_favorites = []
+        message = "还没有收藏。选中字幕后，点「收藏所选文字」。"
+        try:
+            if self._preview_key is not None:
+                self._transcript_favorites = self.listening_favorite_store.list(self._preview_key)
+        except (OSError, sqlite3.Error, ValueError):
+            message = "暂时无法读取本篇收藏。"
+        for parts in self._transcript_favorites:
+            timestamp = format_clock(parts[0]["time"] / 1000)
+            excerpt = "\n".join(part["text"] for part in parts)
+            item = QListWidgetItem(f"{timestamp}\n{excerpt}")
+            item.setData(Qt.ItemDataRole.UserRole, parts)
+            self.favorites_list.addItem(item)
+        self.favorites_button.setText(f"本篇收藏 ({len(self._transcript_favorites)})")
+        self.favorites_status.setText(message)
+        self.favorites_status.setVisible(not self._transcript_favorites)
+        self.favorites_list.setVisible(bool(self._transcript_favorites))
+        self._highlight_transcript_marks()
+
+    def _favorite_selection(self, selection: list[dict]) -> None:
+        if self._preview_key is None or not (parts := self._relative_parts(selection)):
+            return
+        try:
+            self.listening_favorite_store.save(self._preview_key, parts)
+        except (OSError, sqlite3.Error):
+            QMessageBox.warning(self, "收藏未保存", "无法保存本篇收藏，请重试。")
+            return
+        self._refresh_listening_favorites()
+
+    def _jump_to_listening_favorite(self, item: QListWidgetItem) -> None:
+        if not self._reveal_listening_favorite(item.data(Qt.ItemDataRole.UserRole)):
+            self.favorites_status.setText("暂时无法定位这条收藏的字幕。")
+            self.favorites_status.show()
+        else:
+            self.favorites_status.hide()
+
+    def _reveal_listening_favorite(self, parts: list[dict]) -> bool:
+        match = next(self._transcript_excerpt_ranges(parts, self._transcript_rows_by_time()), None)
+        if match is None:
+            return False
+        self.transcript_list.center_playback_row(match[0])
+        self._pause_transcript_follow()
+        return True
+
+    def _remove_listening_favorite(self) -> None:
+        item = self.favorites_list.currentItem()
+        if self._preview_key is None or item is None:
+            return
+        try:
+            self.listening_favorite_store.remove(self._preview_key, item.data(Qt.ItemDataRole.UserRole))
+        except (OSError, sqlite3.Error):
+            self.favorites_status.setText("未能取消收藏，请重试。")
+            self.favorites_status.show()
+            return
+        self._refresh_listening_favorites()
+
+    def _create_all_listening_favorites_page(self) -> QFrame:
+        page = QFrame()
+        page.setObjectName("readerContent")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(22, 18, 22, 18)
+        heading = QLabel("全部收藏")
+        heading.setObjectName("workspaceHeading")
+        layout.addWidget(heading)
+        self.all_favorites_status = QLabel()
+        self.all_favorites_status.setObjectName("secondaryText")
+        self.all_favorites_status.setWordWrap(True)
+        layout.addWidget(self.all_favorites_status)
+        self.all_favorites_list = QListWidget()
+        self.all_favorites_list.setObjectName("transcriptFavoritesList")
+        self.all_favorites_list.setAccessibleName("全部收藏")
+        self.all_favorites_list.setWordWrap(True)
+        self.all_favorites_list.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self.all_favorites_list.setTextElideMode(Qt.TextElideMode.ElideNone)
+        self.all_favorites_list.itemClicked.connect(self._open_all_listening_favorite)
+        self.all_favorites_list.itemActivated.connect(self._open_all_listening_favorite)
+        layout.addWidget(self.all_favorites_list, 1)
+        return page
+
+    def _show_all_listening_favorites(self) -> None:
+        self.all_favorites_list.clear()
+        records = {record.result_path: record.title for record in self._history_catalog.values()}
+        message = "还没有收藏。选中字幕后，点「收藏所选文字」。"
+        try:
+            favorites = self.listening_favorite_store.list_all()
+        except (OSError, sqlite3.Error, ValueError):
+            favorites = []
+            message = "暂时无法读取全部收藏。"
+        for record_key, parts in favorites:
+            title = records.get(record_key) or self._result_title(Path(record_key))
+            timestamp = format_clock(parts[0]["time"] / 1000)
+            excerpt = "\n".join(part["text"] for part in parts)
+            item = QListWidgetItem(f"{title} · {timestamp}\n{excerpt}")
+            item.setData(Qt.ItemDataRole.UserRole, (record_key, parts))
+            self.all_favorites_list.addItem(item)
+        self.all_favorites_status.setText(message)
+        self.all_favorites_status.setVisible(not favorites)
+        self.all_favorites_list.setVisible(bool(favorites))
+        self.page_stack.setCurrentWidget(self.all_favorites_page)
+
+    def _open_all_listening_favorite(self, item: QListWidgetItem) -> None:
+        record_key, parts = item.data(Qt.ItemDataRole.UserRole)
+        result = relocated_cloud_record_file(Path(record_key)).resolve()
+        if record_key == self._preview_key or str(result) == self._preview_key:
+            self.show_history()
+        else:
+            record = next((record for record in self._history_catalog.values()
+                           if record.result_path == str(result)), None)
+            try:
+                if not self._open_existing_result_path(
+                    result,
+                    fallback_media=Path(record.media_path) if record is not None else None,
+                    title=record.title if record is not None else None,
+                    record_id=record.id if record is not None else None,
+                ):
+                    return
+            except (OSError, ValueError):
+                self.all_favorites_status.setText("暂时无法打开这条收藏的转写记录。")
+                self.all_favorites_status.show()
+                return
+        if str(result) == self._preview_key and str(result) != record_key:
+            try:
+                self.listening_favorite_store.relocate(record_key, str(result))
+            except (OSError, sqlite3.Error):
+                self._set_reader_status("暂时无法更新这篇收藏的来源位置。")
+            else:
+                self._refresh_listening_favorites()
+        if not self._reveal_listening_favorite(parts):
+            self._set_reader_status("暂时无法定位这条收藏的字幕。")
 
     def _marks_foreground(self, state):
         if state == Qt.ApplicationState.ApplicationActive:
@@ -5547,27 +5741,38 @@ class MainWindow(QMainWindow):
             self._stop_mark_playback()
             self.media_player.setPosition(end)
 
-    def _highlight_transcript_marks(self) -> None:
+    def _transcript_rows_by_time(self) -> dict[int, list[int]]:
         view = self.transcript_list
-        view.marked_ranges.clear()
         rows_by_time = {}
         for row in range(view.count()):
             time = view.item(row).data(Qt.ItemDataRole.UserRole)
             rows_by_time.setdefault(time, []).append(row)
-        for mark in self._transcript_marks:
-            for part in mark:
-                matches = []
-                for row in rows_by_time.get(part["time"], ()):
-                    item = self._preview_items[row]
-                    start = view._text_start(view.item(row)) + part["start"]
-                    if part["type"] == "translation":
-                        start += utf16_length(str(item["text"]).strip()) + 1
-                    end = start + utf16_length(part["text"])
-                    if subtitle_excerpt(view.item(row).text(), start, end) == part["text"]:
-                        matches.append((row, start, end))
-                if len(matches) == 1:
-                    row, start, end = matches[0]
-                    view.marked_ranges[row].append((start, end))
+        return rows_by_time
+
+    def _transcript_excerpt_ranges(self, parts: list[dict], rows_by_time: dict[int, list[int]]):
+        view = self.transcript_list
+        for part in parts:
+            matches = []
+            for row in rows_by_time.get(part["time"], ()):
+                item = view.item(row)
+                start = view._text_start(item) + part["start"]
+                if part["type"] == "translation":
+                    start += item.data(SubtitleDelegate.source_length_role) + 1
+                end = start + utf16_length(part["text"])
+                if subtitle_excerpt(item.text(), start, end) == part["text"]:
+                    matches.append((row, start, end))
+            if len(matches) == 1:
+                yield matches[0]
+
+    def _highlight_transcript_marks(self) -> None:
+        view = self.transcript_list
+        rows_by_time = self._transcript_rows_by_time()
+        for excerpts, highlights in ((self._transcript_marks, view.marked_ranges),
+                                    (self._transcript_favorites, view.favorite_ranges)):
+            highlights.clear()
+            for parts in excerpts:
+                for row, start, end in self._transcript_excerpt_ranges(parts, rows_by_time):
+                    highlights[row].append((start, end))
         view.viewport().update()
 
     def _on_mark_clicked(self, item: QListWidgetItem) -> None:

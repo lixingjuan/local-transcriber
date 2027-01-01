@@ -2801,6 +2801,44 @@ print(json.dumps({{"done": True}}), flush=True)
             self.assertEqual(window._transcript_marks, [])
             self.assertEqual(window.settings.value(key, [], type=list), legacy)
 
+    def test_all_listening_favorites_opens_the_saved_subtitle_in_each_record(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        history = HistoryStore(root / "history.json")
+        settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
+        window = MainWindow(history, settings=settings)
+        self.addCleanup(window.close)
+        window.show()
+        records = []
+        for name, row in (("First lesson", 58), ("Second lesson", 54)):
+            audio = root / f"{name}.wav"
+            audio.touch()
+            result = root / f"{name}.json"
+            segments = [{"start": index, "end": index + 1, "text": f"{name}, line {index}."}
+                        for index in range(60)]
+            result.write_text(json.dumps({"segments": segments, "metadata": {"source": str(audio)}}))
+            history.upsert(title=name, result_path=result, media_path=audio)
+            window.listening_favorite_store.save(str(result), [
+                dict(time=row * 1000, type="original", start=0, text=name),
+            ])
+            records.append((result, row))
+        window._refresh_library()
+
+        with patch.object(window, "_load_preview_audio"), patch.object(window, "_play_preview") as play:
+            for index in (0, 1, 1):
+                result, row = records[-1 - index]
+                window.library.all_favorites_button.click()
+                self.assertIs(window.page_stack.currentWidget(), window.all_favorites_page)
+                self.assertEqual(window.all_favorites_list.count(), 2)
+                item = window.all_favorites_list.item(index)
+                self.assertTrue(item.text().startswith(f"{result.stem} · "))
+                window.all_favorites_list.itemClicked.emit(item)
+                self.app.processEvents()
+                self.assertEqual(window._preview_key, str(result))
+                self.assertIs(window.page_stack.currentWidget(), window.reader_page)
+                self.assertTrue(window.transcript_list.playback_row_is_visible(row))
+                self.assertIn(row, window.transcript_list.favorite_ranges)
+            play.assert_not_called()
+
     def test_dragging_subtitles_marks_text_without_clicking_and_restores_per_record(self):
         segments = [
             {"start": 0.0, "end": 1.0, "text": "Mark this phrase."},
