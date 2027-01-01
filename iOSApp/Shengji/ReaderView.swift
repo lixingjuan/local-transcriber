@@ -368,6 +368,11 @@ private struct MarkPlayback {
     @Published private(set) var refreshingCloudRecords = false
     @Published private var finishedInitialCloudScan = false
     @Published private var listeningProgress = ListeningProgressLibrary()
+    @Published private var listeningStatuses: [String: ListeningStatusEntry] = {
+        guard let data = UserDefaults.standard.data(forKey: "listeningStatuses.v1"),
+              let entries = try? JSONDecoder().decode([String: ListeningStatusEntry].self, from: data) else { return [:] }
+        return entries.filter { $0.value.isValid }
+    }()
     @Published private var markCounts: [String: Int] = [:]
     private var openRecord: SavedRecord?
     private var recordLoadTask: Task<Void, Never>?
@@ -466,6 +471,48 @@ private struct MarkPlayback {
         return progress.position > 0 ? "听到 \(playbackClock(progress.position))" : "听了一部分"
     }
 
+    func learningStatus(for record: SavedRecord) -> ListeningStatus {
+        listeningStatuses[record.recordingKey]?.status ?? .unmarked
+    }
+
+    func setLearningStatus(_ status: ListeningStatus, for record: SavedRecord) {
+        guard status != learningStatus(for: record) else { return }
+        let key = record.recordingKey
+        let entry = ListeningStatusEntry(status: status, device: progressDeviceID, previous: listeningStatuses[key])
+        mergeLearningStatuses([key: entry])
+        if record.cloudFolder != nil {
+            Task { await synchronizeLearningStatuses(records: [record]) }
+        }
+    }
+
+    private func mergeLearningStatuses(_ incoming: [String: ListeningStatusEntry]) {
+        let newer = incoming.filter { $0.value.isNewer(than: listeningStatuses[$0.key]) }
+        guard !newer.isEmpty else { return }
+        listeningStatuses.merge(newer) { _, latest in latest }
+        if let data = try? JSONEncoder().encode(listeningStatuses) {
+            UserDefaults.standard.set(data, forKey: "listeningStatuses.v1")
+        }
+    }
+
+    func synchronizeLearningStatuses(records: [SavedRecord]? = nil) async {
+        let defaults = UserDefaults.standard
+        guard let bookmark = defaults.data(forKey: "icloudFolderBookmark") else { return }
+        var folders: [String: String] = [:]
+        for record in records ?? cloudRecords {
+            folders[record.recordingKey] = record.cloudFolder
+        }
+        guard !folders.isEmpty else { return }
+        do {
+            let incoming = try await CloudListeningStatus.shared.synchronize(
+                bookmark: bookmark, folders: folders, device: progressDeviceID, local: listeningStatuses
+            )
+            guard !Task.isCancelled, defaults.data(forKey: "icloudFolderBookmark") == bookmark else { return }
+            mergeLearningStatuses(incoming)
+        } catch {
+            if !Task.isCancelled { NSLog("Learning status sync failed: %@", error.localizedDescription) }
+        }
+    }
+
     func markCount(for record: SavedRecord) -> Int {
         markCounts[record.storageKey, default: 0]
     }
@@ -545,6 +592,7 @@ private struct MarkPlayback {
                         Self.migrateCloudTranslations(candidates, bookmark: bookmark, deviceID: deviceID)
                     }
                 }
+                await self?.synchronizeLearningStatuses()
             } catch {
                 guard !Task.isCancelled else { return }
                 self?.error = "读取 iCloud 文件夹失败：\(error.localizedDescription)"
@@ -1467,8 +1515,10 @@ struct ReaderView: View {
                 if !model.waitingForCloudContinuation {
                     await model.synchronizeListeningProgress()
                     async let marks: Void = model.synchronizeMarks()
+                    async let statuses: Void = model.synchronizeLearningStatuses()
                     await model.synchronizeOpenTranslations()
                     await marks
+                    await statuses
                 }
                 do { try await Task.sleep(for: .seconds(15)) }
                 catch { return }
@@ -1752,15 +1802,24 @@ private struct RecordPicker: View {
     @State private var showImporter = false
     @State private var showFolderImporter = false
     @State private var folder: [String] = []
+    @State private var reviewOnly = false
 
     var body: some View {
         let library = model.listeningLibrary
         let currentFolder = (0...folder.count).reversed().lazy.map { Array(folder.prefix($0)) }
             .first(where: library.contains) ?? []
-        let folders = library.folders[currentFolder, default: []]
-        let records = library.recordings[currentFolder, default: []]
+        let folders = reviewOnly ? [] : library.folders[currentFolder, default: []]
+        let records = reviewOnly
+            ? SavedRecord.newestEpisodesFirst(library.orderedRecordings().filter { model.learningStatus(for: $0) == .review })
+            : library.recordings[currentFolder, default: []]
         VStack(spacing: 0) {
-            if let title = currentFolder.last {
+            Toggle("只显示待复习", isOn: $reviewOnly)
+                .font(.subheadline)
+                .tint(.teal)
+                .padding(.horizontal, 18)
+                .frame(minHeight: 44)
+            Divider()
+            if !reviewOnly, let title = currentFolder.last {
                 Button {
                     folder = Array(currentFolder.dropLast())
                 } label: {
@@ -1787,6 +1846,8 @@ private struct RecordPicker: View {
                 if folders.isEmpty && records.isEmpty {
                     if model.refreshingCloudRecords {
                         ProgressView("正在读取 iCloud 记录…")
+                    } else if reviewOnly {
+                        ContentUnavailableView("没有待复习的记录", systemImage: "list.bullet")
                     } else if !currentFolder.isEmpty {
                         ContentUnavailableView("此文件夹为空", systemImage: "folder")
                     } else {
@@ -1797,7 +1858,7 @@ private struct RecordPicker: View {
                 ForEach(folders, id: \.self) { path in folderRow(path) }
                 ForEach(records, id: \.storageKey) { record in recordRow(record) }
             }
-            .id(currentFolder)
+            .id(reviewOnly ? ["", "待复习"] : currentFolder)
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
 
@@ -1866,6 +1927,7 @@ private struct RecordPicker: View {
     private func recordRow(_ record: SavedRecord) -> some View {
         let isSelected = selectedRecord?.isSameRecording(as: record) == true
         let markCount = model.markCount(for: record)
+        let status = model.learningStatus(for: record)
         return Button {
             select(record)
         } label: {
@@ -1906,6 +1968,12 @@ private struct RecordPicker: View {
                             Text(record.addedAt, format: .dateTime.year().month().day().hour().minute())
                         }
                         Text(model.progressLabel(for: record))
+                        if status != .unmarked {
+                            Text(status.title)
+                                .fontWeight(.semibold)
+                                .foregroundStyle(.teal)
+                                .fixedSize()
+                        }
                     }
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -2009,6 +2077,25 @@ private struct TranscriptReaderPage<SidebarButton: View>: View {
                 .scrollIndicators(.hidden)
                 .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
                 .frame(maxWidth: .infinity, alignment: .leading)
+
+                Menu {
+                    Picker("学习状态", selection: Binding(
+                        get: { model.learningStatus(for: record) },
+                        set: { model.setLearningStatus($0, for: record) }
+                    )) {
+                        ForEach(ListeningStatus.allCases, id: \.self) { status in
+                            Text(status.title).tag(status)
+                        }
+                    }
+                } label: {
+                    Label(model.learningStatus(for: record).title, systemImage: "checkmark.circle")
+                        .font(.caption.weight(.semibold))
+                        .fixedSize()
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("学习状态")
+                .accessibilityValue(model.learningStatus(for: record).title)
 
                 Button { showMarks = true } label: {
                     Label("标记", systemImage: model.visibleMarks.isEmpty ? "bookmark" : "bookmark.fill")

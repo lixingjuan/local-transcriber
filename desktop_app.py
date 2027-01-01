@@ -5,12 +5,13 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from functools import lru_cache
 import io
 import json
+import logging
 import os
 import shutil
 import sys
@@ -126,6 +127,7 @@ from listening_library import MEDIA_EXTENSIONS, cloud_package_dirs, cloud_tree
 from vocabulary_context import VocabularyContext
 from vocabulary_store import FavoriteSource, VocabularyStore
 import cloud_marks
+import listening_status
 from transcript_marks import SelectableSubtitles, SubtitleDelegate, subtitle_excerpt, utf16_length
 from mac_translation import CloudTranslationSync, MacTranslation, TranslationCache, supported as mac_translation_supported
 from bbc_learning import (
@@ -134,6 +136,7 @@ from bbc_learning import (
 )
 
 from transcribe import (
+    TranscriptChapter,
     build_dialogue,
     diarize,
     download_audio,
@@ -1814,6 +1817,7 @@ class HistoryLibrary(QWidget):
         self._search_collapsed_groups: set[str] = set()
         self._group_animations: list[QVariantAnimation] = []
         self._mark_counts: dict[str, int] = {}
+        self._learning_statuses: dict[str, str] = {}
         self._records: list[TranscriptionRecord] = []
         layout = QVBoxLayout(self)
         left, top, right, bottom = SIDEBAR_LAYOUT_MARGINS
@@ -1863,7 +1867,13 @@ class HistoryLibrary(QWidget):
             self.source_filter.addItem(f"BBC · {programme.title}", programme.slug)
         self.source_filter.addItem("其他转写", "other")
         self.source_filter.currentIndexChanged.connect(self._filter_records)
-        history_controls.addWidget(self.source_filter)
+        self.review_filter = QCheckBox("待复习")
+        self.review_filter.setAccessibleName("只显示待复习的记录")
+        self.review_filter.toggled.connect(self._filter_records)
+        filters = QHBoxLayout()
+        filters.addWidget(self.source_filter, 1)
+        filters.addWidget(self.review_filter)
+        history_controls.addLayout(filters)
 
         self.record_list = InteractiveHistoryList()
         self.record_list.setObjectName("historyList")
@@ -1908,6 +1918,7 @@ class HistoryLibrary(QWidget):
         self, records: list[TranscriptionRecord], *,
         cloud_folders: dict[str, Path] | None = None,
         folders: set[tuple[str, ...]] | None = None,
+        learning_statuses: dict[str, str] | None = None,
     ) -> None:
         previous_paths = {record.id: record.result_path for record in self._records}
         self._mark_counts = {
@@ -1917,7 +1928,13 @@ class HistoryLibrary(QWidget):
         self._records = records
         self._cloud_folders = cloud_folders or {}
         self._folders = folders or set()
+        self._learning_statuses = learning_statuses or {}
         self._filter_records()
+
+    def set_learning_statuses(self, statuses: dict[str, str]) -> None:
+        if self._learning_statuses != statuses:
+            self._learning_statuses = statuses
+            self._filter_records()
 
     def set_mark_counts(self, counts: dict[str, int], *, replace: bool = False) -> None:
         if replace:
@@ -1974,6 +1991,7 @@ class HistoryLibrary(QWidget):
         query = self.search.text().strip().casefold()
         collapsed = self._search_collapsed_groups if query else self._collapsed_groups
         source = self.source_filter.currentData()
+        review_only = self.review_filter.isChecked()
         current_id = self._current_record_id()
         offset = self.record_list.verticalScrollBar().value()
         for animation in self._group_animations:
@@ -1986,17 +2004,19 @@ class HistoryLibrary(QWidget):
         grouped: dict[tuple[str, ...], list[tuple[TranscriptionRecord, date | None]]] = {}
         visible_folders = {
             folder for folder in self._folders
-            if source is None and (not query or query in "/".join(folder).casefold())
+            if not review_only and source is None and (not query or query in "/".join(folder).casefold())
         }
         for record in self._records:
+            if review_only and self._learning_statuses.get(record.id) != "review":
+                continue
             programme, published = self._record_date(record)
             category = self._category(record)
             if source is not None and source != programme:
                 continue
             if query not in record.title.casefold() and query not in "/".join(category).casefold():
                 continue
-            grouped.setdefault(category, []).append((record, published))
-            if category:
+            grouped.setdefault(() if review_only else category, []).append((record, published))
+            if category and not review_only:
                 visible_folders.add(category)
         folders_by_parent: dict[tuple[str, ...], set[tuple[str, ...]]] = {}
         for folder in visible_folders:
@@ -2103,7 +2123,11 @@ class HistoryLibrary(QWidget):
         if item := selected_item or first_item:
             self.record_list.setCurrentItem(item)
         elif self.record_list.count() == 0:
-            message = "没有匹配的记录" if query or source else "暂无转写记录"
+            message = "暂无转写记录"
+            if query or source:
+                message = "没有匹配的记录"
+            elif review_only:
+                message = "没有待复习的记录"
             empty_item = QListWidgetItem(message)
             empty_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             empty_item.setFlags(Qt.ItemFlag.NoItemFlags)
@@ -2113,6 +2137,9 @@ class HistoryLibrary(QWidget):
 
     def _record_item(self, record: TranscriptionRecord, published: date | None) -> QListWidgetItem:
         date_label = published.isoformat() if published else self._format_date(record.created_at)
+        status = self._learning_statuses.get(record.id, "unmarked")
+        if status != "unmarked":
+            date_label = f"{listening_status.LABELS[status]} · {date_label}"
         duration = self._format_duration(record.duration_seconds) if record.duration_seconds else ""
         result = Path(record.result_path)
         note = ""
@@ -2222,6 +2249,7 @@ class BbcBatch:
 
 class MainWindow(QMainWindow):
     _library_marks_ready = Signal(int, dict)
+    _learning_status_ready = Signal(dict)
 
     def __init__(
         self,
@@ -2237,6 +2265,7 @@ class MainWindow(QMainWindow):
         self._reader_output_dir: Path | None = None
         self._preview_media: str | None = None
         self._preview_items: list[dict[str, object]] = []
+        self._preview_chapters: tuple[TranscriptChapter, ...] = ()
         self._preview_key: str | None = None
         self._playing_key: str | None = None
         self._playing_revision: str | None = None
@@ -2301,6 +2330,13 @@ class MainWindow(QMainWindow):
             history_root / "transcription_history.json"
         )
         self.translation_cache = TranslationCache(self.history_store.path.parent / "Translations")
+        self._learning_entries: dict[str, listening_status.StatusEntry] = {}
+        self._learning_sync_running = False
+        self._learning_sync_again = False
+        self._learning_status_ready.connect(self._receive_learning_statuses)
+        self._learning_timer = QTimer(self)
+        self._learning_timer.setInterval(15000)
+        self._learning_timer.timeout.connect(self._sync_learning_statuses)
         self.mark_sync = cloud_marks.MarkSync(self)
         self.mark_sync.finished.connect(self._marks_received)
         self._mark_state = cloud_marks.merge()
@@ -2352,6 +2388,7 @@ class MainWindow(QMainWindow):
         self.media_player.errorOccurred.connect(self._on_player_error)
         self._restore_settings()
         self._refresh_library()
+        self._learning_timer.start()
 
     def _build_ui(self) -> None:
         file_menu = self.menuBar().addMenu("文件")
@@ -2858,6 +2895,19 @@ class MainWindow(QMainWindow):
         self.reader_play_button.setObjectName("readerPlayButton")
         self.reader_play_button.clicked.connect(self._play_preview)
         reader_actions = WrappingActions()
+        self.learning_status_button = PointerButton("学习状态")
+        self.learning_status_button.setObjectName("readerAction")
+        self.learning_status_button.setAccessibleName("学习状态")
+        status_menu = QMenu(self.learning_status_button)
+        self.learning_status_actions = {}
+        for status, label in listening_status.LABELS.items():
+            action = status_menu.addAction(label)
+            action.setCheckable(True)
+            action.triggered.connect(lambda checked=False, value=status: self._set_learning_status(value))
+            self.learning_status_actions[status] = action
+        self.learning_status_button.setMenu(status_menu)
+        self.learning_status_button.hide()
+        reader_actions.addWidget(self.learning_status_button)
         self.translation_button = PointerButton("翻译本篇")
         self.translation_button.setObjectName("readerAction")
         self.translation_button.clicked.connect(self._translate_preview)
@@ -2916,6 +2966,13 @@ class MainWindow(QMainWindow):
         self.marks_button = PointerButton("标记 (0)")
         self.marks_button.setObjectName("readerAction")
         self.marks_button.setCheckable(True)
+        self.chapters_button = PointerButton("章节")
+        self.chapters_button.setObjectName("readerAction")
+        self.chapters_menu = QMenu(self.chapters_button)
+        self.chapters_menu.aboutToShow.connect(self._update_chapter_menu)
+        self.chapters_button.setMenu(self.chapters_menu)
+        self.chapters_button.hide()
+        reader_heading.addWidget(self.chapters_button)
         reader_heading.addWidget(self.marks_button)
         self.return_to_playback_button = PointerButton("回到播放位置")
         self.return_to_playback_button.setObjectName("returnToPlayback")
@@ -4320,9 +4377,95 @@ class MainWindow(QMainWindow):
                 catalog[record.id] = record
                 locations[record.id] = folder
         self._history_catalog = catalog
-        self.library.set_records(list(catalog.values()), cloud_folders=locations, folders=folders)
+        for record_id in catalog.keys() - self._learning_entries.keys():
+            if saved := self.settings.value(f"learningStatus/{record_id}"):
+                try:
+                    self._learning_entries[record_id] = listening_status.StatusEntry.from_data(json.loads(saved))
+                except (TypeError, ValueError):
+                    logging.warning("Invalid learning status for record %s", record_id)
+        self.library.set_records(list(catalog.values()), cloud_folders=locations, folders=folders,
+                                 learning_statuses=self._library_learning_statuses())
+        self._update_reader_learning_status()
+        self._sync_learning_statuses(repeat_if_running=True)
         self._library_marks_generation += 1
         self._load_library_mark_counts()
+
+    def _library_learning_statuses(self) -> dict[str, str]:
+        return {key: entry.status for key, entry in self._learning_entries.items()
+                if key in self._history_catalog and entry.status != "unmarked"}
+
+    def _update_reader_learning_status(self) -> None:
+        record_id = next(self._preview_history_ids(), None)
+        entry = self._learning_entries.get(record_id)
+        status = entry.status if entry is not None else "unmarked"
+        self.learning_status_button.setVisible(record_id is not None)
+        self.learning_status_button.setText(f"学习状态 · {listening_status.LABELS[status]}")
+        for value, action in self.learning_status_actions.items():
+            action.setChecked(value == status)
+
+    def _set_learning_status(self, status: str) -> None:
+        record_id = next(self._preview_history_ids(), None)
+        if record_id is None:
+            return
+        previous = self._learning_entries.get(record_id)
+        if status != (previous.status if previous is not None else "unmarked"):
+            try:
+                device = self.translation_cache.device_id()
+            except (OSError, ValueError) as exc:
+                self._update_reader_learning_status()
+                self._set_reader_status(f"无法保存学习状态：{exc}")
+                return
+            self._save_learning_entry(record_id, listening_status.StatusEntry.change(status, device, previous))
+            self.library.set_learning_statuses(self._library_learning_statuses())
+            self._sync_learning_statuses(repeat_if_running=True)
+        self._update_reader_learning_status()
+
+    def _save_learning_entry(self, record_id: str, entry: listening_status.StatusEntry) -> None:
+        self._learning_entries[record_id] = entry
+        self.settings.setValue(f"learningStatus/{record_id}", json.dumps(entry.to_data()))
+
+    def _sync_learning_statuses(self, *, repeat_if_running: bool = False) -> None:
+        if self._learning_sync_running:
+            self._learning_sync_again |= repeat_if_running
+            return
+        jobs = [(record_id, folder, self._learning_entries.get(record_id)) for record_id in self._history_catalog
+                if (folder := self.library.cloud_folder(record_id)) is not None]
+        if not jobs:
+            return
+        self._learning_sync_running = True
+        cache = self.translation_cache
+
+        def work() -> None:
+            results = {}
+            try:
+                device = cache.device_id()
+                for record_id, folder, local in jobs:
+                    try:
+                        if incoming := listening_status.synchronize(folder, device, local):
+                            results[record_id] = (folder, incoming)
+                    except (OSError, ValueError) as exc:
+                        logging.warning("Learning status sync failed for %s: %s", folder, exc)
+            except (OSError, ValueError) as exc:
+                logging.warning("Learning status sync failed: %s", exc)
+            finally:
+                self._learning_status_ready.emit(results)
+
+        QThreadPool.globalInstance().start(work)
+
+    @Slot(dict)
+    def _receive_learning_statuses(self, results: dict) -> None:
+        self._learning_sync_running = False
+        for record_id, (folder, incoming) in results.items():
+            if self.library.cloud_folder(record_id) != folder:
+                continue
+            previous = self._learning_entries.get(record_id)
+            if listening_status.latest(previous, incoming) != previous:
+                self._save_learning_entry(record_id, incoming)
+        self.library.set_learning_statuses(self._library_learning_statuses())
+        self._update_reader_learning_status()
+        if self._learning_sync_again:
+            self._learning_sync_again = False
+            self._sync_learning_statuses()
 
     def _load_library_mark_counts(self) -> None:
         if self._library_marks_running or not self._history_catalog:
@@ -4343,7 +4486,7 @@ class MainWindow(QMainWindow):
             try:
                 for record_id, path, setting, legacy, folder in jobs:
                     try:
-                        items, _, metadata = self._read_transcript_result(path)
+                        items, _, metadata, _ = self._read_transcript_result(path)
                         revision = metadata.get("transcript_revision")
                         cache_path = cache.path_for(items, revision)
                         key = f"{setting}-v2/{cache_path.stem}"
@@ -4537,6 +4680,26 @@ class MainWindow(QMainWindow):
         return transcript_items, recorded_source
 
     @staticmethod
+    def _parse_transcript_chapters(payload: object) -> tuple[TranscriptChapter, ...]:
+        raw_chapters = payload.get("chapters") if isinstance(payload, dict) else None
+        if not isinstance(raw_chapters, list):
+            return ()
+        chapters = []
+        for item in raw_chapters:
+            if not isinstance(item, dict):
+                continue
+            title = item.get("title")
+            start, end = item.get("start"), item.get("end")
+            if not isinstance(title, str) or not title.strip():
+                continue
+            if type(start) not in (int, float) or type(end) not in (int, float):
+                continue
+            # Keep chapter timestamps within Qt's signed millisecond range.
+            if 0 <= start < end < (2**63 - 1) // 1000:
+                chapters.append(TranscriptChapter(title.strip(), float(start), float(end)))
+        return tuple(sorted(chapters, key=lambda chapter: chapter.start))
+
+    @staticmethod
     def _find_recorded_media(
         recorded_source: str | None, result_path: Path
     ) -> Path | None:
@@ -4571,9 +4734,10 @@ class MainWindow(QMainWindow):
 
     def _read_transcript_result(
         self, result_path: Path,
-    ) -> tuple[list[dict[str, object]], str | None, dict[str, object]]:
+    ) -> tuple[list[dict[str, object]], str | None, dict[str, object], tuple[TranscriptChapter, ...]]:
         payload = json.loads(result_path.read_text(encoding="utf-8"))
         transcript_items, recorded_source = self._parse_transcript_payload(payload)
+        chapters = self._parse_transcript_chapters(payload)
         history_metadata: dict[str, object] = {}
         if isinstance(payload, dict) and isinstance(payload.get("metadata"), dict):
             history_metadata = dict(payload["metadata"])
@@ -4584,19 +4748,20 @@ class MainWindow(QMainWindow):
             if base_path.is_file():
                 base_payload = json.loads(base_path.read_text(encoding="utf-8"))
                 if isinstance(base_payload, dict):
+                    chapters = chapters or self._parse_transcript_chapters(base_payload)
                     metadata = base_payload.get("metadata")
                     if isinstance(metadata, dict):
                         history_metadata = dict(metadata)
                         if isinstance(metadata.get("source"), str):
                             recorded_source = metadata["source"]
-        return transcript_items, recorded_source, history_metadata
+        return transcript_items, recorded_source, history_metadata, chapters
 
     def _open_existing_result_path(
         self, result_path: Path, *, fallback_media: Path | None = None,
         title: str | None = None, record_id: str | None = None,
     ) -> bool:
         result_path = relocated_cloud_record_file(result_path.expanduser().resolve())
-        transcript_items, recorded_source, history_metadata = self._read_transcript_result(result_path)
+        transcript_items, recorded_source, history_metadata, chapters = self._read_transcript_result(result_path)
 
         media_path = self._resolve_record_media(recorded_source, result_path, fallback_media)
         if media_path is None:
@@ -4620,7 +4785,9 @@ class MainWindow(QMainWindow):
         )
         if record is not None and record.title_is_custom:
             title = record.title
-        self._show_record_preview(result_path, str(media_path), transcript_items, history_metadata, title=title)
+        self._show_record_preview(
+            result_path, str(media_path), transcript_items, history_metadata, title=title, chapters=chapters,
+        )
         return True
 
     @Slot()
@@ -5019,6 +5186,7 @@ class MainWindow(QMainWindow):
     def _show_record_preview(
         self, result: Path, media: str, items: list[dict[str, object]],
         metadata: dict[str, object], *, title: str | None = None,
+        chapters: tuple[TranscriptChapter, ...] = (),
     ) -> None:
         self._reader_output_dir = result.parent
         self.reader_output_action.setEnabled(True)
@@ -5027,13 +5195,56 @@ class MainWindow(QMainWindow):
             self.reader_title.setText(title)
         self._show_transcript_result(
             media, items, record_key=str(result), source_language="en" if metadata.get("bbc_episode") else None,
-            cloud_record=result, revision=metadata.get("transcript_revision"),
+            cloud_record=result, revision=metadata.get("transcript_revision"), chapters=chapters,
         )
+
+    def _set_reader_chapters(self, chapters: tuple[TranscriptChapter, ...]) -> None:
+        self._preview_chapters = chapters
+        self.chapters_menu.clear()
+        for chapter in chapters:
+            timestamp = self._format_player_time(round(chapter.start * 1000))
+            action = self.chapters_menu.addAction(f"{timestamp}    {chapter.title.replace('&', '&&')}")
+            action.setCheckable(True)
+            action.triggered.connect(lambda checked=False, item=chapter: self._jump_to_chapter(item))
+        self.chapters_button.setVisible(bool(chapters))
+
+    def _update_chapter_menu(self) -> None:
+        loaded = self._playing_key == self._preview_key
+        duration = self._player_duration if loaded else 0
+        position = self.media_player.position() if loaded else -1
+        actions = self.chapters_menu.actions()
+        current = None
+        for action, chapter in zip(actions, self._preview_chapters):
+            start = round(chapter.start * 1000)
+            playable = not duration or start < duration
+            action.setEnabled(playable)
+            if playable and start <= position < round(chapter.end * 1000):
+                current = action
+        for action in actions:
+            action.setChecked(action is current)
+
+    def _jump_to_chapter(self, chapter: TranscriptChapter) -> None:
+        self._load_preview_audio(restore_position=False)
+        position = round(chapter.start * 1000)
+        if self._player_duration and position >= self._player_duration:
+            return
+        self._stop_mark_playback()
+        self.transcript_list.cancel_selection()
+        self._resume_transcript_follow()
+        row = self._segment_row_at_position(position)
+        self._reset_repeat_progress(row, position if row >= 0 else None)
+        self._pending_seek_position = position
+        self._play_after_pending_seek = False
+        self._highlight_transcript_row(row, follow=False)
+        scroll_row = row if row >= 0 else bisect_left(self._transcript_starts, position)
+        if scroll_row < len(self._transcript_starts):
+            self.transcript_list.center_playback_row(scroll_row)
+        self._apply_pending_seek()
 
     def _show_transcript_result(
         self, media_path: str, transcript_items: list[dict[str, object]], *,
         record_key: str | None = None, source_language: str | None = None, cloud_record: Path | None = None,
-        revision: object = None,
+        revision: object = None, chapters: tuple[TranscriptChapter, ...] = (),
     ) -> None:
         self._stop_mark_playback(pause=True)
         self._displayed_transcript_marks = None
@@ -5041,9 +5252,11 @@ class MainWindow(QMainWindow):
         self._preview_media = media_path
         self._preview_items = transcript_items
         self._preview_key = record_key or media_path
+        self._set_reader_chapters(chapters)
         self._preview_revision = revision if isinstance(revision, str) and revision else None
         self._preview_source_language = source_language
         self._preview_cloud_record = cloud_record
+        self._update_reader_learning_status()
         self._preview_inline_translations = {index for index, item in enumerate(transcript_items) if item.get("translation")}
         self._preview_translation_path = self.translation_cache.path_for(transcript_items, self._preview_revision) if record_key else None
         if self._preview_translation_path is not None:
@@ -5783,6 +5996,8 @@ class MainWindow(QMainWindow):
         if not self.player_slider.isSliderDown():
             self.player_slider.setValue(position)
         self.current_time_label.setText(self._format_player_time(position))
+        if self.chapters_menu.isVisible():
+            self._update_chapter_menu()
         if self._pending_seek_position is not None:
             return
         if self._mark_playback is not None:
@@ -5904,8 +6119,10 @@ class MainWindow(QMainWindow):
             return
         if result_path is not None:
             metadata: dict[str, object] = {}
+            chapters = ()
             try:
                 payload = json.loads(result_path.read_text(encoding="utf-8"))
+                chapters = self._parse_transcript_chapters(payload)
                 if isinstance(payload, dict) and isinstance(
                     payload.get("metadata"), dict
                 ):
@@ -5917,7 +6134,7 @@ class MainWindow(QMainWindow):
                 and self.page_stack.currentWidget() is self.reader_page
                 and (not self._bbc_batch or not self._bbc_batch.remaining)
             ):
-                self._show_record_preview(result_path, media_path, transcript_items, metadata)
+                self._show_record_preview(result_path, media_path, transcript_items, metadata, chapters=chapters)
             mobile_media_path = Path(media_path)
             if metadata.get("bbc_episode"):
                 self._sync_bbc_record_in_reader(result_path, mobile_media_path)
@@ -5945,7 +6162,8 @@ class MainWindow(QMainWindow):
     def _finish_retranscription(
         self, task: Retranscription, media: Path, items: list[dict[str, object]],
     ) -> None:
-        metadata = json.loads(task.result.read_text(encoding="utf-8"))["metadata"]
+        payload = json.loads(task.result.read_text(encoding="utf-8"))
+        metadata = payload["metadata"]
         keys = {str(task.previous_result), str(task.result)}
         if task.cloud_result:
             keys.add(str(task.cloud_result))
@@ -5968,7 +6186,9 @@ class MainWindow(QMainWindow):
         self._register_history_record(
             task.result, media, items, metadata, title=title, record_id=task.record_id,
         )
-        self._show_record_preview(task.result, str(media), items, metadata, title=title)
+        self._show_record_preview(
+            task.result, str(media), items, metadata, title=title, chapters=self._parse_transcript_chapters(payload),
+        )
         self.execution_description.setText("已覆盖旧稿，并重置这条记录的听读状态。")
 
     def _sync_bbc_record_in_reader(self, result_path: Path, media_path: Path) -> None:
@@ -6220,6 +6440,7 @@ class MainWindow(QMainWindow):
         self._retranscription_queue.clear()
         self._clear_bbc_batch()
         self.cloud_translation_timer.stop()
+        self._learning_timer.stop()
         self._cloud_translation_repeat.clear()
         self.mac_translation.close()
         if self._notes_workspace is not None:

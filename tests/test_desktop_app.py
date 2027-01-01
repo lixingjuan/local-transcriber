@@ -44,6 +44,7 @@ from desktop_tree import (
 from desktop_vocabulary import WordDetailDialog
 from desktop_word_notes import WordNoteDialog
 from history_store import HistoryStore
+from listening_status import StatusEntry, synchronize as synchronize_learning_status
 from mac_translation import TranslationCache
 from transcribe import SpeakerSpan, TranscriptSegment, TranscriptWord
 from vocabulary_context import WordDetailRequest
@@ -1459,6 +1460,57 @@ class DesktopAppTests(unittest.TestCase):
             self.assertEqual(len(records), 1)
             self.assertEqual(records[0].title, "meeting")
 
+    def test_listening_chapters_seek_without_starting_playback(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
+        window = MainWindow(HistoryStore(root / "history.json"), settings=settings)
+        self.addCleanup(self.close_cloud_reader, window)
+        media = root / "sample.wav"
+        with wave.open(str(media), "wb") as stream:
+            stream.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+            stream.writeframes(bytes(8 * 8000 * 2))
+        result = root / "sample.json"
+        segments = [
+            {"start": 0, "end": 2, "text": "Opening."},
+            {"start": 3, "end": 7, "text": "Main & Q&A."},
+        ]
+        result.write_text(json.dumps({
+            "metadata": {"source": media.name},
+            "segments": segments,
+            "chapters": [
+                {"title": "Main & Q&A", "start": 2.5, "end": 7},
+                {"title": "Opening", "start": 0, "end": 2},
+                {"title": "Invalid", "start": 5, "end": 4},
+                {"title": "Beyond audio", "start": 9, "end": 10},
+            ],
+        }), encoding="utf-8")
+        self.assertTrue(window._open_existing_result_path(result))
+        for _ in range(100):
+            if window._player_duration and window.media_player.isSeekable():
+                break
+            QTest.qWait(20)
+        self.assertEqual(window._player_duration, 8000)
+        self.assertFalse(window.chapters_button.isHidden())
+        window.chapters_menu.aboutToShow.emit()
+        opening, main, beyond = window.chapters_menu.actions()
+        self.assertEqual([opening.text(), main.text()], ["00:00    Opening", "00:02    Main && Q&&A"])
+        self.assertTrue(opening.isChecked())
+        self.assertFalse(beyond.isEnabled())
+        with patch.object(window.transcript_list, "center_playback_row") as center:
+            main.trigger()
+            center.assert_called_once_with(1)
+        self.assertEqual(window.media_player.position(), 2500)
+        self.assertNotEqual(window.media_player.playbackState(), QMediaPlayer.PlaybackState.PlayingState)
+        window.chapters_menu.aboutToShow.emit()
+        self.assertTrue(main.isChecked())
+        self.assertFalse(opening.isChecked())
+
+        legacy = root / "legacy.json"
+        legacy.write_text(json.dumps(segments), encoding="utf-8")
+        self.assertTrue(window._open_existing_result_path(legacy, fallback_media=media))
+        self.assertTrue(window.chapters_button.isHidden())
+        self.assertEqual(window.chapters_menu.actions(), [])
+
     def test_history_menu_renames_record_and_preserves_title_on_reimport(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
@@ -2583,6 +2635,58 @@ print(json.dumps({{"done": True}}), flush=True)
                     self.assertFalse(timer.isActive())
             finally:
                 window.close()
+
+    def test_learning_status_syncs_for_unopened_material_and_can_be_cleared(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        folder = self.cloud_recordings / "英语" / "lesson"
+        folder.mkdir(parents=True)
+        result = folder / "transcript.json"
+        result.write_text(json.dumps([{"start": 0, "end": 1, "text": "First"}]))
+        media = folder / "audio.wav"
+        with wave.open(str(media), "wb") as audio:
+            audio.setparams((1, 2, 8_000, 0, "NONE", "not compressed"))
+            audio.writeframes(b"\0" * 16_000)
+        store = HistoryStore(root / "history.json")
+        record = store.upsert(title="Lesson", result_path=result, media_path=media)
+        settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
+        phone = "00000000-0000-4000-8000-000000000001"
+        tablet = "00000000-0000-4000-8000-000000000002"
+        review = StatusEntry.change("review", phone, None)
+        synchronize_learning_status(folder, phone, review)
+        window = MainWindow(store, settings=settings)
+        self.addCleanup(self.close_cloud_reader, window)
+
+        def finish_sync():
+            for _ in range(100):
+                if not window._learning_sync_running:
+                    return
+                QTest.qWait(20)
+            self.fail("Learning status sync did not finish")
+
+        finish_sync()
+        self.assertIsNone(window._preview_key)
+        window.library.review_filter.setChecked(True)
+        self.assertEqual(window.library.record_list.count(), 1)
+        row = window.library.record_list.item(0)
+        self.assertEqual(row.data(Qt.ItemDataRole.UserRole), record.id)
+        self.assertIn("待复习", row.text())
+
+        window._open_history_record(record.id)
+        self.assertTrue(window.learning_status_actions["review"].isChecked())
+        window.learning_status_actions["mastered"].trigger()
+        finish_sync()
+        self.assertIn("已掌握", window.learning_status_button.text())
+        self.assertIsNone(window.library.record_list.item(0).data(Qt.ItemDataRole.UserRole))
+        mastered = synchronize_learning_status(folder, tablet, None)
+        self.assertEqual(mastered.status, "mastered")
+
+        reset = StatusEntry.change("unmarked", tablet, mastered)
+        synchronize_learning_status(folder, tablet, reset)
+        window._sync_learning_statuses()
+        finish_sync()
+        self.assertTrue(window.learning_status_actions["unmarked"].isChecked())
+        self.assertEqual(synchronize_learning_status(folder, phone, review), reset)
+        self.assertEqual(StatusEntry.from_data(json.loads(settings.value(f"learningStatus/{record.id}"))), reset)
 
     def test_cloud_marks_update_open_mac_preview(self):
         with tempfile.TemporaryDirectory() as directory:
