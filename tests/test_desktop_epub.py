@@ -85,6 +85,74 @@ class DesktopEPUBTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
+    def test_epub_reading_uses_original_blocks_in_chapter_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "book.epub"
+            write_epub(path)
+            book = read_epub(path)
+            preview = NotesPreview(path.parent)
+            expected = ["Chapter One", "Hello reader.", "Chapter Two", "The end."]
+            for show_translations in (True, False):
+                preview.set_epub(book, {"1": "读者你好。"}, show_translations=show_translations)
+                blocks = preview.reading_blocks()
+                self.assertEqual([text for _, text in blocks], expected)
+                preview.show_reading_block(blocks[1][0], reveal=False)
+                highlight, = preview.extraSelections()
+                self.assertEqual(highlight.cursor.selectedText().strip(), "Hello reader.")
+
+    def test_markdown_reading_uses_rendered_prose_and_resets_on_document_change(self):
+        preview = NotesPreview(Path.cwd())
+        preview.set_markdown(
+            "---\ntitle: Metadata\n---\n# Heading\n\nRead **this**.\n\n"
+            "```python\nprint(12)\n```\n\n| Word |\n| --- |\n| Cell |\n\n> Quoted.",
+            Path("note.md"),
+        )
+        self.assertEqual([text for _, text in preview.reading_blocks()], ["Heading", "Read this.", "Quoted."])
+        preview.set_message("请选择笔记")
+        self.assertEqual(preview.reading_blocks(), [])
+
+    def test_play_from_selection_starts_at_the_selected_text_and_continues(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_epub(root / "a.epub")
+            (root / "b.md").write_text("前缀 😺 Before target follows.\n\nNext paragraph.", encoding="utf-8")
+            workspace = NotesWorkspace(root, excerpt_store=EPUBExcerptStore(root / "excerpts.sqlite3"))
+            self.addCleanup(workspace.close)
+            workspace._reading_settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
+
+            with (
+                patch("desktop_notes.sys.platform", "darwin"),
+                patch.object(workspace.natural_narration, "prepare", return_value=""),
+                patch.object(workspace.natural_narration, "play", return_value="") as play,
+            ):
+                workspace.show()
+                workspace.refresh()
+                workspace.reading_voice.setCurrentIndex(1)
+                self.assertEqual(
+                    [workspace.reading_rate.itemText(index) for index in range(workspace.reading_rate.count())],
+                    ["0.75×", "1×", "1.25×", "1.5×"],
+                )
+                for row, selected, suffix, next_paragraph in (
+                    (0, "reader", "reader.", "Chapter Two"),
+                    (1, "target", "target follows.", "Next paragraph."),
+                ):
+                    with self.subTest(selected=selected):
+                        workspace.list.setCurrentRow(row)
+                        preview = workspace.preview
+                        preview.setTextCursor(preview.document().find(selected))
+                        event = QContextMenuEvent(QContextMenuEvent.Reason.Keyboard, QPoint(), QPoint())
+                        preview.contextMenuEvent(event)
+                        menu = QApplication.activePopupWidget()
+                        self.assertIsInstance(menu, QMenu)
+                        action = next(action for action in menu.actions() if action.text() == "从此处播放")
+                        QTest.mouseClick(menu, Qt.MouseButton.LeftButton, pos=menu.actionGeometry(action).center())
+
+                        texts, start, _ = play.call_args.args
+                        self.assertEqual(texts[start:start + 2], [suffix, next_paragraph])
+                        workspace._natural_paragraph_started(start)
+                        highlight, = preview.extraSelections()
+                        self.assertEqual(highlight.cursor.selectedText().strip(), suffix)
+
     def test_epub_word_source_identifies_the_open_book_and_chapter(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "book.epub"

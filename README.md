@@ -126,6 +126,29 @@ python desktop_app.py
 想从 Spotlight 找到应用，可运行 `./macos/build_app.sh --install`，安装或更新到
 `/Applications/Shengji.app`。简体中文系统会显示本地化名称「声迹」。
 
+### Mac 笔记离线朗读
+
+在 EPUB 或 Markdown 阅读区的语音菜单中选择「系统语音」或「自然朗读（离线）」。
+声迹会记住选项。选用自然朗读后，打开笔记时会提前加载 Qwen，播放时会预生成后续段落。
+
+自然朗读需要 Apple 芯片 Mac。首次配置时，在项目目录为 MLX 建立独立的 Python 环境。
+
+```bash
+.venv/bin/python -m venv .build/qwen-tts-venv
+.build/qwen-tts-venv/bin/python -m pip install --upgrade pip
+.build/qwen-tts-venv/bin/python -m pip install 'mlx-audio==0.6.13'
+```
+
+用 Hugging Face CLI 下载一次约 3.08 GB 的模型。
+
+```bash
+.venv/bin/hf download mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit \
+  --local-dir "$HOME/Downloads/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit"
+```
+
+模型也可以放在 `~/Library/Application Support/本地音视频转文字/Models/` 下面。
+配置完成后，文本和音频都在本机处理。
+
 ## iOS 手机 App（本地自用）
 
 iOS 项目位于 `iOSApp/Shengji.xcodeproj`。在 macOS 上安装 Xcode 后，可以从项目根目录构建面向 iPhone 的 Debug App：

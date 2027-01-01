@@ -9,13 +9,14 @@ from pathlib import Path
 
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
-from PySide6.QtCore import QPoint, QProcess, QRectF, QSize, QStandardPaths, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QLocale, QPoint, QProcess, QRectF, QSettings, QSize, QStandardPaths, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QColor, QDesktopServices, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut,
     QTextBlock, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextFrame, QTextLength, QTextTable,
 )
+from PySide6.QtTextToSpeech import QTextToSpeech
 from PySide6.QtWidgets import (
-    QApplication, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QPushButton, QStackedWidget,
+    QApplication, QComboBox, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QPushButton, QStackedWidget,
     QTextBrowser, QTextEdit, QToolButton, QToolTip, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -24,6 +25,7 @@ from desktop_pdf import PDFPreview
 from desktop_tree import SidebarLayout, SidebarSplitter, SidebarTree
 from epub_excerpt_store import EPUBExcerpt, EPUBExcerptStore
 from mac_translation import MacTranslation, TranslationCache, supported as mac_translation_supported
+from notes_narration import NaturalNarration
 from transcript_marks import utf16_length
 from vocabulary_context import VocabularyContext
 from vocabulary_store import FavoriteSource
@@ -175,6 +177,7 @@ def _find_icon(*strokes: tuple[tuple[int, int], ...]) -> QIcon:
 class NotesPreview(QTextBrowser):
     word_lookup_requested = Signal(str, QPoint)
     excerpt_requested = Signal(object)
+    reading_requested = Signal(int, int)
     LOOKUP_WORD = re.compile(r"[A-Za-z]+(?:['\N{RIGHT SINGLE QUOTATION MARK}-][A-Za-z]+)*")
 
     def __init__(self, root: Path) -> None:
@@ -186,6 +189,8 @@ class NotesPreview(QTextBrowser):
         self._lookup_enabled = True
         self._favorite_selections: list[QTextEdit.ExtraSelection] = []
         self._find_selection: QTextEdit.ExtraSelection | None = None
+        self._reading_selection: QTextEdit.ExtraSelection | None = None
+        self._reading_blocks: list[tuple[QTextBlock, str]] | None = None
         self._excerpt_marks: list[QTextEdit.ExtraSelection] = []
         self._excerpt_selections: list[QTextEdit.ExtraSelection] = []
         self._epub: EPUBBook | None = None
@@ -230,6 +235,8 @@ class NotesPreview(QTextBrowser):
         self._epub = book
         self._image_fit_width = None
         self._epub_blocks = None
+        self._reading_blocks = None
+        self._reading_selection = None
         self._excerpt_marks = []
         self._excerpt_selections = []
         self.setViewportMargins(0, 0, 0, 0)
@@ -246,6 +253,8 @@ class NotesPreview(QTextBrowser):
         self._epub_resources.clear()
         self._epub = None
         self._epub_blocks = None
+        self._reading_blocks = None
+        self._reading_selection = None
         self._excerpt_marks = []
         self._excerpt_selections = []
         self._update_text_highlights()
@@ -253,21 +262,34 @@ class NotesPreview(QTextBrowser):
     def contextMenuEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         book = self._epub
         excerpt = self.selected_excerpt()
-        if excerpt is None:
+        reading_start = self._selected_reading_start() if sys.platform == "darwin" else None
+        if excerpt is None and reading_start is None:
             super().contextMenuEvent(event)
             return
         menu = self.createStandardContextMenu(event.pos())
         first = menu.actions()[0] if menu.actions() else None
-        action = menu.addAction("收藏所选文字")
+
+        if reading_start is not None:
+            revision = self.document().revision()
+
+            def read_from_selection() -> None:
+                if self.document().revision() == revision:
+                    self.reading_requested.emit(*reading_start)
+
+            action = menu.addAction("从此处播放", read_from_selection)
+            if first is not None:
+                menu.insertAction(first, action)
+
+        if excerpt is not None:
+            def save_excerpt() -> None:
+                if self._epub is book:
+                    self.excerpt_requested.emit(excerpt)
+
+            action = menu.addAction("收藏所选文字", save_excerpt)
+            if first is not None:
+                menu.insertAction(first, action)
         if first is not None:
-            menu.insertAction(first, action)
             menu.insertSeparator(first)
-
-        def save_excerpt() -> None:
-            if self._epub is book:
-                self.excerpt_requested.emit(excerpt)
-
-        action.triggered.connect(save_excerpt)
         menu.aboutToHide.connect(menu.deleteLater)
         menu.popup(event.globalPos())
 
@@ -287,6 +309,52 @@ class NotesPreview(QTextBrowser):
             block = block.next()
         self._epub_blocks = blocks
         return blocks
+
+    def reading_blocks(self) -> list[tuple[QTextBlock, str]]:
+        if self._reading_blocks is None:
+            self._reading_blocks = []
+            if self._epub is not None or self._markdown_layout:
+                for block, _ in self._source_blocks():
+                    if self._markdown_layout and QTextCursor(block).currentTable() is not None:
+                        continue
+                    text = self._spoken_text(block.text())
+                    if text:
+                        self._reading_blocks.append((block, text))
+        return self._reading_blocks
+
+    @staticmethod
+    def _spoken_text(text: str) -> str:
+        return " ".join(text.replace("\ufffc", "").split())
+
+    def _selected_reading_start(self) -> tuple[int, int] | None:
+        selection = self.textCursor()
+        if not selection.hasSelection():
+            return None
+        for index, (block, _) in enumerate(self.reading_blocks()):
+            position = block.position()
+            if position >= selection.selectionEnd():
+                break
+            start = max(0, selection.selectionStart() - position)
+            end = min(block.length() - 1, selection.selectionEnd() - position)
+            if start < end and self._spoken_text(self._block_range(block, start, end).selectedText()):
+                return index, start
+        return None
+
+    def reading_block_suffix(self, block: QTextBlock, start: int) -> str:
+        return self._spoken_text(self._block_range(block, start, block.length() - 1).selectedText())
+
+    def show_reading_block(self, block: QTextBlock | None, *, start: int = 0, reveal: bool = True) -> None:
+        self._reading_selection = None
+        if block is not None:
+            cursor = self._block_range(block, start, block.length() - 1)
+            selection = QTextEdit.ExtraSelection()
+            selection.cursor = cursor
+            selection.format.setBackground(QColor("#cfe8ff"))
+            selection.format.setForeground(QColor("#1d2329"))
+            self._reading_selection = selection
+            if reveal:
+                self._reveal_range(cursor)
+        self._update_text_highlights()
 
     def selected_excerpt(self) -> EPUBExcerpt | None:
         selection = self.textCursor()
@@ -391,7 +459,8 @@ class NotesPreview(QTextBrowser):
         self.ensureCursorVisible()
 
     def _update_text_highlights(self) -> None:
-        selections = self._favorite_selections + self._excerpt_marks + self._excerpt_selections
+        selections = [self._reading_selection] if self._reading_selection is not None else []
+        selections += self._favorite_selections + self._excerpt_marks + self._excerpt_selections
         if self._find_selection is not None:
             selections.append(self._find_selection)
         self.setExtraSelections(selections)
@@ -632,6 +701,7 @@ class NotesWorkspace(SidebarSplitter):
     FORMATS = {".md", ".markdown", ".pdf", ".epub"}
     DIRECTORY_ROLE = Qt.ItemDataRole.UserRole + 1
     HIGHLIGHT_FAVORITES_SETTING = "notes/highlightFavorites"
+    READING_VOICE_SETTING = "notes/readingVoice"
 
     def __init__(
         self, root: Path, *, vocabulary: VocabularyContext | None = None,
@@ -659,6 +729,16 @@ class NotesWorkspace(SidebarSplitter):
         self._translation_pending: set[str] = set()
         self._translation_total = 0
         self._translation_cache_failed = False
+        self._speech: QTextToSpeech | None = None
+        self._speech_index: int | None = None
+        self._speech_start: tuple[int, int] | None = None
+        self.natural_narration = NaturalNarration(data_root, self)
+        self.natural_narration.ready.connect(self._natural_reading_ready)
+        self.natural_narration.paragraph_started.connect(self._natural_paragraph_started)
+        self.natural_narration.finished.connect(self._stop_reading)
+        self.natural_narration.failed.connect(self._natural_reading_failed)
+        self._next_reading_block = QTimer(self, singleShot=True)
+        self._next_reading_block.timeout.connect(self._read_current_block)
         self.setChildrenCollapsible(False)
 
         sidebar = QWidget()
@@ -711,6 +791,7 @@ class NotesWorkspace(SidebarSplitter):
         self.highlight_favorites = self.more_menu.addAction("高亮生词")
         self.highlight_favorites.setCheckable(True)
         settings = vocabulary.settings if vocabulary is not None else None
+        self._reading_settings = settings or QSettings("LocalTranscriber", "LocalTranscriber")
         self.highlight_favorites.setChecked(
             settings.value(self.HIGHLIGHT_FAVORITES_SETTING, True, type=bool) if settings is not None else True
         )
@@ -747,10 +828,40 @@ class NotesWorkspace(SidebarSplitter):
         self.translation_status.setWordWrap(True)
         self.translation_status.setVisible(False)
         header_layout.addWidget(self.translation_status)
+        self.reading_toolbar = QWidget()
+        reading_row = QHBoxLayout(self.reading_toolbar)
+        reading_row.setContentsMargins(0, 0, 0, 0)
+        self.read_button = QPushButton("朗读")
+        self.read_button.setToolTip("从所选文字所在段落或当前可见段落开始朗读")
+        self.read_button.clicked.connect(self._toggle_reading)
+        self.stop_reading_button = QPushButton("停止")
+        self.stop_reading_button.setEnabled(False)
+        self.stop_reading_button.clicked.connect(self._stop_reading)
+        self.reading_voice = QComboBox(accessibleName="朗读语音")
+        self.reading_voice.addItem("系统语音", "system")
+        self.reading_voice.addItem("自然朗读（离线）", "natural")
+        if self._reading_settings.value(self.READING_VOICE_SETTING) == "natural":
+            self.reading_voice.setCurrentIndex(1)
+        self.reading_voice.currentIndexChanged.connect(self._reading_voice_changed)
+        self.reading_rate = QComboBox(accessibleName="朗读语速", toolTip="语速对尚未生成的段落生效")
+        for rate in (0.75, 1.0, 1.25, 1.5):
+            self.reading_rate.addItem(f"{rate:g}×", rate)
+        self.reading_rate.setCurrentIndex(1)
+        self.reading_rate.currentIndexChanged.connect(self._reading_rate_changed)
+        self.reading_status = QLabel()
+        self.reading_status.setObjectName("secondaryText")
+        self.reading_status.setWordWrap(True)
+        reading_row.addWidget(self.read_button)
+        reading_row.addWidget(self.stop_reading_button)
+        reading_row.addWidget(self.reading_voice)
+        reading_row.addWidget(self.reading_rate)
+        reading_row.addWidget(self.reading_status, 1)
+        header_layout.addWidget(self.reading_toolbar)
         self.preview = NotesPreview(self.root)
         self.preview.setObjectName("notesPreview")
         self.preview.word_lookup_requested.connect(self.word_lookup_requested)
         self.preview.excerpt_requested.connect(self._save_excerpt)
+        self.preview.reading_requested.connect(self._start_reading)
         self._pdf_preview: PDFPreview | None = None
         self._readers = QStackedWidget()
         self._readers.addWidget(self.preview)
@@ -779,6 +890,164 @@ class NotesWorkspace(SidebarSplitter):
         self.setStretchFactor(1, 1)
         self.setSizes([250, 750])
         self._select(None)
+
+    def _toggle_reading(self) -> None:
+        if self._speech_index is not None:
+            if self.reading_voice.currentData() == "natural":
+                paused = self.natural_narration.toggle_pause()
+                self.read_button.setText("继续" if paused else "暂停")
+            elif self._speech is not None and self._speech.state() == QTextToSpeech.State.Paused:
+                self._speech.resume()
+            elif self._speech is not None and self._speech.state() == QTextToSpeech.State.Speaking:
+                self._speech.pause(QTextToSpeech.BoundaryHint.Immediate)
+            return
+
+        blocks = self.preview.reading_blocks()
+        if not blocks:
+            return
+        cursor = self.preview.textCursor()
+        if cursor.hasSelection():
+            block_number = self.preview.document().findBlock(cursor.selectionStart()).blockNumber()
+        else:
+            block_number = self.preview.cursorForPosition(QPoint(self.preview.viewport().width() // 2, 0)).blockNumber()
+        index = next(
+            (index for index, (block, _) in enumerate(blocks) if block.blockNumber() >= block_number),
+            len(blocks) - 1,
+        )
+        self._start_reading(index)
+
+    def _start_reading(self, index: int, offset: int = 0) -> None:
+        blocks = self.preview.reading_blocks()
+        if not 0 <= index < len(blocks):
+            return
+        self._stop_reading()
+        self._speech_index = index
+        self._speech_start = index, offset
+        self.stop_reading_button.setEnabled(True)
+        language = self._book.language if self._book else None
+        if self.reading_voice.currentData() == "natural":
+            self.read_button.setEnabled(False)
+            self.reading_status.setText("正在准备朗读…")
+            texts = [text for _, text in blocks]
+            if offset:
+                texts[index] = self.preview.reading_block_suffix(blocks[index][0], offset)
+            error = self.natural_narration.play(texts, index, language)
+            if error:
+                self._natural_reading_failed(error)
+            return
+
+        self._speech = QTextToSpeech("darwin", parent=self)
+        if self._speech.state() == QTextToSpeech.State.Error:
+            self._reading_failed()
+            return
+
+        preferred = QLocale(language) if language else QLocale.system()
+        locales = self._speech.availableLocales()
+        locale = preferred if preferred in locales else next(
+            (locale for locale in locales if locale.language() == preferred.language()), QLocale.system()
+        )
+        if self._speech.locale() != locale:
+            self._speech.setLocale(locale)
+        self._speech.stateChanged.connect(self._speech_state_changed)
+        self._speech.errorOccurred.connect(self._reading_failed)
+
+        self._read_current_block()
+
+    def _reading_offset(self, index: int) -> int:
+        if self._speech_start is not None and self._speech_start[0] == index:
+            return self._speech_start[1]
+        return 0
+
+    def _reading_voice_changed(self) -> None:
+        self._stop_reading()
+        self._reading_settings.setValue(self.READING_VOICE_SETTING, self.reading_voice.currentData())
+        self._prepare_natural_reading()
+
+    def _reading_rate_changed(self) -> None:
+        self.natural_narration.rate = self.reading_rate.currentData()
+
+    def _prepare_natural_reading(self) -> None:
+        if self.reading_toolbar.isVisible() and self.reading_voice.currentData() == "natural":
+            error = self.natural_narration.prepare()
+            if error:
+                self.reading_status.setText(error)
+            elif not self.natural_narration.prepared:
+                self.reading_status.setText("正在加载本地语音模型…")
+
+    def _natural_reading_ready(self) -> None:
+        if self._speech_index is None and self.reading_voice.currentData() == "natural":
+            self.reading_status.clear()
+
+    def _natural_paragraph_started(self, index: int) -> None:
+        if self._speech_index is None:
+            return
+        self._speech_index = index
+        self.preview.show_reading_block(self.preview.reading_blocks()[index][0], start=self._reading_offset(index))
+        self.reading_status.clear()
+        self.read_button.setText("暂停")
+        self.read_button.setEnabled(True)
+
+    def _natural_reading_failed(self, error: str) -> None:
+        self._stop_reading()
+        if self.reading_voice.currentData() == "natural":
+            self.reading_status.setText(error)
+
+    def _read_current_block(self) -> None:
+        if self._speech is None or self._speech_index is None:
+            return
+        blocks = self.preview.reading_blocks()
+        if self._speech_index >= len(blocks):
+            self._stop_reading()
+            return
+        block, text = blocks[self._speech_index]
+        offset = self._reading_offset(self._speech_index)
+        if offset:
+            text = self.preview.reading_block_suffix(block, offset)
+        self.read_button.setEnabled(False)
+        self.preview.show_reading_block(block, start=offset)
+        self._speech.setRate(self.reading_rate.currentData() - 1.0)
+        self._speech.say(text)
+
+    def _speech_state_changed(self, state: QTextToSpeech.State) -> None:
+        if self._speech_index is None:
+            return
+        if state == QTextToSpeech.State.Speaking:
+            self.read_button.setText("暂停")
+            self.read_button.setEnabled(True)
+        elif state == QTextToSpeech.State.Paused:
+            self.read_button.setText("继续")
+            self.read_button.setEnabled(True)
+        elif state == QTextToSpeech.State.Ready:
+            self._speech_index += 1
+            self.read_button.setEnabled(False)
+            self._next_reading_block.start(0)
+
+    def _reading_failed(self, *_error: object) -> None:
+        self._stop_reading()
+        self.reading_status.setText("无法朗读，请检查 macOS 的系统语音设置。")
+
+    def _stop_reading(self) -> None:
+        self.natural_narration.stop()
+        speech, self._speech = self._speech, None
+        self._speech_index = None
+        self._speech_start = None
+        self._next_reading_block.stop()
+        if speech is not None:
+            speech.blockSignals(True)
+            if speech.state() in (QTextToSpeech.State.Speaking, QTextToSpeech.State.Paused):
+                speech.stop(QTextToSpeech.BoundaryHint.Immediate)
+            speech.deleteLater()
+        self.preview.show_reading_block(None)
+        self.read_button.setText("朗读")
+        self.read_button.setEnabled(True)
+        self.stop_reading_button.setEnabled(False)
+        self.reading_status.clear()
+
+    def _show_reading_controls(self) -> None:
+        self.reading_toolbar.setVisible(
+            sys.platform == "darwin" and bool(self.preview.reading_blocks())
+        )
+        self._prepare_natural_reading()
 
     def _create_excerpts_panel(self) -> QWidget:
         panel = QWidget()
@@ -1179,6 +1448,9 @@ class NotesWorkspace(SidebarSplitter):
         path = item.data(0, Qt.ItemDataRole.UserRole) if item else None
         if path is None and item is not None:
             return
+        self._stop_reading()
+        self.reading_toolbar.hide()
+        self.reading_status.clear()
         self._reset_find()
         self.find_button.setEnabled(False)
         if path != self._selected and self._translation_path is not None:
@@ -1226,6 +1498,7 @@ class NotesWorkspace(SidebarSplitter):
             first_line = rendered_content.lstrip().partition("\n")[0].strip()
             if first_line.removeprefix("# ") == path.stem and first_line.startswith("# "):
                 self.title.hide()
+        self._show_reading_controls()
 
     def _show_pdf(self, path: Path) -> None:
         if QApplication.platformName() != "cocoa":
@@ -1363,6 +1636,14 @@ class NotesWorkspace(SidebarSplitter):
         bar.setValue(round(ratio * bar.maximum()))
         if not self.find_bar.isHidden():
             self._run_find(reveal=False)
+        if self._speech_index is not None and (
+            self.reading_voice.currentData() == "system" or self.read_button.isEnabled()
+        ):
+            blocks = self.preview.reading_blocks()
+            if self._speech_index < len(blocks):
+                self.preview.show_reading_block(
+                    blocks[self._speech_index][0], start=self._reading_offset(self._speech_index), reveal=False,
+                )
 
     def _update_translation_controls(self) -> None:
         book = self._book
@@ -1412,6 +1693,19 @@ class NotesWorkspace(SidebarSplitter):
         if self._selected is not None and not QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._selected))):
             self.status.setText("无法打开文件，请确认文件已下载并装有对应的阅读应用。")
 
+    def hideEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        self._stop_reading()
+        super().hideEvent(event)
+
+    def showEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        super().showEvent(event)
+        self._prepare_natural_reading()
+
+    def close_reading(self) -> None:
+        self._stop_reading()
+        self.natural_narration.close()
+
     def closeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        self.close_reading()
         self.mac_translation.close()
         super().closeEvent(event)
