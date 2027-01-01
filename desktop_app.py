@@ -120,7 +120,8 @@ from desktop_notes import NotesWorkspace
 from desktop_dictionary import DictionaryLookupWorkspace
 from desktop_tree import (
     SIDEBAR_LAYOUT_MARGINS, SIDEBAR_LAYOUT_SPACING, TREE_ANIMATION_MS, SidebarSplitter,
-    SidebarSplitterHandle, TreeDisclosureButton, draw_disclosure_chevron, draw_tree_row_background,
+    SidebarSplitterHandle, StickySectionList, TreeDisclosureButton, draw_disclosure_chevron,
+    draw_tree_row_background,
 )
 from desktop_vocabulary import VocabularyWorkspace, WordDetailDialog
 from history_store import HistoryStore, TranscriptionRecord
@@ -1765,7 +1766,7 @@ class HistoryRowDelegate(QStyledItemDelegate):
         painter.drawText(rect, alignment | Qt.AlignmentFlag.AlignVCenter, visible)
 
 
-class InteractiveHistoryList(QListWidget):
+class InteractiveHistoryList(StickySectionList):
     """Use a pointing cursor only over history rows that respond to clicks."""
 
     def mouseMoveEvent(self, event) -> None:  # type: ignore[no-untyped-def]
@@ -1885,7 +1886,6 @@ class HistoryLibrary(QWidget):
         self.record_list.setViewportMargins(left, 0, 12, 0)
         self.record_list.setAlternatingRowColors(False)
         self.record_list.setMouseTracking(True)
-        self.record_list.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
         self.record_list.setItemDelegate(HistoryRowDelegate(self.record_list))
         self.record_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.record_list.itemClicked.connect(self._open_item)
@@ -2030,15 +2030,18 @@ class HistoryLibrary(QWidget):
 
         first_item = selected_item = None
 
-        def add_rows(category: tuple[str, ...], ancestors: tuple[str, ...]) -> list[tuple[QListWidgetItem, tuple[str, ...]]]:
+        def add_rows(
+            category: tuple[str, ...], ancestors: tuple[str, ...], parent_row: int | None,
+        ) -> list[tuple[QListWidgetItem, tuple[str, ...]]]:
             nonlocal first_item, selected_item
             entries = []
             for folder in sorted(folders_by_parent.get(category, ()), key=lambda path: (path[-1].casefold(), path[-1])):
-                entries.extend(add_folder(folder, ancestors))
+                entries.extend(add_folder(folder, ancestors, parent_row))
             hidden = any(group in collapsed for group in ancestors)
             for record, published in sorted(grouped.get(category, ()), key=self._record_order, reverse=True):
                 item = self._record_item(record, published)
                 item.setData(HistoryRowDelegate.depth_role, len(category))
+                item.setData(StickySectionList.parent_section_role, parent_row)
                 self.record_list.addItem(item)
                 item.setHidden(hidden)
                 entries.append((item, ancestors))
@@ -2049,20 +2052,21 @@ class HistoryLibrary(QWidget):
             return entries
 
         def add_folder(
-            category: tuple[str, ...], ancestors: tuple[str, ...],
+            category: tuple[str, ...], ancestors: tuple[str, ...], parent_row: int | None,
         ) -> list[tuple[QListWidgetItem, tuple[str, ...]]]:
             group = "folder/" + "/".join(category)
             title = category[-1]
             heading = QListWidgetItem(title)
             heading.setFlags(Qt.ItemFlag.ItemIsEnabled)
             heading.setData(HistoryRowDelegate.group_role, group)
+            heading.setData(StickySectionList.parent_section_role, parent_row)
             self.record_list.addItem(heading)
             heading.setHidden(any(folder in collapsed for folder in ancestors))
             toggle = TreeDisclosureButton(title, depth=len(category) - 1)
             toggle.setObjectName("historyDisclosure")
             toggle.setAccessibleName(title)
             self.record_list.setItemWidget(heading, toggle)
-            entries = add_rows(category, (*ancestors, group))
+            entries = add_rows(category, (*ancestors, group), self.record_list.row(heading))
             animated_rows: list[QListWidgetItem] = []
 
             def update_heading(expanded: bool) -> None:
@@ -2122,7 +2126,7 @@ class HistoryLibrary(QWidget):
             toggle.toggled.connect(toggle_group)
             return [(heading, ancestors), *entries]
 
-        add_rows((), ())
+        add_rows((), (), None)
         # Release the recursive closures before Qt destroys rows on the next refresh.
         del add_rows, add_folder
         if item := selected_item or first_item:

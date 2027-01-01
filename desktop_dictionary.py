@@ -6,9 +6,9 @@ import sqlite3
 
 from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QFont
-from PySide6.QtWidgets import QLabel, QLineEdit, QListWidget, QListWidgetItem, QWidget
+from PySide6.QtWidgets import QLabel, QLineEdit, QListWidgetItem, QWidget
 
-from desktop_tree import SidebarLayout, SidebarSplitter
+from desktop_tree import SidebarLayout, SidebarSplitter, StickySectionList
 from desktop_vocabulary import VOCABULARY_STYLE, WordDetail
 from dictionary_search import WordSearchResult
 from vocabulary_context import VocabularyContext, WordDetailRequest
@@ -53,7 +53,7 @@ class DictionaryLookupWorkspace(SidebarSplitter):
         self.status.hide()
         controls.addWidget(self.status)
 
-        self.results = QListWidget()
+        self.results = StickySectionList()
         self.results.setObjectName("vocabWords")
         self.results.setAccessibleName("生词本")
         self.results.setWordWrap(True)
@@ -117,13 +117,15 @@ class DictionaryLookupWorkspace(SidebarSplitter):
         self._set_status("正在查词…")
         self.search_timer.start()
 
-    def _heading_item(self, text: str) -> None:
+    def _heading_item(self, text: str) -> QListWidgetItem:
         item = QListWidgetItem(text)
         item.setFlags(Qt.ItemFlag.NoItemFlags)
+        item.setData(StickySectionList.section_role, True)
         font = QFont(item.font())
         font.setBold(True)
         item.setFont(font)
         self.results.addItem(item)
+        return item
 
     def _result_item(self, result: WordSearchResult) -> QListWidgetItem:
         item = QListWidgetItem(result.word)
@@ -142,9 +144,11 @@ class DictionaryLookupWorkspace(SidebarSplitter):
         with QSignalBlocker(self.results):
             self.results.clear()
             if results.words:
-                self._heading_item("单词")
+                heading = self._heading_item("单词")
+                parent_row = self.results.row(heading)
                 for result in results.words:
                     item = self._result_item(result)
+                    item.setData(StickySectionList.parent_section_role, parent_row)
                     first = first or item
         count = len(results.words)
         if count:

@@ -1,11 +1,15 @@
 """Shared Codex tree visuals and motion for desktop sidebars."""
 
-from PySide6.QtCore import QByteArray, QEasingCurve, QPointF, QRect, QRectF, QSize, Qt, QVariantAnimation
-from PySide6.QtGui import QColor, QFont, QPainter, QPen
+from PySide6.QtCore import (
+    QByteArray, QCoreApplication, QEasingCurve, QModelIndex, QPersistentModelIndex, QPoint, QPointF,
+    QRect, QRectF, QSize, Qt, QVariantAnimation,
+)
+from PySide6.QtGui import QColor, QFont, QPainter, QPen, QWheelEvent
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
-    QAbstractScrollArea, QPushButton, QSplitter, QSplitterHandle, QStyle, QStyledItemDelegate,
-    QStyleOptionButton, QStyleOptionViewItem, QTreeWidget, QTreeWidgetItem, QVBoxLayout,
+    QAbstractScrollArea, QListWidget, QPushButton, QSplitter, QSplitterHandle, QStyle,
+    QStyledItemDelegate, QStyleOptionButton, QStyleOptionViewItem, QTreeWidget, QTreeWidgetItem,
+    QVBoxLayout, QWidget,
 )
 
 
@@ -124,6 +128,117 @@ def draw_folder_icon(painter: QPainter, rect: QRectF, *, expanded: bool = False)
 TREE_ANIMATION_ROLE = Qt.ItemDataRole.UserRole + 10
 
 
+class StickySectionHeader(QWidget):
+    """Keep the innermost scrolled section visible until its rows leave the viewport."""
+
+    def __init__(self, view) -> None:
+        super().__init__(view.viewport())
+        self.view = view
+        self.index = QPersistentModelIndex()
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+        self.hide()
+
+    def sync(self) -> None:
+        top = self.view.indexAt(QPoint()).siblingAtColumn(0)
+        for heading in self.view.section_path(top):
+            rect = self.view.visualRect(heading)
+            if rect.isEmpty() or rect.top() >= 0:
+                continue
+            height = rect.height()
+            y = self.view.visualRect(top).bottom() + 1
+            offset = 0
+            while 0 < y < min(height, self.parentWidget().height()):
+                next_row = self.view.indexAt(QPoint(0, y)).siblingAtColumn(0)
+                if not next_row.isValid() or heading not in self.view.section_path(next_row):
+                    offset = y - height
+                    break
+                next_y = self.view.visualRect(next_row).bottom() + 1
+                if next_y <= y:
+                    break
+                y = next_y
+            self.index = QPersistentModelIndex(heading)
+            self.setGeometry(0, offset, self.parentWidget().width(), height)
+            self.setCursor(
+                Qt.CursorShape.PointingHandCursor if self.view.section_is_clickable(heading)
+                else Qt.CursorShape.ArrowCursor
+            )
+            if self.isHidden():
+                self.show()
+            self.raise_()
+            self.update()
+            return
+        self.index = QPersistentModelIndex()
+        self.hide()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#fafaf9"))
+        if self.index.isValid():
+            option = QStyleOptionViewItem()
+            self.view.initViewItemOption(option)
+            option.rect = self.rect()
+            self.view.draw_section_header(painter, option, QModelIndex(self.index))
+        painter.fillRect(0, self.height() - 1, self.width(), 1, QColor(0, 0, 0, 20))
+
+    def mousePressEvent(self, event) -> None:
+        event.accept()
+        if self.index.isValid() and event.button() == Qt.MouseButton.LeftButton:
+            self.view.activate_section_header(QModelIndex(self.index))
+
+    def wheelEvent(self, event) -> None:
+        viewport = self.parentWidget()
+        forwarded = QWheelEvent(
+            self.mapToParent(event.position()), event.globalPosition(), event.pixelDelta(),
+            event.angleDelta(), event.buttons(), event.modifiers(), event.phase(), event.inverted(),
+            event.source(), event.pointingDevice(),
+        )
+        QCoreApplication.sendEvent(viewport, forwarded)
+        event.setAccepted(forwarded.isAccepted())
+
+
+class StickySectionList(QListWidget):
+    """A flat list whose rows can refer to an enclosing heading by row number."""
+
+    section_role = Qt.ItemDataRole.UserRole + 11
+    parent_section_role = Qt.ItemDataRole.UserRole + 12
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
+        self.sticky_header = StickySectionHeader(self)
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        self.sticky_header.sync()
+
+    def section_path(self, index):
+        while index.isValid():
+            button = self.indexWidget(index)
+            if index.data(self.section_role) or (
+                isinstance(button, TreeDisclosureButton) and button.isChecked()
+            ):
+                yield index
+            parent_row = index.data(self.parent_section_role)
+            if parent_row is None:
+                break
+            index = self.model().index(parent_row, 0)
+
+    def section_is_clickable(self, index) -> bool:
+        return isinstance(self.indexWidget(index), TreeDisclosureButton)
+
+    def draw_section_header(self, painter, option, index) -> None:
+        button = self.indexWidget(index)
+        if isinstance(button, TreeDisclosureButton):
+            button.draw(painter, option.rect)
+        else:
+            self.itemDelegateForIndex(index).paint(painter, option, index)
+
+    def activate_section_header(self, index) -> None:
+        button = self.indexWidget(index)
+        if isinstance(button, TreeDisclosureButton):
+            button.click()
+
+
 class SidebarTreeDelegate(QStyledItemDelegate):
     def sizeHint(self, option, index) -> QSize:
         progress = index.data(TREE_ANIMATION_ROLE)
@@ -143,10 +258,32 @@ class SidebarTree(QTreeWidget):
         self.setRootIsDecorated(False)
         self.setMouseTracking(True)
         self.setExpandsOnDoubleClick(False)
+        self.setVerticalScrollMode(QTreeWidget.ScrollMode.ScrollPerPixel)
         self.setItemDelegate(SidebarTreeDelegate(self))
         self._animations: dict[int, QVariantAnimation] = {}
         self._target_expanded: dict[int, bool] = {}
         self._hovered_item: QTreeWidgetItem | None = None
+        self.sticky_header = StickySectionHeader(self)
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        self.sticky_header.sync()
+
+    def section_path(self, index):
+        while index.isValid():
+            if self.isExpanded(index) and self.model().hasChildren(index):
+                yield index
+            index = index.parent()
+
+    def section_is_clickable(self, index) -> bool:
+        return True
+
+    def draw_section_header(self, painter, option, index) -> None:
+        self.drawRow(painter, option, index)
+
+    def activate_section_header(self, index) -> None:
+        item = self.itemFromIndex(index)
+        self.set_item_expanded(item, False)
 
     def updateGeometries(self) -> None:
         super().updateGeometries()
@@ -398,29 +535,31 @@ class TreeDisclosureButton(QPushButton):
         self.initStyleOption(option)
         painter = QPainter(self)
         try:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            row = self.rect().adjusted(3, 1, -5, -1)
-            draw_tree_row_background(
-                painter, row,
-                hovered=bool(option.state & QStyle.StateFlag.State_MouseOver),
+            self.draw(
+                painter, self.rect(), hovered=bool(option.state & QStyle.StateFlag.State_MouseOver),
                 focused=self._show_focus_ring,
             )
-            rtl = self.layoutDirection() == Qt.LayoutDirection.RightToLeft
-            icon_x = row.right() - 23 - self._indent if rtl else row.left() + 8 + self._indent
-            draw_folder_icon(
-                painter, QRectF(icon_x, row.center().y() - 8, 16, 16), expanded=self.isChecked(),
-            )
-            label = row.adjusted(32 + self._indent if not rtl else 8, 0,
-                                 -8 if not rtl else -32 - self._indent, 0)
-            font = QFont(self.font())
-            font.setPixelSize(13)
-            font.setWeight(QFont.Weight.Normal)
-            painter.setFont(font)
-            painter.setPen(TEXT_PRIMARY)
-            visible = painter.fontMetrics().elidedText(
-                self._title, Qt.TextElideMode.ElideRight, max(0, label.width())
-            )
-            alignment = Qt.AlignmentFlag.AlignRight if rtl else Qt.AlignmentFlag.AlignLeft
-            painter.drawText(label, alignment | Qt.AlignmentFlag.AlignVCenter, visible)
         finally:
             painter.end()
+
+    def draw(self, painter, rect, *, hovered: bool = False, focused: bool = False) -> None:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        row = rect.adjusted(3, 1, -5, -1)
+        draw_tree_row_background(painter, row, hovered=hovered, focused=focused)
+        rtl = self.layoutDirection() == Qt.LayoutDirection.RightToLeft
+        icon_x = row.right() - 23 - self._indent if rtl else row.left() + 8 + self._indent
+        draw_folder_icon(
+            painter, QRectF(icon_x, row.center().y() - 8, 16, 16), expanded=self.isChecked(),
+        )
+        label = row.adjusted(32 + self._indent if not rtl else 8, 0,
+                             -8 if not rtl else -32 - self._indent, 0)
+        font = QFont(self.font())
+        font.setPixelSize(13)
+        font.setWeight(QFont.Weight.Normal)
+        painter.setFont(font)
+        painter.setPen(TEXT_PRIMARY)
+        visible = painter.fontMetrics().elidedText(
+            self._title, Qt.TextElideMode.ElideRight, max(0, label.width())
+        )
+        alignment = Qt.AlignmentFlag.AlignRight if rtl else Qt.AlignmentFlag.AlignLeft
+        painter.drawText(label, alignment | Qt.AlignmentFlag.AlignVCenter, visible)
