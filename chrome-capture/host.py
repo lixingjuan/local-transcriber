@@ -1,10 +1,11 @@
-"""Local Chrome native messaging host for the Shengji Markdown inbox."""
+"""Local Chrome native messaging host for Shengji notes and vocabulary."""
 
 import argparse
 import fcntl
 import json
 import os
 import re
+import sqlite3
 import struct
 import sys
 import tempfile
@@ -141,19 +142,29 @@ def inbox_entries(contents):
     yield from entries_in_section(None, sections[0])
 
 
-def list_local(inbox, message):
+def browser_entries(database):
+    if database is None or not database.is_file():
+        return []
+    from vocabulary_store import VocabularyStore
+
+    return VocabularyStore(database).browser_favorites()
+
+
+def list_local(inbox, message, database=None):
     kind = message.get("kind")
     offset = message.get("offset", 0)
     if type(offset) is not int or offset < 0:
         raise ValueError("无效的列表位置。")
     if kind == "words":
         contents = read_markdown(inbox.with_name("生词本.md"))
-        words = [{"word": entry[1], "added": int(entry[3])}
-                 for entry in WORD_ENTRY.finditer(contents) if len(entry[1]) <= 64]
+        words = {entry[1]: int(entry[3]) for entry in WORD_ENTRY.finditer(contents) if len(entry[1]) <= 64}
+        for word, _, added, _ in browser_entries(database):
+            words[word] = max(added, words.get(word, 0))
+        words = [{"word": word, "added": added} for word, added in words.items()]
         if message.get("sort") == "alphabetical":
             words.sort(key=lambda item: item["word"])
         else:
-            words.reverse()
+            words.sort(key=lambda item: (-item["added"], item["word"]))
         end = offset + 50
         return {"ok": True, "items": words[offset:end], "next": end if end < len(words) else None,
                 "total": len(words)}
@@ -170,7 +181,7 @@ def list_local(inbox, message):
     raise ValueError("无法识别要读取的列表。")
 
 
-def vocabulary(inbox, message):
+def vocabulary(inbox, message, database=None):
     operation = message['operation']
     path = inbox.with_name("生词本.md")
     # Lock a separate file so atomic replacement never changes the inode being locked.
@@ -212,14 +223,26 @@ def vocabulary(inbox, message):
             raise ValueError("欧路生词本设置无效。")
 
         if operation == "word-pending":
-            pending = [entry for entry in entries if entry[4] != target]
-            ready = [entry for entry in pending if now - int(entry[3]) >= SYNC_DELAY_SECONDS * 1000]
-            words = [{"word": entry[1], "id": entry[2]} for entry in ready[:100]]
-            return {"ok": True, "words": words, "pending": len(pending), "total": len(entries)}
+            records = [(entry[1], entry[2], int(entry[3]), entry[4]) for entry in entries]
+            records.extend(browser_entries(database))
+            pending = {}
+            for word, id_, added, synced in sorted(records, key=lambda record: record[2]):
+                if synced != target:
+                    pending.setdefault(word, []).append((id_, added))
+            ready = (
+                (word, [id_ for id_, _ in captures]) for word, captures in pending.items()
+                if all(now - added >= SYNC_DELAY_SECONDS * 1000 for _, added in captures)
+            )
+            words = []
+            for word, ids in ready:
+                words.append({"word": word, "id": ids[0], "ids": ids[:2]})
+                if len(words) >= 100:
+                    break
+            return {"ok": True, "words": words, "pending": len(pending), "total": len({row[0] for row in records})}
 
         if operation == "word-synced":
             ids = message.get("ids")
-            if not isinstance(ids, list) or len(ids) > 100 or not all(
+            if not isinstance(ids, list) or len(ids) > 200 or not all(
                 isinstance(entry_id, str) and ID.fullmatch(entry_id) for entry_id in ids
             ):
                 raise ValueError("同步记录无效。")
@@ -234,6 +257,10 @@ def vocabulary(inbox, message):
             updated = WORD_ENTRY.sub(mark, contents)
             if updated != contents:
                 replace_wordbook(path, updated)
+            if database is not None and database.is_file():
+                from vocabulary_store import VocabularyStore
+
+                VocabularyStore(database).mark_browser_favorites_synced(ids, target)
             return {"ok": True}
 
         raise ValueError("无法识别生词本操作，请更新 Mac 端助手。")
@@ -255,15 +282,61 @@ def read_message(stream):
     return message
 
 
-def capture(inbox, stream):
+def browser_word(database, message):
+    from browser_vocabulary import lookup, pronunciation
+    from vocabulary_store import VocabularyStore
+
+    operation = message["operation"]
+    word = message.get("word")
+    if not isinstance(word, str) or len(word) > 64 or not WORD.fullmatch(word):
+        raise ValueError("请双击选中一个英文单词。")
+    if operation == "browser-audio":
+        return pronunciation(word, message.get("accent"))
+    if database is None:
+        raise ValueError("请更新 Mac 端声迹助手。")
+
+    store = VocabularyStore(database)
+    now = int(time.time() * 1000)
+    if operation == "browser-undo":
+        entry_id = message.get("id")
+        if not isinstance(entry_id, str) or not ID.fullmatch(entry_id):
+            raise ValueError("无效的撤销记录。")
+        store.undo_browser_favorite(entry_id, now, UNDO_SECONDS * 1000)
+        return {"favorite": store.is_favorite(word)}
+
+    source = {"kind": "web"}
+    for field, limit in (("title", 300), ("sentence", 600)):
+        if isinstance(value := message.get(field), str) and value.strip():
+            source[field] = " ".join(value.split())[:limit]
+    raw_url = message.get("url")
+    if isinstance(raw_url, str) and len(raw_url) <= 4096 and (page := safe_source(raw_url)):
+        source["url"] = page[1]
+    result = {"favorite": True}
+    try:
+        result.update(store.add_browser_favorite(word, source, uuid.uuid4().hex, now, UNDO_SECONDS * 1000))
+    except (OSError, sqlite3.Error):
+        result.update(favorite=False, saveError="无法写入声迹生词本，请重试。")
+    if operation == "browser-lookup":
+        try:
+            result.update(lookup(database, word))
+        except (OSError, sqlite3.Error, ValueError):
+            result["lookupStatus"] = "暂时无法读取声迹词条。"
+        if "undoMs" in result:
+            result["undoMs"] = max(0, result["undoMs"] - (int(time.time() * 1000) - now))
+    return result
+
+
+def capture(inbox, stream, database=None):
     operation = None
     try:
         message = read_message(stream)
         operation = message.get("operation")
         if operation == "list-local":
-            return list_local(inbox, message)
+            return list_local(inbox, message, database)
+        if operation in ("browser-lookup", "browser-add", "browser-undo", "browser-audio"):
+            return {"ok": True, **browser_word(database, message)}
         if operation is not None:
-            return vocabulary(inbox, message)
+            return vocabulary(inbox, message, database)
         text = message.get("text")
         if not isinstance(text, str) or not text.strip():
             raise ValueError("请先选中一段文字。")
@@ -273,7 +346,11 @@ def capture(inbox, stream):
         return {"ok": False, "error": "无法读取摘录。"}
     except ValueError as error:
         return {"ok": False, "error": str(error)}
+    except (sqlite3.Error, ImportError):
+        return {"ok": False, "error": "无法访问声迹生词本，请检查声迹助手安装。"}
     except OSError:
+        if isinstance(operation, str) and operation.startswith("browser-"):
+            return {"ok": False, "error": "无法访问声迹本地数据。"}
         if operation == "list-local":
             return {"ok": False, "error": "无法读取本地笔记，请检查 iCloud Drive 文件夹。"}
         if operation is not None:
@@ -284,8 +361,11 @@ def capture(inbox, stream):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--inbox", required=True, type=Path)
+    parser.add_argument("--database", type=Path)
+    parser.add_argument("--project", type=Path, default=Path(__file__).resolve().parent.parent)
     args, _chrome_arguments = parser.parse_known_args()
-    result = capture(args.inbox, sys.stdin.buffer)
+    sys.path.append(str(args.project))
+    result = capture(args.inbox, sys.stdin.buffer, args.database)
     payload = json.dumps(result, ensure_ascii=False).encode()
     sys.stdout.buffer.write(SIZE.pack(len(payload)) + payload)
     sys.stdout.buffer.flush()

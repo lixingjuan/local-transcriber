@@ -302,7 +302,7 @@ def _favorite_source_html(source):
     kinds = {
         "lookup": "手动查词", "transcript": "转写稿", "epub": "EPUB", "pdf": "PDF",
         "md": "Markdown", "markdown": "Markdown", "textbook": "教材",
-        "dictionary": "词库", "wordmap": "联想图谱", "lemma": "原形查词",
+        "dictionary": "词库", "wordmap": "联想图谱", "lemma": "原形查词", "web": "网页",
     }
     labels = [kinds.get(source.get("kind"), "未记录来源"), source.get("title"), source.get("chapter")]
     if (timestamp := source.get("timestamp_ms")) is not None:

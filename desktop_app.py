@@ -3555,6 +3555,7 @@ class MainWindow(QMainWindow):
         self.vocabulary_context = VocabularyContext(
             VocabularyStore(self.history_store.path.parent / "vocabulary.sqlite3"), self.settings,
         )
+        self._browser_favorite_ids = {}
         self._notes_workspace = (
             NotesWorkspace(CLOUD_ROOT / "英语笔记", vocabulary=self.vocabulary_context)
             if QApplication.platformName() == "cocoa" else None
@@ -3612,6 +3613,29 @@ class MainWindow(QMainWindow):
         self._workspace_stack.currentChanged.connect(self._workspace_changed)
         self._workspace_stack.setCurrentWidget(self.library_splitter)
         self._workspace_buttons.button(self._workspace_stack.currentIndex()).setChecked(True)
+        if QApplication.platformName() == "cocoa":
+            QApplication.instance().applicationStateChanged.connect(self._refresh_browser_favorites)
+
+    def _refresh_browser_favorites(self, state) -> None:
+        if state != Qt.ApplicationState.ApplicationActive:
+            return
+        store = self.vocabulary_context.store
+        try:
+            current = {word: id_ for word, id_, _, _ in store.browser_favorites()}
+            changed = {
+                word: store.is_favorite(word)
+                for word in current.keys() | self._browser_favorite_ids.keys()
+                if current.get(word) != self._browser_favorite_ids.get(word)
+            }
+        except (OSError, sqlite3.Error):
+            return
+        if changed:
+            self.vocabulary_workspace.refresh_external_favorites(changed)
+            if self._workspace_stack.currentWidget() is self.dictionary_workspace:
+                self.dictionary_workspace.refresh_favorites()
+            if self._notes_workspace is not None and self._workspace_stack.currentWidget() is self._notes_workspace:
+                self._notes_workspace.refresh_favorite_highlights()
+        self._browser_favorite_ids = current
 
     def _set_workspace_margins(self, *, listening: bool) -> None:
         left, top = (0, 0) if self._integrated_mac_title_bar else (16, 14)
@@ -3645,6 +3669,7 @@ class MainWindow(QMainWindow):
             self.reader_word_dialog.close()
         if page is self._notes_workspace:
             self._notes_workspace.ensure_loaded()
+            self._notes_workspace.refresh_favorite_highlights()
         self._sync_workspace_width()
         if self._integrated_mac_title_bar:
             self._align_mac_title()

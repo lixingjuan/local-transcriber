@@ -8,6 +8,8 @@ const syncAlarm = "shengji-eudic-sync";
 const api = "https://api.frdic.com/api/open/v1/studylist/";
 let syncWork;
 let settingsWork = Promise.resolve();
+let openingAudioPage;
+let playback;
 
 // The authorization stays in extension pages and the worker.
 const restrictStorage = chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
@@ -43,8 +45,9 @@ chrome.contextMenus.onClicked.addListener(async (info) => {
     if (info.menuItemId === wordMenu) {
       const word = normalizeEnglishWord(info.selectionText);
       if (!word) throw new Error("请只选中一个英文单词，再存到生词本。");
-      const reply = await native("word-add", { word });
-      success = reply.duplicate ? `「${word}」已在生词本` : `「${word}」已保存到生词本.md`;
+      const reply = await native("browser-add", { word, url: info.frameUrl || info.pageUrl });
+      if (!reply.favorite) throw new Error(reply.saveError);
+      success = reply.duplicate ? `「${word}」已在生词本` : `「${word}」已加入声迹生词本`;
     } else {
       await native(null, {
         text: info.selectionText,
@@ -75,6 +78,51 @@ async function native(operation, fields = {}) {
       : error || "操作失败，请重试。");
   }
   return reply;
+}
+
+async function prepareAudioPage() {
+  const url = "audio.html";
+  if ((await chrome.runtime.getContexts({
+    contextTypes: ["OFFSCREEN_DOCUMENT"], documentUrls: [chrome.runtime.getURL(url)],
+  })).length) return;
+  openingAudioPage ??= chrome.offscreen.createDocument({
+    url, reasons: ["AUDIO_PLAYBACK"], justification: "在网页查词时播放声迹的英语发音",
+  }).finally(() => { openingAudioPage = undefined; });
+  await openingAudioPage;
+}
+
+async function playWord(message, sender) {
+  const key = sender.documentId || `${sender.tab?.id}:${sender.frameId}`;
+  const id = message.playbackId;
+  if (typeof id !== "string" || id.length > 64) throw new Error("无效的发音请求。");
+  if (message.kind === "browser-audio-stop") {
+    if (playback?.key === key && playback.id === id) {
+      playback = undefined;
+      await stopAudioPage(id);
+    }
+    return;
+  }
+  const previous = playback;
+  const turn = { key, id };
+  playback = turn;
+  if (previous) await stopAudioPage(previous.id);
+  try {
+    const sound = await native("browser-audio", { word: message.word, accent: message.accent });
+    if (playback !== turn) return { interrupted: true };
+    await prepareAudioPage();
+    if (playback !== turn) return { interrupted: true };
+    const result = await chrome.runtime.sendMessage({
+      target: "pronunciation-player", action: "play", id, audio: sound.audio, mime: sound.mime,
+    });
+    if (result?.error) throw new Error(result.error);
+    return { interrupted: result?.interrupted || playback !== turn };
+  } finally {
+    if (playback === turn) playback = undefined;
+  }
+}
+
+function stopAudioPage(id) {
+  return chrome.runtime.sendMessage({ target: "pronunciation-player", action: "stop", id }).catch(() => {});
 }
 
 async function eudic(path, token, body) {
@@ -135,7 +183,7 @@ async function sync(manual) {
         category_id: category.id,
         words: words.map(({ word }) => word),
       });
-      await native("word-synced", { target, ids: words.map(({ id }) => id) });
+      await native("word-synced", { target, ids: words.flatMap(({ id, ids }) => ids || [id]) });
     }
     const remaining = pending - words.length;
     const status = {
@@ -177,11 +225,16 @@ function changeSettings(apply) {
 async function options(message) {
   switch (message.kind) {
     case "settings": {
-      const { eudicConfig, syncStatus } = await chrome.storage.local.get(["eudicConfig", "syncStatus"]);
+      const { eudicConfig, syncStatus, lookupAutoplay } = await chrome.storage.local.get(
+        ["eudicConfig", "syncStatus", "lookupAutoplay"],
+      );
       const local = await native("word-pending", { target: eudicConfig?.target || "0".repeat(32) })
         .catch((error) => ({ error: error.message }));
-      return { category: eudicConfig?.category, syncStatus, local };
+      return { category: eudicConfig?.category, syncStatus, local, autoplay: lookupAutoplay !== false };
     }
+    case "lookup-autoplay":
+      await chrome.storage.local.set({ lookupAutoplay: message.enabled === true });
+      return {};
     case "categories":
       return { categories: await getCategories(message.token) };
     case "connect":
@@ -208,17 +261,47 @@ async function options(message) {
   }
 }
 
+async function setLookupMode(docked) {
+  await chrome.storage.local.set({ lookupDocked: docked });
+  const tabs = await chrome.tabs.query({});
+  await Promise.allSettled(tabs.map(tab => chrome.tabs.sendMessage(tab.id, { kind: "lookup-mode", docked })));
+}
+
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (!message || sender.id !== chrome.runtime.id) return;
   const isSettings = sender.url === chrome.runtime.getURL("options.html");
   const isNotebookView = sender.url?.split(/[?#]/, 1)[0] === chrome.runtime.getURL("popup.html");
   const isWebPage = typeof sender.tab?.id === "number" && /^https?:\/\//.test(sender.url || "");
+  const isPanel = sender.url === chrome.runtime.getURL("sidepanel.html");
+  if (isWebPage && message.kind === "open-lookup-panel") {
+    // open() needs the original click gesture, before any asynchronous storage access.
+    const windowId = sender.tab.windowId;
+    chrome.sidePanel.open({ windowId }).then(async () => {
+      const record = { ...message.record, url: sender.url, stamp: Date.now() };
+      await chrome.storage.session.set({ [`lookupPanel:${windowId}`]: record });
+      if (message.choose) await setLookupMode(true);
+      reply({ ok: true });
+    }).catch(error => reply({ ok: false, error: error.message }));
+    return true;
+  }
   let handle;
   if (isSettings) handle = () => options(message);
   else if (isNotebookView && message.kind === "list-local") {
     handle = () => native("list-local", { kind: message.view, offset: message.offset, sort: message.sort });
-  } else if (isWebPage && ["word-add", "word-undo"].includes(message.kind)) {
-    handle = () => native(message.kind, message.kind === "word-add" ? { word: message.word } : { id: message.id });
+  } else if (isWebPage && message.kind === "lookup-preference") {
+    handle = () => chrome.storage.local.get("lookupDocked");
+  } else if (isPanel && message.kind === "use-bubble") {
+    handle = () => setLookupMode(false);
+  } else if ((isWebPage || isPanel) && ["browser-lookup", "browser-add", "browser-undo"].includes(message.kind)) {
+    handle = async () => {
+      const { lookupAutoplay, lookupDocked } = await chrome.storage.local.get(["lookupAutoplay", "lookupDocked"]);
+      const result = await native(message.kind, {
+        word: message.word, id: message.id, title: message.title, sentence: message.sentence, url: isPanel ? message.url : sender.url,
+      });
+      return { ...result, autoplay: lookupAutoplay !== false, docked: lookupDocked === true };
+    };
+  } else if ((isWebPage || isPanel) && ["browser-audio-play", "browser-audio-stop"].includes(message.kind)) {
+    handle = () => playWord(message, sender);
   } else return;
 
   restrictStorage.then(handle)

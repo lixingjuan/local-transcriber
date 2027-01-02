@@ -174,6 +174,17 @@ class VocabularyStore:
                     created_at TEXT NOT NULL,
                     source TEXT
                 ) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS browser_favorites (
+                    id TEXT PRIMARY KEY,
+                    word_key TEXT NOT NULL UNIQUE,
+                    added_ms INTEGER NOT NULL,
+                    sync_target TEXT
+                ) WITHOUT ROWID;
+                CREATE TRIGGER IF NOT EXISTS remove_browser_favorite
+                    AFTER DELETE ON favorite_words
+                    BEGIN
+                        DELETE FROM browser_favorites WHERE word_key = OLD.word_key;
+                    END;
                 CREATE TABLE IF NOT EXISTS mastered_words (
                     word_key TEXT PRIMARY KEY
                 ) WITHOUT ROWID;
@@ -308,15 +319,55 @@ class VocabularyStore:
             return False
         with closing(self.connect()) as db, db:
             if favorite:
-                db.execute(
-                    """INSERT INTO favorite_words(word_key, word, created_at, source) VALUES (?, ?, ?, ?)
-                       ON CONFLICT(word_key) DO NOTHING""",
-                    (key, display, datetime.now().astimezone().isoformat(timespec="microseconds"),
-                     json.dumps(source, ensure_ascii=False) if source is not None else None),
-                )
+                self._insert_favorite(db, key, display, source)
             else:
                 db.execute("DELETE FROM favorite_words WHERE word_key = ?", (key,))
         return favorite
+
+    @staticmethod
+    def _insert_favorite(db: sqlite3.Connection, key: str, display: str, source: FavoriteSource | None) -> bool:
+        return db.execute(
+            """INSERT INTO favorite_words(word_key, word, created_at, source) VALUES (?, ?, ?, ?)
+               ON CONFLICT(word_key) DO NOTHING""",
+            (key, display, datetime.now().astimezone().isoformat(timespec="microseconds"),
+             json.dumps(source, ensure_ascii=False) if source is not None else None),
+        ).rowcount == 1
+
+    def add_browser_favorite(self, word: str, source: FavoriteSource, entry_id: str, now_ms: int, undo_ms: int):
+        key = word_key(word)
+        with closing(self.connect()) as db, db:
+            if self._insert_favorite(db, key, word, source):
+                db.execute("INSERT INTO browser_favorites VALUES (?, ?, ?, NULL)", (entry_id, key, now_ms))
+                return {"id": entry_id, "undoMs": undo_ms}
+            entry = db.execute(
+                "SELECT id, added_ms FROM browser_favorites WHERE word_key = ? AND sync_target IS NULL", (key,)
+            ).fetchone()
+            remaining = undo_ms - max(0, now_ms - entry[1]) if entry else 0
+            return {"duplicate": True, **({"id": entry[0], "undoMs": remaining} if remaining > 0 else {})}
+
+    def undo_browser_favorite(self, entry_id: str, now_ms: int, undo_ms: int) -> None:
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            entry = db.execute(
+                "SELECT word_key, added_ms, sync_target FROM browser_favorites WHERE id = ?", (entry_id,)
+            ).fetchone()
+            if entry is None:
+                return
+            word, added, target = entry
+            if target or now_ms - added >= undo_ms:
+                raise ValueError("撤销时间已过。")
+            db.execute("DELETE FROM favorite_words WHERE word_key = ?", (word,))
+
+    def browser_favorites(self):
+        with closing(self.connect()) as db:
+            return db.execute(
+                """SELECT favorite_words.word, browser_favorites.id, added_ms, sync_target
+                   FROM browser_favorites JOIN favorite_words USING(word_key)"""
+            ).fetchall()
+
+    def mark_browser_favorites_synced(self, ids: list[str], target: str) -> None:
+        with closing(self.connect()) as db, db:
+            db.executemany("UPDATE browser_favorites SET sync_target = ? WHERE id = ?", ((target, id_) for id_ in ids))
 
     def mastered_word_keys(self) -> set[str]:
         with closing(self.connect()) as db:

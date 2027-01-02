@@ -1623,12 +1623,21 @@ class VocabularyWorkspace(SidebarSplitter):
     def _favorite_changed(self, word: str, favorite: bool) -> None:
         for detail in self._details():
             detail.set_favorite_state(word, favorite)
+        self._refresh_favorite_list()
+        self.favorite_changed.emit(word, favorite)
+
+    def refresh_external_favorites(self, changed: dict[str, bool]) -> None:
+        for detail in self._details():
+            if (key := word_key(detail.current_word)) in changed:
+                detail.set_favorite_state(detail.current_word, changed[key])
+        self._refresh_favorite_list()
+
+    def _refresh_favorite_list(self) -> None:
         index = self.textbooks.findData(FAVORITES_SOURCE)
         if index >= 0:
             self.textbooks.setItemText(index, f"生词本（{self.store.favorite_count():,} 词）")
         if self.textbooks.currentData() == FAVORITES_SOURCE:
             self._reset_words(autoplay=False)
-        self.favorite_changed.emit(word, favorite)
 
     def _selected_chapter(self):
         item = self.chapter_tree.currentItem()

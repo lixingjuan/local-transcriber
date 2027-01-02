@@ -9,7 +9,7 @@ label { display: block; font-weight: 600; margin: 12px 0 4px; }
 .actions { margin-top: 16px; }
 [hidden] { display: none; }
 input, select, button { font: inherit; padding: 6px 10px; border-radius: 6px; border: 1px solid GrayText; }
-input, select { flex: 1; min-width: min(220px, 100%); }
+input:not([type=checkbox]), select { flex: 1; min-width: min(220px, 100%); }
 button { cursor: pointer; }
 button:disabled { cursor: wait; opacity: .6; }
 .primary { background: #126a60; color: #fff; border-color: #126a60; }

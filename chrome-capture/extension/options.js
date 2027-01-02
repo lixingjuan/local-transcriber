@@ -3,6 +3,7 @@ const token = byId("token");
 const pick = byId("pick");
 const category = byId("category");
 const result = byId("result");
+const autoplay = byId("autoplay");
 let busy = false;
 
 async function request(kind, fields = {}) {
@@ -13,6 +14,8 @@ async function request(kind, fields = {}) {
 
 async function refresh() {
   const settings = await request("settings");
+  autoplay.checked = settings.autoplay;
+  autoplay.disabled = false;
   byId("local").textContent = settings.local.error || `本地已收录 ${settings.local.total} 个词。`;
   byId("connection").textContent = settings.category
     ? `已连接「${settings.category.name}」 · ${settings.local.pending ?? "—"} 个词待同步`
@@ -78,6 +81,17 @@ byId("disconnect").addEventListener("click", () => run(async () => {
   await refresh();
   return "已断开欧路同步。";
 }));
+autoplay.addEventListener("change", async () => {
+  autoplay.disabled = true;
+  try {
+    await request("lookup-autoplay", { enabled: autoplay.checked });
+  } catch (error) {
+    autoplay.checked = !autoplay.checked;
+    result.textContent = error.message;
+  } finally {
+    autoplay.disabled = false;
+  }
+});
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (!busy && area === "local" && changes.syncStatus) {

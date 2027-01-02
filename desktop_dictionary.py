@@ -103,6 +103,9 @@ class DictionaryLookupWorkspace(SidebarSplitter):
         self._set_status("" if words else "生词本暂无单词")
 
     def _favorite_changed(self, _word: str, _favorite: bool) -> None:
+        self.refresh_favorites()
+
+    def refresh_favorites(self) -> None:
         if not self.search.text().strip():
             self._show_favorites()
 

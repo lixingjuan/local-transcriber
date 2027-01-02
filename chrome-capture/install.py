@@ -31,6 +31,9 @@ def main():
     parser.add_argument("--folder", type=Path, default=Path.home() / (
         "Library/Mobile Documents/com~apple~CloudDocs/声迹/英语笔记"
     ))
+    parser.add_argument("--database", type=Path, default=Path.home() / (
+        "Library/Application Support/本地音视频转文字/vocabulary.sqlite3"
+    ))
     args = parser.parse_args()
     folder = args.folder.expanduser().resolve()
     if not folder.is_dir():
@@ -40,6 +43,8 @@ def main():
     chrome = app_support / "Google/Chrome"
     if sys.platform != "darwin" or not chrome.is_dir():
         parser.error("安装助手需要 macOS 上的 Google Chrome 用户目录。")
+    if sys.version_info < (3, 11):
+        parser.error("声迹查词助手需要 Python 3.11 或更新版本。")
 
     extension = HERE / "extension"
     key = json.loads((extension / "manifest.json").read_text(encoding="utf-8"))["key"]
@@ -51,15 +56,20 @@ def main():
     installed_host = install_dir / "host.py"
     launcher = install_dir / "launch"
     inbox = folder / "待整理.md"
-    command = shlex.join([sys.executable, str(installed_host), "--inbox", str(inbox)])
+    database = args.database.expanduser().resolve()
+    command = shlex.join([
+        sys.executable, str(installed_host), "--inbox", str(inbox),
+        "--database", str(database), "--project", str(HERE.parent),
+    ])
     replace_file(installed_host, (HERE / "host.py").read_bytes())
+    replace_file(install_dir / "browser_vocabulary.py", (HERE / "browser_vocabulary.py").read_bytes())
     replace_file(launcher, f'#!/bin/sh\nexec {command} "$@"\n'.encode(), mode=0o700)
 
     manifests = chrome / "NativeMessagingHosts"
     manifests.mkdir(exist_ok=True)
     manifest = {
         "name": HOST,
-        "description": "Shengji Markdown capture",
+        "description": "Shengji capture and vocabulary lookup",
         "path": str(launcher),
         "type": "stdio",
         "allowed_origins": [f"chrome-extension://{extension_id}/"],
@@ -68,7 +78,7 @@ def main():
     print(f"Chrome 扩展目录：{extension}")
     print(f"扩展 ID：{extension_id}")
     print(f"摘录目标：{inbox}")
-    print(f"生词本目标：{inbox.with_name('生词本.md')}")
+    print(f"声迹生词本：{database}")
 
 
 if __name__ == "__main__":
