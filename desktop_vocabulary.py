@@ -4,7 +4,6 @@ from base64 import b64encode
 from dataclasses import replace
 from html import escape
 from pathlib import Path
-import csv
 import sqlite3
 from sys import platform
 from urllib.parse import quote
@@ -28,7 +27,7 @@ from eudic_etymology import EtymologyDictionary
 from eudic_wordmap import EudicWordMap
 from vocabulary_context import VocabularyContext, WordDetailRequest
 from vocabulary_store import (
-    DATA, FavoriteSource, Textbook, VocabularyStore, local_recordings, pronunciation_credit,
+    DATA, FavoriteSource, Textbook, local_recordings, pronunciation_credit,
     wiktionary_pronunciations,
 )
 from word_detail_web import WordDetailWeb
@@ -83,15 +82,13 @@ VOCABULARY_STYLE = """
         background: transparent; border: none; outline: none;
         color: #292929; font-size: 13px;
     }
-    QPushButton#vocabAccent, QPushButton#vocabSmallAction, QPushButton#vocabSideAction {
+    QPushButton#vocabAccent, QPushButton#vocabSmallAction {
         background: #ffffff; color: #3c3d44; border: 1px solid #e5e5e8;
         border-radius: 8px; padding: 5px 10px;
     }
     QPushButton#vocabSmallAction { background: transparent; border-color: transparent; padding: 4px 7px; }
-    QPushButton#vocabAccent:hover, QPushButton#vocabSmallAction:hover,
-    QPushButton#vocabSideAction:hover { background: #f2f2f4; border-color: #dcdce1; }
-    QPushButton#vocabAccent:focus, QPushButton#vocabSmallAction:focus,
-    QPushButton#vocabSideAction:focus { border-color: #9a9da6; }
+    QPushButton#vocabAccent:hover, QPushButton#vocabSmallAction:hover { background: #f2f2f4; border-color: #dcdce1; }
+    QPushButton#vocabAccent:focus, QPushButton#vocabSmallAction:focus { border-color: #9a9da6; }
     QPushButton#vocabSmallAction:disabled { color: #8c8d95; }
 """
 
@@ -117,22 +114,6 @@ def speaker_icon(color, waves):
 
 class ImportSignals(QObject):
     finished = Signal(object, str)
-
-
-class DictionaryImport(QRunnable):
-    def __init__(self, store: VocabularyStore, path: Path):
-        super().__init__()
-        self.store = store
-        self.path = path
-        self.signals = ImportSignals()
-
-    def run(self):
-        try:
-            dictionary_id = self.store.import_file(self.path)
-        except (csv.Error, OSError, EOFError, ValueError, TypeError, AttributeError, sqlite3.Error) as error:
-            self.signals.finished.emit(None, str(error))
-        else:
-            self.signals.finished.emit(dictionary_id, "")
 
 
 class ExtensionImport(QRunnable):
@@ -905,7 +886,6 @@ class VocabularyWorkspace(SidebarSplitter):
         self.settings = context.settings
         self.book = None
         self.loaded = False
-        self._import = None
         self._loading_words = False
         self._has_previous_words = False
         self._has_next_words = False
@@ -987,10 +967,6 @@ class VocabularyWorkspace(SidebarSplitter):
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self.chapter_tree.hide()
         left.add_view(self.chapter_tree)
-        self.import_button = QPushButton("导入课本…")
-        self.import_button.setObjectName("vocabSideAction")
-        self.import_button.clicked.connect(self._choose_file)
-        left.add_controls().addWidget(self.import_button)
         self.addWidget(sidebar)
 
         self.detail = WordDetail(context)
@@ -1375,35 +1351,6 @@ class VocabularyWorkspace(SidebarSplitter):
             group.setExpanded(expanded)
         tree.setCurrentItem(current)
         tree.blockSignals(False)
-
-    def _choose_file(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "导入课本", "", "英语词表 (*.csv *.jsonl *.jsonl.gz)"
-        )
-        if path:
-            self.import_file(Path(path))
-
-    def import_file(self, path: Path):
-        if self._import is not None:
-            return
-        self.import_button.setEnabled(False)
-        self.import_button.setText("正在导入…")
-        self._import = DictionaryImport(self.store, path)
-        self._import.signals.finished.connect(self._import_finished, Qt.ConnectionType.QueuedConnection)
-        QThreadPool.globalInstance().start(self._import)
-
-    def _import_finished(self, dictionary_id, error):
-        self._import = None
-        self.import_button.setEnabled(True)
-        self.import_button.setText("导入课本…")
-        if error:
-            QMessageBox.warning(self, "课本导入失败", error)
-            return
-        self.search.clear()
-        try:
-            self._refresh_textbooks(dictionary_id)
-        except (OSError, sqlite3.Error) as read_error:
-            self.detail._set_status(f"课本已导入，但无法刷新列表：{read_error}")
 
     def _reset_words(self, *, autoplay: bool = True):
         self.filter_timer.stop()
