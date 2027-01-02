@@ -3297,6 +3297,28 @@ print(json.dumps({{"done": True}}), flush=True)
             self.assertEqual(player.played, [0] * 2 + [1300, 4800] * 2 + [4800] * 2)
             self.assertFalse(player.running)
 
+            # Two marks in the same untimed sentence stay separate. Two matching
+            # rows at 1s make the sentence ambiguous, but only one has word timing.
+            window._preview_items.append({"start": 1.0, "end": 2.4, "text": "one two"})
+            window._transcript_marks = [
+                [spoken(1000, 4, "two")], [spoken(3000, 0, "three")], [spoken(3000, 6, "four")],
+            ]
+            window._refresh_transcript_marks()
+            self.assertFalse(window.mark_scope.currentData())
+            window.mark_scope.setCurrentText("听所在整句")
+            self.assertTrue(settings.value("markWholeSentence", type=bool))
+            window.mark_repeat_count.setValue(1)
+            player.played.clear()
+            window.play_marks_button.click()
+            self.assertFalse(window.mark_scope.isEnabled())
+            for row, end in enumerate([2100, 4000, 4000]):
+                self.assertEqual(window.marks_list.currentRow(), row)
+                player.current_position = end
+                window._check_mark_boundary()
+            self.assertEqual(player.played, [1300, 3000, 3000])
+            self.assertIsNone(window._mark_playback)
+            self.assertTrue(window.mark_scope.isEnabled())
+
     def test_playback_speed_control_updates_player(self):
         class FakePlayer:
             def __init__(self):

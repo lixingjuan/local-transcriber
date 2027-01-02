@@ -71,12 +71,12 @@ struct Transcript: Decodable {
             return max(start, word.start)
         }
 
-        func markedAudioRange(_ part: MarkPart, translation displayedTranslation: String?) -> Range<Double>? {
+        func markedAudioRange(_ part: MarkPart, translation displayedTranslation: String?, wholeSentence: Bool = false) -> Range<Double>? {
             let source = part.type == .original ? text : (displayedTranslation ?? "")
             guard let selection = part.range(in: source), start.isFinite, end.isFinite, start >= 0, end > start else {
                 return nil
             }
-            if selection.location == 0 && selection.length == source.utf16.count { return start..<end }
+            if wholeSentence || (selection.location == 0 && selection.length == source.utf16.count) { return start..<end }
             guard part.type == .original else { return nil }
             let selectedEnd = NSMaxRange(selection)
             let units = Array(source.utf16)
@@ -1174,24 +1174,37 @@ private struct MarkPlayback {
         } catch { self.error = "保存记录失败：\(error.localizedDescription)" }
     }
 
-    func playAllMarks(count: Int) {
+    func playAllMarks(count: Int, wholeSentence: Bool) {
         guard let audio, let segments = transcript?.segments else { return }
         let indices = Dictionary(grouping: segments.indices, by: { markTime(segments[$0].start) })
-        let entries = visibleMarks.compactMap { parts -> MarkPlayback.Entry? in
+        func resolveSpans(_ parts: [MarkPart], wholeSentence: Bool) -> [MarkPlayback.Span]? {
             let spans = parts.compactMap { part -> MarkPlayback.Span? in
                 let matches = (indices[part.time] ?? []).compactMap { index -> MarkPlayback.Span? in
                     let segment = segments[index]
-                    guard let bounds = segment.markedAudioRange(part, translation: segment.translation ?? cachedTranslations[index]),
-                          bounds.lowerBound < audio.duration else { return nil }
+                    guard let bounds = segment.markedAudioRange(
+                        part, translation: segment.translation ?? cachedTranslations[index], wholeSentence: wholeSentence
+                    ), bounds.lowerBound < audio.duration else { return nil }
                     return .init(time: bounds.lowerBound..<min(bounds.upperBound, audio.duration), segment: index)
                 }
                 return matches.count == 1 ? matches.first : nil
             }
-            guard spans.count == parts.count else { return nil }
+            return spans.count == parts.count ? spans : nil
+        }
+        let entries = visibleMarks.compactMap { parts -> MarkPlayback.Entry? in
+            var ranges = resolveSpans(parts, wholeSentence: wholeSentence)
+            let useSentence = wholeSentence && ranges != nil
+            if ranges == nil && wholeSentence {
+                ranges = resolveSpans(parts, wholeSentence: false)
+            }
+            guard let spans = ranges else { return nil }
             var merged: [MarkPlayback.Span] = []
-            for span in spans.sorted(by: { $0.time.lowerBound < $1.time.lowerBound }) {
+            let leadIn = useSentence ? 0 : MarkPlayback.leadIn
+            let tail = useSentence ? 0 : MarkPlayback.tail
+            for var span in spans.sorted(by: { $0.time.lowerBound < $1.time.lowerBound }) {
+                let start = max(0, span.time.lowerBound - leadIn)
+                span.time = start..<min(audio.duration, span.time.upperBound + tail)
                 if let previous = merged.last,
-                   span.time.lowerBound - MarkPlayback.leadIn <= previous.time.upperBound + MarkPlayback.tail {
+                   span.time.lowerBound <= previous.time.upperBound {
                     merged[merged.count - 1].time = previous.time.lowerBound..<max(previous.time.upperBound, span.time.upperBound)
                 } else {
                     merged.append(span)
@@ -1210,7 +1223,7 @@ private struct MarkPlayback {
 
     private func playMarkSpan() {
         guard let audio, let span = markPlayback?.current else { return }
-        audio.currentTime = max(0, span.time.lowerBound - MarkPlayback.leadIn)
+        audio.currentTime = span.time.lowerBound
         currentSegment = span.segment
         updateCurrentChapter(at: audio.currentTime)
         if !resumePlayback() { stopMarkPlayback() }
@@ -1379,7 +1392,7 @@ private struct MarkPlayback {
         let isPlaying = audio.isPlaying
         let time = audio.currentTime
         if var queue = markPlayback {
-            let end = min(queue.current.time.upperBound + MarkPlayback.tail, audio.duration)
+            let end = queue.current.time.upperBound
             if reachedFileEnd || (isPlaying && time >= end) {
                 audio.pause()
                 if queue.advance() {
@@ -2695,6 +2708,7 @@ private struct MarkList: View {
     @ObservedObject var model: ReaderModel
     let jump: (MarkPart) -> Void
     @Environment(\.dismiss) private var dismiss
+    @AppStorage("markWholeSentence") private var wholeSentence = false
     @AppStorage("markRepeatCount") private var repeatCount = 3
 
     var body: some View {
@@ -2702,6 +2716,11 @@ private struct MarkList: View {
             List {
                 if !model.visibleMarks.isEmpty {
                     Section {
+                        Picker("播放范围", selection: $wholeSentence) {
+                            Text("仅听标记").tag(false)
+                            Text("听所在整句").tag(true)
+                        }
+                        .disabled(model.markPlaybackStatus != nil)
                         HStack(spacing: 0) {
                             Text("每条标记 \(repeatCount) 遍")
                                 .monospacedDigit()
@@ -2762,7 +2781,7 @@ private struct MarkList: View {
                         playbackButton("停止标记播放", icon: "stop.fill") { model.stopMarkPlayback() }
                     }
                 } else {
-                    Button { model.playAllMarks(count: repeatCount) } label: {
+                    Button { model.playAllMarks(count: repeatCount, wholeSentence: wholeSentence) } label: {
                         Label("播放所有标记", systemImage: "play.fill")
                             .frame(minHeight: 44)
                             .contentShape(Rectangle())

@@ -272,14 +272,14 @@ def word_playback_start(segment: dict, start: int, end: int) -> int | None:
     return round(max(float(segment["start"]), word["start"]) * 1000)
 
 
-def marked_audio_range(part: dict, segment: dict) -> tuple[int, int] | None:
+def marked_audio_range(part: dict, segment: dict, *, whole_sentence: bool = False) -> tuple[int, int] | None:
     source = str(segment.get("text" if part["type"] == "original" else "translation", "")).strip()
     start = part["start"]
     end = start + utf16_length(part["text"])
     if subtitle_excerpt(source, start, end) != part["text"]:
         return None
     audio_start, audio_end = float(segment["start"]), float(segment["end"])
-    if start != 0 or end != utf16_length(source):
+    if not whole_sentence and (start != 0 or end != utf16_length(source)):
         if part["type"] != "original":
             return None
         words = sorted(segment.get("words", ()), key=lambda word: word["offset"])
@@ -308,20 +308,32 @@ def marked_audio_range(part: dict, segment: dict) -> tuple[int, int] | None:
 
 
 @dataclass
+class MarkPlaybackEntry:
+    mark: list[dict]
+    spans: list[tuple[int, int]]
+    lead_in: int
+    tail: int
+
+
+@dataclass
 class MarkPlayback:
-    entries: list[tuple[list[dict], list[tuple[int, int]]]]
+    entries: list[MarkPlaybackEntry]
     count: int
     index: int = 0
     span: int = 0
     iteration: int = 1
 
     @property
+    def current(self) -> MarkPlaybackEntry:
+        return self.entries[self.index]
+
+    @property
     def bounds(self) -> tuple[int, int]:
-        return self.entries[self.index][1][self.span]
+        return self.current.spans[self.span]
 
     def advance(self) -> bool:
         self.span += 1
-        if self.span == len(self.entries[self.index][1]):
+        if self.span == len(self.current.spans):
             self.span = 0
             self.iteration += 1
             if self.iteration > self.count:
@@ -3001,6 +3013,22 @@ class MainWindow(QMainWindow):
         marks_layout = QVBoxLayout(self.marks_panel)
         marks_layout.setContentsMargins(0, 0, 0, 0)
         marks_layout.setSpacing(8)
+        scope_layout = QHBoxLayout()
+        scope_label = QLabel("播放范围")
+        scope_label.setObjectName("secondaryText")
+        self.mark_scope = CleanComboBox()
+        self.mark_scope.addItem("仅听标记", False)
+        self.mark_scope.addItem("听所在整句", True)
+        self.mark_scope.setCurrentIndex(int(self.settings.value("markWholeSentence", False, type=bool)))
+        self.mark_scope.currentIndexChanged.connect(
+            lambda _: self.settings.setValue("markWholeSentence", self.mark_scope.currentData())
+        )
+        self.mark_scope.setAccessibleName(scope_label.text())
+        scope_label.setBuddy(self.mark_scope)
+        scope_layout.addWidget(scope_label)
+        scope_layout.addWidget(self.mark_scope)
+        scope_layout.addStretch(1)
+        marks_layout.addLayout(scope_layout)
         mark_options = QHBoxLayout()
         mark_options.setSpacing(6)
         mark_count_label = QLabel("单句播放次数")
@@ -5690,35 +5718,46 @@ class MainWindow(QMainWindow):
         segments_by_time = {}
         for segment in self._preview_items:
             segments_by_time.setdefault(round(float(segment["start"]) * 1000), []).append(segment)
-        entries = []
-        for mark in self._transcript_marks:
+        def resolve_spans(mark, whole_sentence):
             spans = []
             for part in mark:
                 matches = [
                     bounds for segment in segments_by_time.get(part["time"], ())
-                    if (bounds := marked_audio_range(part, segment)) is not None
+                    if (bounds := marked_audio_range(part, segment, whole_sentence=whole_sentence)) is not None
                 ]
                 if len(matches) != 1:
-                    break
+                    return None
                 spans.append(matches[0])
-            else:
-                merged = []
-                for start, end in sorted(spans):
-                    if merged and start - MARK_LEAD_IN_MS <= merged[-1][1] + MARK_TAIL_MS:
-                        merged[-1] = merged[-1][0], max(end, merged[-1][1])
-                    else:
-                        merged.append((start, end))
-                entries.append((mark, merged))
+            return spans
+
+        entries = []
+        whole_sentence = self.mark_scope.currentData()
+        for mark in self._transcript_marks:
+            spans = resolve_spans(mark, whole_sentence)
+            use_sentence = whole_sentence and spans is not None
+            if spans is None and whole_sentence:
+                spans = resolve_spans(mark, False)
+            if not spans:
+                continue
+            lead_in = 0 if use_sentence else MARK_LEAD_IN_MS
+            tail = 0 if use_sentence else MARK_TAIL_MS
+            merged = []
+            for start, end in sorted(spans):
+                if merged and start - lead_in <= merged[-1][1] + tail:
+                    merged[-1] = merged[-1][0], max(end, merged[-1][1])
+                else:
+                    merged.append((start, end))
+            entries.append(MarkPlaybackEntry(mark, merged, lead_in, tail))
         skipped = len(self._transcript_marks) - len(entries)
         self.mark_playback_notice.setText(f"{skipped} 条标记缺少精确的播放范围，已跳过。")
         self.mark_playback_notice.setVisible(skipped > 0)
         if not entries:
             return
-        entries.sort(key=lambda entry: entry[1][0][0])
         self._load_preview_audio(restore_position=False)
         self._mark_playback = MarkPlayback(entries, self.mark_repeat_count.value())
         self.play_marks_button.setText("停止标记播放")
         self.play_marks_button.setIcon(transport_icon("stop"))
+        self.mark_scope.setEnabled(False)
         self.mark_repeat_count.setEnabled(False)
         self._play_mark_span()
 
@@ -5726,11 +5765,10 @@ class MainWindow(QMainWindow):
         queue = self._mark_playback
         if queue is None:
             return
-        mark, _ = queue.entries[queue.index]
-        self.marks_list.setCurrentRow(self._transcript_marks.index(mark))
+        self.marks_list.setCurrentRow(self._transcript_marks.index(queue.current.mark))
         start, _ = queue.bounds
         self._play_loaded_transcript_position(
-            max(0, start - MARK_LEAD_IN_MS), self._segment_row_at_position(start),
+            max(0, start - queue.current.lead_in), self._segment_row_at_position(start),
             follow=True, mark_playback=True,
         )
 
@@ -5743,6 +5781,7 @@ class MainWindow(QMainWindow):
         self._play_after_pending_seek = False
         self.play_marks_button.setText("播放所有标记")
         self.play_marks_button.setIcon(transport_icon("play", color="#34404d"))
+        self.mark_scope.setEnabled(True)
         self.mark_repeat_count.setEnabled(True)
         self.marks_list.setCurrentRow(-1)
         self._update_repeat_status()
@@ -5755,7 +5794,7 @@ class MainWindow(QMainWindow):
         if queue is None or self._pending_seek_position is not None:
             return
         _, end = queue.bounds
-        end += MARK_TAIL_MS
+        end += queue.current.tail
         duration = self._player_duration
         if duration:
             end = min(end, duration)
