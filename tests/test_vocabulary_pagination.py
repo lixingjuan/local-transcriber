@@ -433,6 +433,53 @@ class VocabularyPaginationTests(unittest.TestCase):
 
         self.assertEqual(workspace.textbooks.currentText(), "分页测试（1,205 词）")
 
+    def test_auto_play_repeats_retargets_and_crosses_page_boundary(self):
+        workspace = VocabularyWorkspace(self.context)
+        self.addCleanup(workspace.close)
+        with patch.object(WordDetail, "show_request"), patch.object(workspace.detail, "_speak") as speak:
+            workspace.BATCH_SIZE = 3
+            workspace.MAX_LOADED_WORDS = 4
+            workspace._refresh_textbooks(self.dictionary_id)
+            workspace.words.setCurrentRow(1)
+            workspace.auto_button.click()
+            speak.assert_called_once_with("英音")
+            workspace.detail.accent_finished.emit(True)
+            self.assertTrue(workspace.auto_timer.isActive())
+
+            QTest.keyClick(workspace.words, Qt.Key.Key_Down)
+            self.assertEqual(workspace.words.currentItem().text(), "word-0002")
+            self.assertFalse(workspace.auto_timer.isActive())
+            self.assertEqual(workspace.completed_repeats, 0)
+            for accent in ("英音", "美音"):
+                self.assertEqual(speak.call_args.args, (accent,))
+                workspace.detail.accent_finished.emit(True)
+                workspace.auto_timer.timeout.emit()
+            self.assertEqual(workspace.words.currentItem().text(), "word-0003")
+            self.assertEqual(speak.call_args.args, ("英音",))
+            workspace.auto_button.click()
+            self.assertFalse(workspace.auto_timer.isActive())
+            workspace.detail.accent_finished.emit(True)
+            self.assertFalse(workspace.auto_timer.isActive())
+
+    def test_auto_play_filtered_chapters_from_first_match_to_end(self):
+        textbook = Path(self.temporary_directory.name) / "chapters.csv"
+        textbook.write_text("word,meaning,chapter\nant,蚂蚁,A\nbee,蜂,A\nape,猿,B\n")
+        textbook_id = self.store.import_file(textbook)
+        workspace = VocabularyWorkspace(self.context)
+        self.addCleanup(workspace.close)
+        with patch.object(WordDetail, "show_request"), patch.object(workspace.detail, "_speak"):
+            workspace._refresh_textbooks(textbook_id)
+            workspace.search.setText("a")
+            workspace._reset_words()
+            workspace.repeat_count.setValue(1)
+            workspace.auto_button.click()
+            for word in ("ant", "ape"):
+                self.assertEqual(workspace.chapter_tree.currentItem().text(0), word)
+                workspace.detail.accent_finished.emit(True)
+                workspace.auto_timer.timeout.emit()
+            self.assertFalse(workspace.auto_button.isChecked())
+            self.assertEqual(workspace.chapter_tree.currentItem().text(0), "ape")
+
     def test_chapter_tree_toggles_and_filters_words_in_chapter_order(self):
         textbook = Path(self.temporary_directory.name) / "章节测试.csv"
         textbook.write_text(

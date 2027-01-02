@@ -17,7 +17,7 @@ from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPen, QPixm
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHeaderView, QInputDialog, QHBoxLayout, QLabel, QLineEdit,
-    QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton, QSizeGrip, QSizePolicy,
+    QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton, QSizeGrip, QSizePolicy, QSpinBox,
     QToolTip, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -252,6 +252,8 @@ class ExtensionDisplayDialog(QDialog):
 
 
 class WordDetail(QWidget):
+    manual_pronunciation = Signal()
+    accent_finished = Signal(bool)
     play_requested = Signal()
     favorite_changed = Signal(str, bool)
     lemma_requested = Signal(str)
@@ -719,11 +721,16 @@ class WordDetail(QWidget):
                 self._start_recording(index, accent)
 
     def _play_accent(self, accent):
+        self.manual_pronunciation.emit()
+        self.play_accent(accent)
+
+    def play_accent(self, accent):
         self.stop_playback()
         self.pending_accents = [accent]
         self._next_accent()
 
     def _play_extra_recording(self, index):
+        self.manual_pronunciation.emit()
         self.stop_playback()
         self._start_recording(index)
 
@@ -754,6 +761,7 @@ class WordDetail(QWidget):
             else:
                 if failed:
                     self._set_status("无法播放录音")
+                self.accent_finished.emit(not failed)
                 self._next_accent()
 
         def update_indicator(state):
@@ -782,6 +790,7 @@ class WordDetail(QWidget):
             process.deleteLater()
             if failed:
                 self._set_status(f"{accent}系统朗读失败，请检查 macOS 的英语语音")
+            self.accent_finished.emit(not failed)
             self._next_accent()
 
         process.started.connect(lambda: self._indicate_playback(accent) if self.speech is process else None)
@@ -946,6 +955,23 @@ class VocabularyWorkspace(SidebarSplitter):
         self.chapter_order.hide()
         search_row.addWidget(self.chapter_order)
         controls.addLayout(search_row)
+        playback_row = QHBoxLayout()
+        self.auto_button = QPushButton("自动播放")
+        self.auto_button.setCheckable(True)
+        self.auto_button.clicked.connect(self._toggle_auto_play)
+        playback_row.addWidget(self.auto_button)
+        self.repeat_count = QSpinBox()
+        self.repeat_count.setRange(1, 99)
+        self.repeat_count.setPrefix("每词 ")
+        self.repeat_count.setSuffix(" 遍")
+        self.repeat_count.setAccessibleName("每词播放次数")
+        self.repeat_count.setToolTip("英音、美音交替，每次发音算一遍")
+        self.repeat_count.setValue(2)
+        playback_row.addWidget(self.repeat_count)
+        controls.addLayout(playback_row)
+        self.completed_repeats = 0
+        self.auto_timer = QTimer(self, singleShot=True)
+        self.auto_timer.timeout.connect(self._continue_auto_play)
         self.words = QListWidget()
         self.words.setObjectName("vocabWords")
         self.words.setAccessibleName("单词列表")
@@ -968,6 +994,8 @@ class VocabularyWorkspace(SidebarSplitter):
         self.addWidget(sidebar)
 
         self.detail = WordDetail(context)
+        self.detail.manual_pronunciation.connect(self._end_auto_play)
+        self.detail.accent_finished.connect(self._accent_finished)
         self.extension_directory = self.store.path.parent / (self.store.path.name + ".dictionaries")
         self.extension_settings = self.settings if self.settings is not None else QSettings(
             str(self.extension_directory.with_suffix(".extensions.ini")), QSettings.Format.IniFormat
@@ -1052,7 +1080,7 @@ class VocabularyWorkspace(SidebarSplitter):
             )
             detail.lemma_requested.connect(lambda word: self._open_lemma(word, detail))
         detail.set_extension_display(self.extension_order, self.hidden_extensions)
-        detail.play_requested.connect(self.detail.stop_playback)
+        detail.play_requested.connect(self._stop_study_playback)
         self.detail.play_requested.connect(detail.stop_playback)
         detail.favorite_changed.connect(self._favorite_changed)
 
@@ -1137,6 +1165,7 @@ class VocabularyWorkspace(SidebarSplitter):
         return platform == "darwin" and self.external_lookup.isChecked()
 
     def _change_lookup_mode(self, _checked):
+        self._end_auto_play()
         external = self.uses_external_lookup()
         if self.settings is not None:
             self.settings.setValue("vocabulary/externalLookup", external)
@@ -1378,6 +1407,8 @@ class VocabularyWorkspace(SidebarSplitter):
 
     def _reset_words(self, *, autoplay: bool = True):
         self.filter_timer.stop()
+        if self.auto_button.isChecked():
+            self._stop_study_playback()
         if self.chapter_tree.topLevelItemCount():
             self._filter_chapter_tree()
             return
@@ -1580,9 +1611,84 @@ class VocabularyWorkspace(SidebarSplitter):
         elif value >= scrollbar.maximum() - margin and self._has_next_words:
             self._append_words()
 
-    def _show_word(self, word: str, *, autoplay: bool = True):
-        if self.uses_external_lookup():
+    def _end_auto_play(self):
+        self.auto_timer.stop()
+        self.auto_button.setChecked(False)
+        self.auto_button.setText("自动播放")
+        self.repeat_count.setEnabled(True)
+
+    def _toggle_auto_play(self, checked):
+        if not checked:
+            self._stop_study_playback()
             return
+        self.auto_button.setText("停止播放")
+        self.repeat_count.setEnabled(False)
+        tree_mode = not self.chapter_tree.isHidden()
+        view = self.chapter_tree if tree_mode else self.words
+        item = view.currentItem()
+        if item is None or (tree_mode and (item.parent() is None or item.isHidden())):
+            self._select_next_auto_word()
+        else:
+            self._show_word(item.text(0) if tree_mode else item.text())
+        view.setFocus()
+
+    def _select_next_auto_word(self):
+        tree = self.chapter_tree
+        if not tree.isHidden():
+            current = tree.currentItem()
+            group = current.parent() if current is not None else None
+            first_group = tree.indexOfTopLevelItem(group) if group is not None else 0
+            row = group.indexOfChild(current) + 1 if group is not None else 0
+            for index in range(first_group, tree.topLevelItemCount()):
+                group = tree.topLevelItem(index)
+                if not group.isHidden():
+                    for child in range(row, group.childCount()):
+                        item = group.child(child)
+                        if not item.isHidden():
+                            group.setExpanded(True)
+                            tree.setCurrentItem(item)
+                            tree.scrollToItem(item)
+                            return
+                row = 0
+        else:
+            if self.words.currentRow() == self.words.count() - 1 and self._has_next_words:
+                self._append_words()
+            row = self.words.currentRow() + 1
+            if row < self.words.count():
+                self.words.setCurrentRow(row)
+                return
+        self._end_auto_play()
+
+    def _accent_finished(self, success):
+        if not self.auto_button.isChecked():
+            return
+        if not success:
+            self._end_auto_play()
+            return
+        self.completed_repeats += 1
+        self.auto_timer.start(800 if self.completed_repeats >= self.repeat_count.value() else 400)
+
+    def _continue_auto_play(self):
+        if not self.auto_button.isChecked():
+            return
+        if self.completed_repeats >= self.repeat_count.value():
+            self._select_next_auto_word()
+        else:
+            self.detail.play_accent(("英音", "美音")[self.completed_repeats % 2])
+
+    def _show_word(self, word: str, *, autoplay: bool = True):
+        if self.auto_button.isChecked():
+            self.auto_timer.stop()
+            self.completed_repeats = 0
+            if word:
+                self._display_word(word, autoplay=False)
+                self._continue_auto_play()
+                return
+            self._stop_study_playback()
+        if not self.uses_external_lookup():
+            self._display_word(word, autoplay=autoplay)
+
+    def _display_word(self, word, *, autoplay):
         selected = self.textbooks.currentData()
         book = self._selected_book()
         chapter = self._selected_chapter()
@@ -1646,7 +1752,7 @@ class VocabularyWorkspace(SidebarSplitter):
         return None
 
     def _open_related_word(self, word: str, sense_id: str, request=None):
-        self.detail.stop_playback()
+        self._stop_study_playback()
         source = request.source if request is not None else self._selected_book() or self.textbooks.currentData()
         chapter = request.chapter if request is not None else self._selected_chapter()
         self._open_word_dialog(
@@ -1668,16 +1774,23 @@ class VocabularyWorkspace(SidebarSplitter):
                 self._set_wordmap(self.detail.word_map.eudic_wordmap)
             self._apply_extension_display()
             self.word_dialog.detail.play_requested.connect(self.play_requested)
-            self.word_dialog.detail.play_requested.connect(self.detail.stop_playback)
+            self.word_dialog.detail.play_requested.connect(self._stop_study_playback)
             self.detail.play_requested.connect(self.word_dialog.detail.stop_playback)
             self.word_dialog.detail.favorite_changed.connect(self._favorite_changed)
         self.word_dialog.open_word(word, sense_id, source, chapter, favorite_source=favorite_source)
 
+    def _stop_study_playback(self):
+        self._end_auto_play()
+        self.detail.stop_playback()
+
     def stop_playback(self):
+        self._end_auto_play()
         for detail in self._details():
             detail.stop_playback()
 
     def hideEvent(self, event):
+        if self.auto_button.isChecked():
+            self._stop_study_playback()
         super().hideEvent(event)
         if self.word_dialog is not None:
             self.word_dialog.close()
