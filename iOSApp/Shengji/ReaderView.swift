@@ -402,6 +402,7 @@ private struct MarkPlayback {
     private var sentenceRepeat: SentenceRepeatProgress?
     @Published private var markPlayback: MarkPlayback?
     @Published private(set) var markPlaybackNotice: String?
+    @Published var selectedMark: [MarkPart]?
     var activeMark: [MarkPart]? { markPlayback.map { $0.entries[$0.index].parts } }
     var markPlaybackStatus: String? {
         markPlayback.map { "标记 \($0.index + 1)/\($0.entries.count) · 第 \($0.iteration)/\($0.count) 遍" }
@@ -973,6 +974,7 @@ private struct MarkPlayback {
         sentenceRepeat = nil
         markPlayback = nil
         markPlaybackNotice = nil
+        selectedMark = nil
     }
 
     func saveListeningProgress(allowStart: Bool = false, sync: Bool = true) {
@@ -1016,6 +1018,7 @@ private struct MarkPlayback {
             visibleMarks = marks.visible
             partsByTime = Dictionary(grouping: visibleMarks.flatMap { $0 }, by: \.time)
             if visibleMarks != previous {
+                if let selectedMark, !visibleMarks.contains(selectedMark) { self.selectedMark = nil }
                 if markPlayback != nil { stopMarkPlayback() }
                 markPlaybackNotice = nil
             }
@@ -1201,7 +1204,9 @@ private struct MarkPlayback {
             }
             return spans.count == parts.count ? spans : nil
         }
-        let entries = visibleMarks.compactMap { parts -> MarkPlayback.Entry? in
+        let startRow = selectedMark.flatMap { visibleMarks.firstIndex(of: $0) } ?? 0
+        var startIndex = 0
+        let entries = visibleMarks.enumerated().compactMap { row, parts -> MarkPlayback.Entry? in
             var ranges = resolveSpans(parts, wholeSentence: wholeSentence)
             let useSentence = wholeSentence && ranges != nil
             if ranges == nil && wholeSentence {
@@ -1221,13 +1226,15 @@ private struct MarkPlayback {
                     merged.append(span)
                 }
             }
+            if row < startRow { startIndex += 1 }
             return .init(parts: parts, spans: merged)
         }
         let skipped = visibleMarks.count - entries.count
         markPlaybackNotice = skipped > 0 ? "\(skipped) 条标记缺少精确的播放范围，已跳过。" : nil
-        guard !entries.isEmpty else { return }
+        guard entries.indices.contains(startIndex) else { return }
+        selectedMark = nil
         sentenceRepeat = nil
-        markPlayback = MarkPlayback(entries: entries, count: min(99, max(1, count)))
+        markPlayback = MarkPlayback(entries: entries, count: min(99, max(1, count)), index: startIndex)
         stopProgressTimer()
         playMarkSpan()
     }
@@ -2744,12 +2751,13 @@ private struct MarkList: View {
                 }
                 ForEach(model.visibleMarks, id: \.self) { parts in
                     Button {
+                        model.selectedMark = parts
                         jump(parts[0])
                     } label: {
                         VStack(alignment: .leading, spacing: 5) {
                             Text(playbackClock(Double(parts[0].time) / 1000)).font(.caption.monospacedDigit())
                             Text(parts.map(\.text).joined(separator: " "))
-                                .foregroundStyle(model.activeMark == parts ? Color.accentColor : .primary)
+                                .foregroundStyle((model.activeMark ?? model.selectedMark) == parts ? Color.accentColor : .primary)
                         }
                     }
                     .swipeActions {

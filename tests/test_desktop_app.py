@@ -3320,6 +3320,30 @@ print(json.dumps({{"done": True}}), flush=True)
             self.assertIsNone(window._mark_playback)
             self.assertTrue(window.mark_scope.isEnabled())
 
+            # Start on the second mark even though the third uses the same audio.
+            window.marks_list.setCurrentRow(1)
+            player.played.clear()
+            window.play_marks_button.click()
+            for row in [1, 2]:
+                self.assertEqual(window.marks_list.currentRow(), row)
+                player.current_position = 4000
+                window._check_mark_boundary()
+            self.assertEqual(player.played, [3000, 3000])
+            self.assertIsNone(window._mark_playback)
+
+            # The last mark has no word timings in excerpt mode.
+            window.mark_scope.setCurrentText("仅听标记")
+            window.marks_list.setCurrentRow(2)
+            player.played.clear()
+            window.play_marks_button.click()
+            self.assertEqual(player.played, [])
+            self.assertIsNone(window._mark_playback)
+            window.marks_list.clearSelection()
+            window.play_marks_button.click()
+            self.assertEqual(window.marks_list.currentRow(), 0)
+            self.assertEqual(player.played, [1300])
+            window._stop_mark_playback(pause=True)
+
     def test_playback_speed_control_updates_player(self):
         class FakePlayer:
             def __init__(self):

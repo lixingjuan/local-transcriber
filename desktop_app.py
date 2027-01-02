@@ -1666,6 +1666,22 @@ def transport_icon(action: str, *, color: str | None = None) -> QIcon:
     return QIcon(pixmap)
 
 
+def reader_outline_icon(points: tuple[tuple[float, float], ...]) -> QIcon:
+    pixmap = QPixmap(32, 32)
+    pixmap.setDevicePixelRatio(2)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    with QPainter(pixmap) as painter:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(QColor("#515960"), 1.4, Qt.PenStyle.SolidLine,
+                            Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        path = QPainterPath(QPointF(*points[0]))
+        for x, y in points[1:]:
+            path.lineTo(x, y)
+        path.closeSubpath()
+        painter.drawPath(path)
+    return QIcon(pixmap)
+
+
 @lru_cache(maxsize=3)
 def learning_status_icon(status: str) -> QIcon:
     colors = {"unmarked": "#90969c", "review": "#c98c13", "mastered": "#308858"}
@@ -2940,6 +2956,9 @@ class MainWindow(QMainWindow):
         reader_actions = WrappingActions()
         self.learning_status_button = PointerButton("学习状态")
         self.learning_status_button.setObjectName("readerAction")
+        self.learning_status_button.setStyleSheet(
+            "QPushButton::menu-indicator { image: none; width: 0; height: 0; }"
+        )
         self.learning_status_button.setIconSize(QSize(8, 8))
         status_menu = QMenu(self.learning_status_button)
         self.learning_status_actions = {}
@@ -2950,16 +2969,19 @@ class MainWindow(QMainWindow):
             self.learning_status_actions[status] = action
         self.learning_status_button.setMenu(status_menu)
         self.learning_status_button.hide()
-        reader_actions.addWidget(self.learning_status_button)
         self.translation_button = PointerButton("翻译本篇")
         self.translation_button.setObjectName("readerAction")
         self.translation_button.clicked.connect(self._translate_preview)
         self.translation_button.hide()
         reader_actions.addWidget(self.translation_button)
-        self.favorites_button = PointerButton("本篇收藏 (0)")
+        self.favorites_button = PointerButton("收藏 (0)")
         self.favorites_button.setObjectName("readerAction")
         self.favorites_button.setCheckable(True)
-        reader_actions.addWidget(self.favorites_button)
+        self.favorites_button.setIcon(reader_outline_icon((
+            (8, 1.3), (10.1, 5.7), (15, 6.4), (11.4, 9.8), (12.3, 14.6),
+            (8, 12.3), (3.7, 14.6), (4.6, 9.8), (1, 6.4), (5.9, 5.7),
+        )))
+        self.favorites_button.setIconSize(QSize(16, 16))
         chevron = QPixmap(20, 20)
         chevron.setDevicePixelRatio(2)
         chevron.fill(Qt.GlobalColor.transparent)
@@ -3015,6 +3037,8 @@ class MainWindow(QMainWindow):
         self.marks_button = PointerButton("标记 (0)")
         self.marks_button.setObjectName("readerAction")
         self.marks_button.setCheckable(True)
+        self.marks_button.setIcon(reader_outline_icon(((3.5, 2), (12.5, 2), (12.5, 14), (8, 11), (3.5, 14))))
+        self.marks_button.setIconSize(QSize(16, 16))
         self.chapters_button = PointerButton("章节")
         self.chapters_button.setObjectName("readerAction")
         self.chapters_menu = QMenu(self.chapters_button)
@@ -3022,6 +3046,8 @@ class MainWindow(QMainWindow):
         self.chapters_button.setMenu(self.chapters_menu)
         self.chapters_button.hide()
         reader_heading.addWidget(self.chapters_button)
+        reader_heading.addWidget(self.learning_status_button)
+        reader_heading.addWidget(self.favorites_button)
         reader_heading.addWidget(self.marks_button)
         self.return_to_playback_button = PointerButton("回到播放位置")
         self.return_to_playback_button.setObjectName("returnToPlayback")
@@ -4507,7 +4533,7 @@ class MainWindow(QMainWindow):
         entry = self._learning_entries.get(record_id)
         status = entry.status if entry is not None else "unmarked"
         self.learning_status_button.setVisible(record_id is not None)
-        self.learning_status_button.setText(f"学习状态 · {listening_status.LABELS[status]}")
+        self.learning_status_button.setText(f"学习状态 {listening_status.LABELS[status]}")
         self.learning_status_button.setIcon(learning_status_icon(status))
         self.learning_status_button.setAccessibleName(self.learning_status_button.text())
         for value, action in self.learning_status_actions.items():
@@ -5492,7 +5518,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.favorites_status)
         self.favorites_list = QListWidget()
         self.favorites_list.setObjectName("transcriptFavoritesList")
-        self.favorites_list.setAccessibleName("本篇收藏")
+        self.favorites_list.setAccessibleName("收藏")
         self.favorites_list.setWordWrap(True)
         self.favorites_list.setResizeMode(QListWidget.ResizeMode.Adjust)
         self.favorites_list.setTextElideMode(Qt.TextElideMode.ElideNone)
@@ -5517,14 +5543,14 @@ class MainWindow(QMainWindow):
             if self._preview_key is not None:
                 self._transcript_favorites = self.listening_favorite_store.list(self._preview_key)
         except (OSError, sqlite3.Error, ValueError):
-            message = "暂时无法读取本篇收藏。"
+            message = "暂时无法读取收藏。"
         for parts in self._transcript_favorites:
             timestamp = format_clock(parts[0]["time"] / 1000)
             excerpt = "\n".join(part["text"] for part in parts)
             item = QListWidgetItem(f"{timestamp}\n{excerpt}")
             item.setData(Qt.ItemDataRole.UserRole, parts)
             self.favorites_list.addItem(item)
-        self.favorites_button.setText(f"本篇收藏 ({len(self._transcript_favorites)})")
+        self.favorites_button.setText(f"收藏 ({len(self._transcript_favorites)})")
         self.favorites_status.setText(message)
         self.favorites_status.setVisible(not self._transcript_favorites)
         self.favorites_list.setVisible(bool(self._transcript_favorites))
@@ -5536,7 +5562,7 @@ class MainWindow(QMainWindow):
         try:
             self.listening_favorite_store.save(self._preview_key, parts)
         except (OSError, sqlite3.Error):
-            QMessageBox.warning(self, "收藏未保存", "无法保存本篇收藏，请重试。")
+            QMessageBox.warning(self, "收藏未保存", "无法保存收藏，请重试。")
             return
         self._refresh_listening_favorites()
 
@@ -5753,8 +5779,11 @@ class MainWindow(QMainWindow):
             return spans
 
         entries = []
+        selected = self.marks_list.selectedItems()
+        start_row = self.marks_list.row(selected[0]) if selected else 0
+        start_index = 0
         whole_sentence = self.mark_scope.currentData()
-        for mark in self._transcript_marks:
+        for row, mark in enumerate(self._transcript_marks):
             spans = resolve_spans(mark, whole_sentence)
             use_sentence = whole_sentence and spans is not None
             if spans is None and whole_sentence:
@@ -5769,14 +5798,16 @@ class MainWindow(QMainWindow):
                     merged[-1] = merged[-1][0], max(end, merged[-1][1])
                 else:
                     merged.append((start, end))
+            if row < start_row:
+                start_index += 1
             entries.append(MarkPlaybackEntry(mark, merged, lead_in, tail))
         skipped = len(self._transcript_marks) - len(entries)
         self.mark_playback_notice.setText(f"{skipped} 条标记缺少精确的播放范围，已跳过。")
         self.mark_playback_notice.setVisible(skipped > 0)
-        if not entries:
+        if start_index >= len(entries):
             return
         self._load_preview_audio(restore_position=False)
-        self._mark_playback = MarkPlayback(entries, self.mark_repeat_count.value())
+        self._mark_playback = MarkPlayback(entries, self.mark_repeat_count.value(), index=start_index)
         self.play_marks_button.setText("停止标记播放")
         self.play_marks_button.setIcon(transport_icon("stop"))
         self.mark_scope.setEnabled(False)
@@ -5866,6 +5897,8 @@ class MainWindow(QMainWindow):
         view.viewport().update()
 
     def _on_mark_clicked(self, item: QListWidgetItem) -> None:
+        self._stop_mark_playback(pause=True)
+        self.marks_list.setCurrentItem(item)
         part = self._transcript_marks[self.marks_list.row(item)][0]
         time = part["time"]
         self._load_preview_audio(restore_position=False)
