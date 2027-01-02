@@ -7,6 +7,17 @@ import Translation
 import UIKit
 import UniformTypeIdentifiers
 
+private extension ListeningStatus {
+    var dot: some View {
+        let color: Color = switch self {
+        case .unmarked: Color(red: 0x90/255.0, green: 0x96/255.0, blue: 0x9c/255.0)
+        case .review: Color(red: 0xc9/255.0, green: 0x8c/255.0, blue: 0x13/255.0)
+        case .mastered: Color(red: 0x30/255.0, green: 0x88/255.0, blue: 0x58/255.0)
+        }
+        return Circle().fill(color).frame(width: 7, height: 7).accessibilityHidden(true)
+    }
+}
+
 struct Transcript: Decodable {
     struct Chapter: Decodable, Equatable {
         let title: String
@@ -1980,13 +1991,8 @@ private struct RecordPicker: View {
                         } else {
                             Text(record.addedAt, format: .dateTime.year().month().day().hour().minute())
                         }
+                        status.dot
                         Text(model.progressLabel(for: record))
-                        if status != .unmarked {
-                            Text(status.title)
-                                .fontWeight(.semibold)
-                                .foregroundStyle(.teal)
-                                .fixedSize()
-                        }
                     }
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -2010,6 +2016,7 @@ private struct RecordPicker: View {
         .listRowInsets(EdgeInsets(top: 0, leading: 8, bottom: 0, trailing: 8))
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
+        .accessibilityValue("学习状态，\(status.title)")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
@@ -2101,7 +2108,11 @@ private struct TranscriptReaderPage<SidebarButton: View>: View {
                         }
                     }
                 } label: {
-                    Label(model.learningStatus(for: record).title, systemImage: "checkmark.circle")
+                    let status = model.learningStatus(for: record)
+                    HStack(spacing: 5) {
+                        status.dot
+                        Text(status.title)
+                    }
                         .font(.caption.weight(.semibold))
                         .fixedSize()
                         .frame(minHeight: 44)

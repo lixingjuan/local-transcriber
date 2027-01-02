@@ -23,7 +23,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime
 from hashlib import sha256
 from itertools import chain
-from math import isfinite
+from math import ceil, isfinite
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import TYPE_CHECKING, Callable
@@ -64,6 +64,7 @@ from PySide6.QtGui import (
     QDropEvent,
     QFont,
     QFontMetrics,
+    QFontMetricsF,
     QIcon,
     QKeySequence,
     QPainter,
@@ -1665,6 +1666,19 @@ def transport_icon(action: str, *, color: str | None = None) -> QIcon:
     return QIcon(pixmap)
 
 
+@lru_cache(maxsize=3)
+def learning_status_icon(status: str) -> QIcon:
+    colors = {"unmarked": "#90969c", "review": "#c98c13", "mastered": "#308858"}
+    pixmap = QPixmap(16, 16)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    with QPainter(pixmap) as painter:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(colors[status]))
+        painter.drawEllipse(QRectF(1, 1, 14, 14))
+    return QIcon(pixmap)
+
+
 class HistoryRowDelegate(QStyledItemDelegate):
     """Give titles and metadata separate space even when titles are long."""
 
@@ -1674,6 +1688,7 @@ class HistoryRowDelegate(QStyledItemDelegate):
     opacity_role = Qt.ItemDataRole.UserRole + 4
     depth_role = Qt.ItemDataRole.UserRole + 5
     mark_count_role = Qt.ItemDataRole.UserRole + 6
+    learning_status_role = Qt.ItemDataRole.UserRole + 7
 
     @staticmethod
     def _font(option, role: str) -> QFont:
@@ -1738,27 +1753,31 @@ class HistoryRowDelegate(QStyledItemDelegate):
             duration_width = metrics.horizontalAdvance(duration) + (4 if duration else 0)
             available = max(0, body.width() - duration_width - (10 if duration else 0))
             mark_count = index.data(self.mark_count_role)
-            if mark_count:
-                label = str(mark_count)
-                tag_width = max(detail_height, metrics.horizontalAdvance(label) + 10)
-                gap = 6
-                date_width = min(metrics.horizontalAdvance(date_label), max(0, available - tag_width - gap))
-                date_rect = QRect(body.x(), detail_y, date_width, detail_height)
-                self._draw_text(painter, date_rect, date_label, detail_font, "#5c6a77")
-                tag_x = body.x() + date_width + (gap if date_width else 0)
-                tag = QRectF(tag_x, detail_y, tag_width, detail_height)
+            gap = 6
+            dot_size = 8
+            tag_width = max(detail_height, metrics.horizontalAdvance(str(mark_count)) + 10) if mark_count else 0
+            reserved = dot_size + gap + (tag_width + gap if mark_count else 0)
+            # Rounding down a fractional glyph width can make Qt elide the whole day.
+            full_date_width = ceil(QFontMetricsF(detail_font).horizontalAdvance(date_label))
+            date_width = min(full_date_width, max(0, available - reserved))
+            date_rect = QRect(body.x(), detail_y, date_width, detail_height)
+            self._draw_text(painter, date_rect, date_label, detail_font, "#5c6a77")
+
+            x = body.x() + date_width + (gap if date_width else 0)
+            end_x = body.x() + available
+            if x + dot_size <= end_x:
+                icon = learning_status_icon(index.data(self.learning_status_role))
+                icon.paint(painter, QRect(x, detail_y + (detail_height - dot_size) // 2, dot_size, dot_size))
+                x += dot_size + gap
+            if mark_count and x + tag_width <= end_x:
+                tag = QRectF(x, detail_y, tag_width, detail_height)
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(QColor("#e2ece9"))
                 painter.drawRoundedRect(tag, detail_height / 2, detail_height / 2)
-                self._draw_text(painter, tag.toRect(), label, detail_font, "#28635b",
+                self._draw_text(painter, tag.toRect(), str(mark_count), detail_font, "#28635b",
                                 Qt.AlignmentFlag.AlignHCenter)
-                note_x = tag_x + tag_width + gap
-                self._draw_text(painter, QRect(note_x, detail_y, body.x() + available - note_x, detail_height),
-                                note, detail_font, "#5c6a77")
-            else:
-                detail = date_label if not note else f"{date_label} · {note}"
-                self._draw_text(painter, QRect(body.x(), detail_y, available, detail_height),
-                                detail, detail_font, "#5c6a77")
+                x += tag_width + gap
+            self._draw_text(painter, QRect(x, detail_y, end_x - x, detail_height), note, detail_font, "#5c6a77")
             if duration:
                 duration_rect = QRect(body.right() + 1 - duration_width, detail_y, duration_width, detail_height)
                 painter.setFont(detail_font)
@@ -2159,8 +2178,7 @@ class HistoryLibrary(QWidget):
     def _record_item(self, record: TranscriptionRecord, published: date | None) -> QListWidgetItem:
         date_label = published.isoformat() if published else self._format_date(record.created_at)
         status = self._learning_statuses.get(record.id, "unmarked")
-        if status != "unmarked":
-            date_label = f"{listening_status.LABELS[status]} · {date_label}"
+        status_label = f"学习状态 · {listening_status.LABELS[status]}"
         duration = self._format_duration(record.duration_seconds) if record.duration_seconds else ""
         result = Path(record.result_path)
         note = ""
@@ -2182,9 +2200,11 @@ class HistoryLibrary(QWidget):
         details = [value for value in (date_label, duration, note, badge[0]) if value]
         item = QListWidgetItem(f"{record.title}\n{'  ·  '.join(details)}")
         item.setData(Qt.ItemDataRole.UserRole, record.id)
+        item.setData(HistoryRowDelegate.learning_status_role, status)
+        item.setData(Qt.ItemDataRole.AccessibleTextRole, f"{item.text()}，{status_label}")
         item.setData(HistoryRowDelegate.metadata_role, (date_label, duration, note, badge))
         self._apply_mark_count(item, self._mark_counts.get(record.id, 0))
-        item.setToolTip(f"{record.title}\n{' · '.join(details)}\n{record.result_path}")
+        item.setToolTip(f"{record.title}\n{status_label}\n{' · '.join(details)}\n{record.result_path}")
         return item
 
     def _current_record_id(self) -> str | None:
@@ -2920,7 +2940,7 @@ class MainWindow(QMainWindow):
         reader_actions = WrappingActions()
         self.learning_status_button = PointerButton("学习状态")
         self.learning_status_button.setObjectName("readerAction")
-        self.learning_status_button.setAccessibleName("学习状态")
+        self.learning_status_button.setIconSize(QSize(8, 8))
         status_menu = QMenu(self.learning_status_button)
         self.learning_status_actions = {}
         for status, label in listening_status.LABELS.items():
@@ -4488,6 +4508,8 @@ class MainWindow(QMainWindow):
         status = entry.status if entry is not None else "unmarked"
         self.learning_status_button.setVisible(record_id is not None)
         self.learning_status_button.setText(f"学习状态 · {listening_status.LABELS[status]}")
+        self.learning_status_button.setIcon(learning_status_icon(status))
+        self.learning_status_button.setAccessibleName(self.learning_status_button.text())
         for value, action in self.learning_status_actions.items():
             action.setChecked(value == status)
 
