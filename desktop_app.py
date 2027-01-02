@@ -91,8 +91,6 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
-    QLayout,
-    QLayoutItem,
     QLineEdit,
     QListView,
     QListWidget,
@@ -712,67 +710,6 @@ class PlayerPanel(QFrame):
         else:
             for column, group in enumerate(groups):
                 self._controls.addLayout(group, 0, column)
-
-
-class WrappingActions(QLayout):
-    """Lay out visible buttons in order, wrapping only when they do not fit."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self._items: list[QLayoutItem] = []
-        self.setContentsMargins(0, 0, 0, 0)
-        self.setSpacing(8)
-
-    def addItem(self, item: QLayoutItem) -> None:
-        self._items.append(item)
-
-    def count(self) -> int:
-        return len(self._items)
-
-    def itemAt(self, index: int) -> QLayoutItem | None:
-        return self._items[index] if 0 <= index < self.count() else None
-
-    def takeAt(self, index: int) -> QLayoutItem | None:
-        return self._items.pop(index) if 0 <= index < self.count() else None
-
-    def hasHeightForWidth(self) -> bool:
-        return True
-
-    def heightForWidth(self, width: int) -> int:
-        return self._arrange(QRect(0, 0, width, 0), place=False)
-
-    def minimumSize(self) -> QSize:
-        size = QSize(0, 0)
-        for item in self._items:
-            if not item.isEmpty():
-                size = size.expandedTo(item.minimumSize())
-        return size
-
-    def sizeHint(self) -> QSize:
-        widths = [item.sizeHint().width() for item in self._items if not item.isEmpty()]
-        width = sum(widths) + self.spacing() * max(0, len(widths) - 1)
-        return QSize(width, self.heightForWidth(width))
-
-    def setGeometry(self, rect: QRect) -> None:
-        super().setGeometry(rect)
-        self._arrange(rect, place=True)
-
-    def _arrange(self, rect: QRect, *, place: bool) -> int:
-        x, y = rect.x(), rect.y()
-        row_height = 0
-        for item in self._items:
-            if item.isEmpty():
-                continue
-            size = item.sizeHint()
-            if x > rect.x() and x + size.width() > rect.x() + rect.width():
-                x = rect.x()
-                y += row_height + self.spacing()
-                row_height = 0
-            if place:
-                item.setGeometry(QRect(x, y, size.width(), size.height()))
-            x += size.width() + self.spacing()
-            row_height = max(row_height, size.height())
-        return y - rect.y() + row_height
 
 
 class PointerButton(QPushButton):
@@ -2953,12 +2890,8 @@ class MainWindow(QMainWindow):
         self.reader_play_button = PointerButton("播放此记录")
         self.reader_play_button.setObjectName("readerPlayButton")
         self.reader_play_button.clicked.connect(self._play_preview)
-        reader_actions = WrappingActions()
         self.learning_status_button = PointerButton("学习状态")
         self.learning_status_button.setObjectName("readerAction")
-        self.learning_status_button.setStyleSheet(
-            "QPushButton::menu-indicator { image: none; width: 0; height: 0; }"
-        )
         self.learning_status_button.setIconSize(QSize(8, 8))
         status_menu = QMenu(self.learning_status_button)
         self.learning_status_actions = {}
@@ -2973,7 +2906,6 @@ class MainWindow(QMainWindow):
         self.translation_button.setObjectName("readerAction")
         self.translation_button.clicked.connect(self._translate_preview)
         self.translation_button.hide()
-        reader_actions.addWidget(self.translation_button)
         self.favorites_button = PointerButton("收藏 (0)")
         self.favorites_button.setObjectName("readerAction")
         self.favorites_button.setCheckable(True)
@@ -3008,7 +2940,6 @@ class MainWindow(QMainWindow):
         self.reader_resource_separator.setVisible(False)
         self.reader_output_action = reader_more_menu.addAction("在 Finder 中显示", self._open_reader_output_dir)
         self.reader_output_action.setEnabled(False)
-        reader_controls.addLayout(reader_actions)
         self.translation_status = QLabel()
         self.translation_status.setObjectName("secondaryText")
         self.translation_status.setWordWrap(True)
@@ -3045,6 +2976,7 @@ class MainWindow(QMainWindow):
         self.chapters_menu.aboutToShow.connect(self._update_chapter_menu)
         self.chapters_button.setMenu(self.chapters_menu)
         self.chapters_button.hide()
+        reader_heading.addWidget(self.translation_button)
         reader_heading.addWidget(self.chapters_button)
         reader_heading.addWidget(self.learning_status_button)
         reader_heading.addWidget(self.favorites_button)
@@ -3374,7 +3306,7 @@ class MainWindow(QMainWindow):
             }
             QPushButton#readerTitle:hover, QPushButton#readerTitle:pressed { background: #f0f1f2; }
             QPushButton#readerTitle:focus { border-color: #9cabb8; }
-            QPushButton#readerTitle::menu-indicator { image: none; width: 0; height: 0; }
+            QPushButton#readerTitle::menu-indicator, QPushButton#readerAction::menu-indicator { image: none; width: 0; height: 0; }
             QListWidget#transcriptList {
                 color: #25272a; background: transparent; border: none; outline: none;
             }
@@ -6055,9 +5987,9 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def _finish_translation(self, error: str) -> None:
-        message = error or ("部分段落未返回译文，可以补译。" if self._translation_pending else "已翻译为简体中文。")
+        message = error or ("部分段落未返回译文，可以补译。" if self._translation_pending else "")
         if self._translation_cache_failed:
-            message += " 部分译文未能保存到本地。"
+            message = f"{message} 部分译文未能保存到本地。".strip()
         self._translation_feedback_path = self._translation_path
         self._translation_feedback = message
         self._translation_path = None
